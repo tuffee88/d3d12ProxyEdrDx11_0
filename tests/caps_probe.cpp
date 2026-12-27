@@ -1,0 +1,3388 @@
+﻿/*
+ * caps_probe.exe - E1 capability hoist probes for D3D12 feature level 11_0 cards.
+ *
+ * See tests/caps_probe_design.md for the case catalogue, expectation table,
+ * classification/verdict vocabulary and crash-resilience rules.
+ *
+ * Deliberately does NOT link d3d12.lib / dxgi.lib / d3dcompiler.lib. All exports
+ * are resolved at runtime so the same executable can load the real system
+ * d3d12.dll ("--d3d12 system") or a fixture-local proxy d3d12.dll ("--d3d12 proxy").
+ *
+ * Exit codes: 0 = probe completed (verdict PASS/CONTRADICTS_REPORT/TDR),
+ *             1 = harness error, 2 = skipped.
+ */
+
+#include <Windows.h>
+#include <d3d12.h>
+#include <d3d12sdklayers.h>
+#include <d3d12shader.h>
+#include <d3dcommon.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+
+#include <float.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <algorithm>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "generated/shaders_generated.h"
+
+using Microsoft::WRL::ComPtr;
+
+namespace
+{
+    // ------------------------------------------------------------------
+    // String / HRESULT helpers
+    // ------------------------------------------------------------------
+
+    std::string WideToUtf8(const wchar_t* text)
+    {
+        if (text == nullptr)
+        {
+            return std::string();
+        }
+        const int len = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+        if (len <= 1)
+        {
+            return std::string();
+        }
+        std::string out(static_cast<size_t>(len - 1), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, text, -1, &out[0], len, nullptr, nullptr);
+        return out;
+    }
+
+    std::wstring Utf8ToWide(const std::string& text)
+    {
+        if (text.empty())
+        {
+            return std::wstring();
+        }
+        const int len = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+        if (len <= 1)
+        {
+            return std::wstring();
+        }
+        std::wstring out(static_cast<size_t>(len - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, &out[0], len);
+        return out;
+    }
+
+    std::string Narrow(const wchar_t* text)
+    {
+        if (text == nullptr)
+        {
+            return std::string();
+        }
+        const int len = WideCharToMultiByte(CP_ACP, 0, text, -1, nullptr, 0, nullptr, nullptr);
+        if (len <= 1)
+        {
+            return std::string();
+        }
+        std::string out(static_cast<size_t>(len - 1), '\0');
+        WideCharToMultiByte(CP_ACP, 0, text, -1, &out[0], len, nullptr, nullptr);
+        return out;
+    }
+
+    std::string FormatString(const char* fmt, ...)
+    {
+        char buffer[1024] = {};
+        va_list args;
+        va_start(args, fmt);
+        vsnprintf_s(buffer, _countof(buffer), _TRUNCATE, fmt, args);
+        va_end(args);
+        return std::string(buffer);
+    }
+
+    std::string HexHr(HRESULT hr)
+    {
+        return FormatString("0x%08lX", static_cast<unsigned long>(hr));
+    }
+
+    std::string HexU64(unsigned long long value)
+    {
+        return FormatString("0x%llX", value);
+    }
+
+    std::string SanitizeLine(const std::string& text)
+    {
+        std::string out = text;
+        for (char& c : out)
+        {
+            if (c == '\r' || c == '\n' || c == '|' || c == '!')
+            {
+                c = ' ';
+            }
+        }
+        return out;
+    }
+
+    std::string SanitizeKey(const std::wstring& text)
+    {
+        std::string out = WideToUtf8(text.c_str());
+        for (char& c : out)
+        {
+            const unsigned char u = static_cast<unsigned char>(c);
+            const bool ok = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+                            (u >= '0' && u <= '9') || c == '_' || c == '-' || c == '.';
+            if (!ok)
+            {
+                c = '_';
+            }
+        }
+        return out.empty() ? std::string("case") : out;
+    }
+
+    bool EqualsNoCase(const std::wstring& a, const wchar_t* b)
+    {
+        return _wcsicmp(a.c_str(), b) == 0;
+    }
+
+    bool ContainsNoCase(const std::wstring& haystack, const std::wstring& needle)
+    {
+        if (needle.empty())
+        {
+            return true;
+        }
+        std::wstring h = haystack;
+        std::wstring n = needle;
+        for (wchar_t& c : h) c = static_cast<wchar_t>(towlower(c));
+        for (wchar_t& c : n) c = static_cast<wchar_t>(towlower(c));
+        return h.find(n) != std::wstring::npos;
+    }
+
+    std::wstring ExeDirectory()
+    {
+        wchar_t path[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, path, _countof(path));
+        std::wstring s(path);
+        const size_t pos = s.find_last_of(L"\\/");
+        return pos == std::wstring::npos ? std::wstring(L".") : s.substr(0, pos);
+    }
+
+    std::wstring SystemDirectory()
+    {
+        wchar_t path[MAX_PATH] = {};
+        GetSystemDirectoryW(path, _countof(path));
+        return std::wstring(path);
+    }
+
+    bool FileExists(const std::wstring& path)
+    {
+        const DWORD attr = GetFileAttributesW(path.c_str());
+        return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    }
+
+    bool DirectoryExists(const std::wstring& path)
+    {
+        const DWORD attr = GetFileAttributesW(path.c_str());
+        return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+
+    void EnsureDirectory(const std::wstring& path)
+    {
+        if (!DirectoryExists(path))
+        {
+            CreateDirectoryW(path.c_str(), nullptr);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // CLI options
+    // ------------------------------------------------------------------
+
+    struct Options
+    {
+        std::wstring caseName;
+        std::wstring key;
+        std::wstring param;
+        std::wstring resultsDir;
+        std::wstring adapterSpec = L"auto";
+        bool haveAdapterSpec = false;
+        UINT vendor = 0;
+        UINT device = 0;
+        bool haveVendor = false;
+        bool haveDevice = false;
+        bool listAdapters = false;
+        bool useProxy = false;
+        bool debug = false;
+        bool gpuValidation = false;
+        bool allFormats = false;
+        std::wstring formatsMode = L"set";
+        bool verify = false;
+        bool retryCrashed = false;
+        UINT timeoutMs = 5000;
+    };
+
+    // ------------------------------------------------------------------
+    // Dynamic D3D12 / DXGI API
+    // ------------------------------------------------------------------
+
+    typedef HRESULT(WINAPI* PFN_D3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+    typedef HRESULT(WINAPI* PFN_D3D12GetDebugInterface)(REFIID, void**);
+    typedef HRESULT(WINAPI* PFN_D3D12SerializeVersionedRootSignature)(
+        const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
+    typedef HRESULT(WINAPI* PFN_CreateDXGIFactory1)(REFIID, void**);
+
+    struct D3D12Api
+    {
+        HMODULE module = nullptr;
+        std::wstring modulePath;
+        PFN_D3D12CreateDevice createDevice = nullptr;
+        PFN_D3D12GetDebugInterface getDebugInterface = nullptr;
+        PFN_D3D12SerializeVersionedRootSignature serializeVersionedRootSignature = nullptr;
+        PFN_CreateDXGIFactory1 createDxgiFactory1 = nullptr;
+        HMODULE dxgiModule = nullptr;
+    };
+
+    bool LoadD3D12Api(const Options& opts, D3D12Api& api, std::string& err)
+    {
+        std::wstring path;
+        if (opts.useProxy)
+        {
+            path = ExeDirectory() + L"\\d3d12.dll";
+        }
+        else
+        {
+            path = SystemDirectory() + L"\\d3d12.dll";
+        }
+        if (!FileExists(path))
+        {
+            err = "d3d12 module not found: " + WideToUtf8(path.c_str());
+            return false;
+        }
+        api.module = LoadLibraryW(path.c_str());
+        if (api.module == nullptr)
+        {
+            err = FormatString("LoadLibrary failed for %s (error %lu)", WideToUtf8(path.c_str()).c_str(), GetLastError());
+            return false;
+        }
+        api.modulePath = path;
+        api.createDevice = reinterpret_cast<PFN_D3D12CreateDevice>(GetProcAddress(api.module, "D3D12CreateDevice"));
+        api.getDebugInterface = reinterpret_cast<PFN_D3D12GetDebugInterface>(GetProcAddress(api.module, "D3D12GetDebugInterface"));
+        api.serializeVersionedRootSignature = reinterpret_cast<PFN_D3D12SerializeVersionedRootSignature>(
+            GetProcAddress(api.module, "D3D12SerializeVersionedRootSignature"));
+        if (api.createDevice == nullptr || api.serializeVersionedRootSignature == nullptr)
+        {
+            err = "d3d12 module is missing required exports";
+            return false;
+        }
+
+        const std::wstring dxgiPath = SystemDirectory() + L"\\dxgi.dll";
+        api.dxgiModule = LoadLibraryW(dxgiPath.c_str());
+        if (api.dxgiModule != nullptr)
+        {
+            api.createDxgiFactory1 = reinterpret_cast<PFN_CreateDXGIFactory1>(GetProcAddress(api.dxgiModule, "CreateDXGIFactory1"));
+        }
+        if (api.createDxgiFactory1 == nullptr)
+        {
+            err = "could not resolve CreateDXGIFactory1 from dxgi.dll";
+            return false;
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Adapters
+    // ------------------------------------------------------------------
+
+    struct AdapterEntry
+    {
+        ComPtr<IDXGIAdapter1> adapter;
+        DXGI_ADAPTER_DESC1 desc = {};
+        bool isSoftware = false;
+        bool d3d12Supported = false;
+        D3D_FEATURE_LEVEL maxLevel = static_cast<D3D_FEATURE_LEVEL>(0);
+        std::wstring umdVersion;
+    };
+
+    struct FeatureLevelName
+    {
+        D3D_FEATURE_LEVEL level;
+        const wchar_t* name;
+    };
+
+    const FeatureLevelName kFeatureLevelNames[] =
+    {
+        { D3D_FEATURE_LEVEL_11_0, L"11_0" },
+        { D3D_FEATURE_LEVEL_11_1, L"11_1" },
+        { D3D_FEATURE_LEVEL_12_0, L"12_0" },
+        { D3D_FEATURE_LEVEL_12_1, L"12_1" },
+        { D3D_FEATURE_LEVEL_12_2, L"12_2" },
+    };
+
+    std::wstring FeatureLevelToName(D3D_FEATURE_LEVEL level)
+    {
+        for (const FeatureLevelName& e : kFeatureLevelNames)
+        {
+            if (e.level == level)
+            {
+                return e.name;
+            }
+        }
+        return L"unknown";
+    }
+
+    D3D_FEATURE_LEVEL NextFeatureLevel(D3D_FEATURE_LEVEL level)
+    {
+        switch (level)
+        {
+        case D3D_FEATURE_LEVEL_11_0: return D3D_FEATURE_LEVEL_11_1;
+        case D3D_FEATURE_LEVEL_11_1: return D3D_FEATURE_LEVEL_12_0;
+        case D3D_FEATURE_LEVEL_12_0: return D3D_FEATURE_LEVEL_12_1;
+        case D3D_FEATURE_LEVEL_12_1: return D3D_FEATURE_LEVEL_12_2;
+        default: return static_cast<D3D_FEATURE_LEVEL>(0);
+        }
+    }
+
+    D3D_FEATURE_LEVEL HighestFeatureLevelBelow(D3D_FEATURE_LEVEL level)
+    {
+        switch (level)
+        {
+        case D3D_FEATURE_LEVEL_12_2: return D3D_FEATURE_LEVEL_12_1;
+        case D3D_FEATURE_LEVEL_12_1: return D3D_FEATURE_LEVEL_12_0;
+        case D3D_FEATURE_LEVEL_12_0: return D3D_FEATURE_LEVEL_11_1;
+        case D3D_FEATURE_LEVEL_11_1: return D3D_FEATURE_LEVEL_11_0;
+        default: return static_cast<D3D_FEATURE_LEVEL>(0);
+        }
+    }
+
+    D3D_FEATURE_LEVEL ProbeMaxFeatureLevel(const D3D12Api& api, IUnknown* adapter)
+    {
+        const D3D_FEATURE_LEVEL levels[] =
+        {
+            D3D_FEATURE_LEVEL_12_2,
+            D3D_FEATURE_LEVEL_12_1,
+            D3D_FEATURE_LEVEL_12_0,
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+        };
+        for (D3D_FEATURE_LEVEL level : levels)
+        {
+            const HRESULT hr = api.createDevice(adapter, level, __uuidof(ID3D12Device), nullptr);
+            if (hr == S_FALSE || hr == S_OK)
+            {
+                return level;
+            }
+        }
+        return static_cast<D3D_FEATURE_LEVEL>(0);
+    }
+
+    bool EnumerateAdapters(const D3D12Api& api, std::vector<AdapterEntry>& out, std::string& err)
+    {
+        ComPtr<IDXGIFactory1> factory;
+        HRESULT hr = api.createDxgiFactory1(IID_PPV_ARGS(&factory));
+        if (FAILED(hr))
+        {
+            err = "CreateDXGIFactory1 failed: " + HexHr(hr);
+            return false;
+        }
+        for (UINT index = 0;; ++index)
+        {
+            ComPtr<IDXGIAdapter1> adapter;
+            hr = factory->EnumAdapters1(index, &adapter);
+            if (hr == DXGI_ERROR_NOT_FOUND)
+            {
+                break;
+            }
+            if (FAILED(hr))
+            {
+                err = "EnumAdapters1 failed: " + HexHr(hr);
+                return false;
+            }
+            AdapterEntry entry;
+            entry.adapter = adapter;
+            hr = adapter->GetDesc1(&entry.desc);
+            if (FAILED(hr))
+            {
+                err = "IDXGIAdapter1::GetDesc1 failed: " + HexHr(hr);
+                return false;
+            }
+            entry.isSoftware = (entry.desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+            entry.maxLevel = ProbeMaxFeatureLevel(api, adapter.Get());
+            entry.d3d12Supported = entry.maxLevel != static_cast<D3D_FEATURE_LEVEL>(0);
+            LARGE_INTEGER umd = {};
+            if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd)))
+            {
+                entry.umdVersion = Utf8ToWide(FormatString("%u.%u.%u.%u",
+                    static_cast<unsigned>((umd.HighPart >> 16) & 0xFFFF),
+                    static_cast<unsigned>(umd.HighPart & 0xFFFF),
+                    static_cast<unsigned>((umd.LowPart >> 16) & 0xFFFF),
+                    static_cast<unsigned>(umd.LowPart & 0xFFFF)).c_str());
+            }
+            out.push_back(entry);
+        }
+        return true;
+    }
+
+    bool SelectAdapter(const D3D12Api& api, const Options& opts, std::vector<AdapterEntry>& entries,
+                       size_t& selectedIndex, std::string& err)
+    {
+        entries.clear();
+        if (!EnumerateAdapters(api, entries, err))
+        {
+            return false;
+        }
+        if (entries.empty())
+        {
+            err = "no DXGI adapters found";
+            return false;
+        }
+
+        auto matchesFilters = [&](size_t i) -> bool
+        {
+            const AdapterEntry& e = entries[i];
+            if (opts.haveVendor && e.desc.VendorId != opts.vendor) return false;
+            if (opts.haveDevice && e.desc.DeviceId != opts.device) return false;
+            return true;
+        };
+
+        if (opts.haveAdapterSpec && !EqualsNoCase(opts.adapterSpec, L"auto"))
+        {
+            // Numeric index?
+            wchar_t* end = nullptr;
+            const unsigned long idx = wcstoul(opts.adapterSpec.c_str(), &end, 0);
+            if (end != opts.adapterSpec.c_str() && *end == L'\0')
+            {
+                if (idx >= entries.size())
+                {
+                    err = FormatString("adapter index %lu out of range (%zu adapters)", idx, entries.size());
+                    return false;
+                }
+                if (!entries[idx].d3d12Supported)
+                {
+                    err = FormatString("adapter index %lu does not support D3D12", idx);
+                    return false;
+                }
+                selectedIndex = idx;
+                return true;
+            }
+            for (size_t i = 0; i < entries.size(); ++i)
+            {
+                if (matchesFilters(i) &&
+                    ContainsNoCase(std::wstring(entries[i].desc.Description), opts.adapterSpec))
+                {
+                    if (!entries[i].d3d12Supported)
+                    {
+                        err = "matched adapter does not support D3D12: " + WideToUtf8(entries[i].desc.Description);
+                        return false;
+                    }
+                    selectedIndex = i;
+                    return true;
+                }
+            }
+            err = "no adapter matched substring '" + WideToUtf8(opts.adapterSpec.c_str()) + "'";
+            return false;
+        }
+
+        // auto: skip software, keep D3D12 >= 11_0, pick lowest reported max level.
+        bool found = false;
+        for (size_t i = 0; i < entries.size(); ++i)
+        {
+            const AdapterEntry& e = entries[i];
+            if (e.isSoftware || !e.d3d12Supported || !matchesFilters(i))
+            {
+                continue;
+            }
+            if (!found || e.maxLevel < entries[selectedIndex].maxLevel)
+            {
+                selectedIndex = i;
+                found = true;
+            }
+        }
+        if (!found)
+        {
+            err = "no hardware adapter supporting D3D12 >= 11_0 matched";
+            return false;
+        }
+        return true;
+    }
+
+    std::string OsVersionString()
+    {
+        typedef LONG(WINAPI* PFN_RtlGetVersion)(PRTL_OSVERSIONINFOW);
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll != nullptr)
+        {
+            auto fn = reinterpret_cast<PFN_RtlGetVersion>(GetProcAddress(ntdll, "RtlGetVersion"));
+            if (fn != nullptr)
+            {
+                RTL_OSVERSIONINFOW info = {};
+                info.dwOSVersionInfoSize = sizeof(info);
+                if (fn(&info) == 0)
+                {
+                    return FormatString("%lu.%lu.%lu",
+                        info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber);
+                }
+            }
+        }
+        return "unknown";
+    }
+
+    // ------------------------------------------------------------------
+    // Durable result / ledger writer
+    // ------------------------------------------------------------------
+
+    bool WriteFileBytesFlushed(const std::wstring& path, const std::string& content, bool append)
+    {
+        const HANDLE file = CreateFileW(path.c_str(),
+            append ? FILE_APPEND_DATA : GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+            append ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+        {
+            return false;
+        }
+        bool ok = true;
+        if (append)
+        {
+            SetFilePointer(file, 0, nullptr, FILE_END);
+        }
+        if (!content.empty())
+        {
+            DWORD written = 0;
+            ok = WriteFile(file, content.data(), static_cast<DWORD>(content.size()), &written, nullptr) != 0 &&
+                 written == content.size();
+        }
+        FlushFileBuffers(file);
+        CloseHandle(file);
+        return ok;
+    }
+
+    void AppendProgress(const std::wstring& resultsDir, const std::string& line)
+    {
+        EnsureDirectory(resultsDir);
+        WriteFileBytesFlushed(resultsDir + L"\\in_progress.txt", line + "\r\n", true);
+    }
+
+    struct ResultLog
+    {
+        std::wstring resultsDir;
+        std::wstring key;
+        std::vector<std::string> lines;
+        std::string classification = "HARNESS_ERROR";
+        std::string verdict = "HARNESS_ERROR";
+        std::string detail;
+
+        void kv(const std::string& k, const std::string& v)
+        {
+            lines.push_back(SanitizeLine(k) + "=" + SanitizeLine(v));
+        }
+        void kv(const std::string& k, long long v)
+        {
+            kv(k, FormatString("%lld", v));
+        }
+        void kv(const std::string& k, unsigned long long v)
+        {
+            kv(k, FormatString("%llu", v));
+        }
+        void kvHex(const std::string& k, unsigned long long v)
+        {
+            kv(k, HexU64(v));
+        }
+        void kvHr(const std::string& k, HRESULT hr)
+        {
+            kv(k, HexHr(hr));
+        }
+        void kvBool(const std::string& k, bool v)
+        {
+            kv(k, v ? "1" : "0");
+        }
+        void kv(const std::string& k, const std::wstring& v)
+        {
+            kv(k, WideToUtf8(v.c_str()));
+        }
+        void harness(const std::string& msg)
+        {
+            classification = "HARNESS_ERROR";
+            verdict = "HARNESS_ERROR";
+            detail = msg;
+        }
+        void set(const std::string& c, const std::string& v, const std::string& d)
+        {
+            classification = c;
+            verdict = v;
+            detail = d;
+        }
+    };
+
+    int FinishCase(ResultLog& log)
+    {
+        const std::string keyUtf8 = SanitizeKey(log.key);
+        const std::wstring casesDir = log.resultsDir + L"\\cases";
+        EnsureDirectory(log.resultsDir);
+        EnsureDirectory(casesDir);
+
+        std::string body;
+        body.reserve(4096);
+        for (const std::string& line : log.lines)
+        {
+            body += line;
+            body += "\r\n";
+        }
+        body += "classification=" + SanitizeLine(log.classification) + "\r\n";
+        body += "verdict=" + SanitizeLine(log.verdict) + "\r\n";
+        body += "detail=" + SanitizeLine(log.detail) + "\r\n";
+
+        const std::wstring casePath = casesDir + L"\\" + Utf8ToWide(keyUtf8) + L".txt";
+        WriteFileBytesFlushed(casePath, body, false);
+
+        const std::string ledgerLine = "RESULT|" + keyUtf8 + "|" + SanitizeLine(log.verdict) + "|" +
+            SanitizeLine(log.classification) + "|" + SanitizeLine(log.detail);
+        WriteFileBytesFlushed(log.resultsDir + L"\\ledger.txt", ledgerLine + "\r\n", true);
+        AppendProgress(log.resultsDir, "DONE " + keyUtf8);
+
+        printf("[caps_probe] key=%s verdict=%s classification=%s detail=%s\n",
+            keyUtf8.c_str(), log.verdict.c_str(), log.classification.c_str(), SanitizeLine(log.detail).c_str());
+        fflush(stdout);
+
+        if (log.verdict == "HARNESS_ERROR")
+        {
+            return 1;
+        }
+        if (log.verdict == "SKIP")
+        {
+            return 2;
+        }
+        return 0;
+    }
+
+    // ------------------------------------------------------------------
+    // Capabilities
+    // ------------------------------------------------------------------
+
+    struct Caps
+    {
+        D3D_FEATURE_LEVEL maxFeatureLevel = static_cast<D3D_FEATURE_LEVEL>(0);
+        D3D_SHADER_MODEL highestShaderModel = static_cast<D3D_SHADER_MODEL>(0);
+        D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
+        D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1 = {};
+        D3D12_FEATURE_DATA_D3D12_OPTIONS2 options2 = {};
+        D3D12_FEATURE_DATA_D3D12_OPTIONS3 options3 = {};
+        D3D12_FEATURE_DATA_D3D12_OPTIONS4 options4 = {};
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5 = {};
+        HRESULT hrOptions = E_FAIL;
+        HRESULT hrOptions1 = E_FAIL;
+        HRESULT hrOptions2 = E_FAIL;
+        HRESULT hrOptions3 = E_FAIL;
+        HRESULT hrOptions4 = E_FAIL;
+        HRESULT hrOptions5 = E_FAIL;
+    };
+
+    std::string ShaderModelString(D3D_SHADER_MODEL model)
+    {
+        const unsigned v = static_cast<unsigned>(model);
+        return FormatString("%u.%u", (v >> 4) & 0xF, v & 0xF);
+    }
+
+    bool QueryCaps(ID3D12Device* device, Caps& caps, std::string& err)
+    {
+        const D3D_FEATURE_LEVEL requested[] =
+        {
+            D3D_FEATURE_LEVEL_12_2,
+            D3D_FEATURE_LEVEL_12_1,
+            D3D_FEATURE_LEVEL_12_0,
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+        };
+        D3D12_FEATURE_DATA_FEATURE_LEVELS levels = {};
+        levels.NumFeatureLevels = _countof(requested);
+        levels.pFeatureLevelsRequested = requested;
+        HRESULT hr = device->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS, &levels, sizeof(levels));
+        if (FAILED(hr))
+        {
+            err = "CheckFeatureSupport(FEATURE_LEVELS) failed: " + HexHr(hr);
+            return false;
+        }
+        caps.maxFeatureLevel = levels.MaxSupportedFeatureLevel;
+
+        caps.highestShaderModel = static_cast<D3D_SHADER_MODEL>(0);
+        for (unsigned candidate = 0x69; candidate >= 0x50; --candidate)
+        {
+            D3D12_FEATURE_DATA_SHADER_MODEL sm = {};
+            sm.HighestShaderModel = static_cast<D3D_SHADER_MODEL>(candidate);
+            hr = device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm));
+            if (SUCCEEDED(hr))
+            {
+                caps.highestShaderModel = sm.HighestShaderModel;
+                break;
+            }
+        }
+        if (static_cast<unsigned>(caps.highestShaderModel) == 0)
+        {
+            err = "could not determine highest shader model";
+            return false;
+        }
+
+        caps.options = {};
+        caps.hrOptions = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &caps.options, sizeof(caps.options));
+        caps.options1 = {};
+        caps.hrOptions1 = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &caps.options1, sizeof(caps.options1));
+        caps.options2 = {};
+        caps.hrOptions2 = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &caps.options2, sizeof(caps.options2));
+        caps.options3 = {};
+        caps.hrOptions3 = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &caps.options3, sizeof(caps.options3));
+        caps.options4 = {};
+        caps.hrOptions4 = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &caps.options4, sizeof(caps.options4));
+        caps.options5 = {};
+        caps.hrOptions5 = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &caps.options5, sizeof(caps.options5));
+        if (FAILED(caps.hrOptions))
+        {
+            err = "CheckFeatureSupport(D3D12_OPTIONS) failed: " + HexHr(caps.hrOptions);
+            return false;
+        }
+        return true;
+    }
+
+    std::vector<std::pair<std::string, std::string>> BuildCapsFields(
+        const Caps& caps, const AdapterEntry& adapter, size_t adapterIndex, const D3D12Api& api, const Options& opts)
+    {
+        std::vector<std::pair<std::string, std::string>> f;
+        auto add = [&](const std::string& k, const std::string& v)
+        {
+            f.emplace_back(k, SanitizeLine(v));
+        };
+        auto addBool = [&](const std::string& k, bool v)
+        {
+            f.emplace_back(k, v ? "1" : "0");
+        };
+        add("os_version", OsVersionString());
+        add("d3d12_mode", opts.useProxy ? "proxy" : "system");
+        add("d3d12_module", WideToUtf8(api.modulePath.c_str()));
+        addBool("debug_requested", opts.debug);
+        addBool("gpu_validation_requested", opts.gpuValidation);
+        add("adapter_index", FormatString("%zu", adapterIndex));
+        add("adapter_description", WideToUtf8(adapter.desc.Description));
+        add("adapter_vendor_id", FormatString("0x%04X", adapter.desc.VendorId));
+        add("adapter_device_id", FormatString("0x%04X", adapter.desc.DeviceId));
+        add("adapter_subsys_id", FormatString("0x%08X", adapter.desc.SubSysId));
+        add("adapter_revision", FormatString("%u", adapter.desc.Revision));
+        add("adapter_dedicated_video_memory_mb", FormatString("%llu",
+            static_cast<unsigned long long>(adapter.desc.DedicatedVideoMemory / (1024ull * 1024ull))));
+        add("adapter_luid", FormatString("0x%08lX%08lX",
+            static_cast<unsigned long>(adapter.desc.AdapterLuid.HighPart),
+            static_cast<unsigned long>(adapter.desc.AdapterLuid.LowPart)));
+        add("adapter_umd_version", WideToUtf8(adapter.umdVersion.c_str()));
+        add("adapter_probed_max_feature_level", WideToUtf8(FeatureLevelToName(adapter.maxLevel).c_str()));
+
+        add("max_feature_level", WideToUtf8(FeatureLevelToName(caps.maxFeatureLevel).c_str()));
+        add("highest_shader_model", ShaderModelString(caps.highestShaderModel));
+        add("highest_shader_model_hex", FormatString("0x%X", static_cast<unsigned>(caps.highestShaderModel)));
+
+        add("hr_options", HexHr(caps.hrOptions));
+        add("hr_options1", HexHr(caps.hrOptions1));
+        add("hr_options2", HexHr(caps.hrOptions2));
+        add("hr_options3", HexHr(caps.hrOptions3));
+        add("hr_options4", HexHr(caps.hrOptions4));
+        add("hr_options5", HexHr(caps.hrOptions5));
+
+        addBool("double_precision_float_shader_ops", caps.options.DoublePrecisionFloatShaderOps != FALSE);
+        addBool("output_merger_logic_op", caps.options.OutputMergerLogicOp != FALSE);
+        add("min_precision_support_hex", FormatString("0x%X", static_cast<unsigned>(caps.options.MinPrecisionSupport)));
+        add("min_precision_support", FormatString("%u", static_cast<unsigned>(caps.options.MinPrecisionSupport)));
+        add("tiled_resources_tier", FormatString("%u", static_cast<unsigned>(caps.options.TiledResourcesTier)));
+        add("resource_binding_tier", FormatString("%u", static_cast<unsigned>(caps.options.ResourceBindingTier)));
+        addBool("ps_specified_stencil_ref_supported", caps.options.PSSpecifiedStencilRefSupported != FALSE);
+        addBool("typed_uav_load_additional_formats", caps.options.TypedUAVLoadAdditionalFormats != FALSE);
+        addBool("rovs_supported", caps.options.ROVsSupported != FALSE);
+        add("conservative_rasterization_tier", FormatString("%u", static_cast<unsigned>(caps.options.ConservativeRasterizationTier)));
+        add("max_gpu_va_bits_per_resource", FormatString("%u", caps.options.MaxGPUVirtualAddressBitsPerResource));
+        addBool("standard_swizzle_64kb_supported", caps.options.StandardSwizzle64KBSupported != FALSE);
+        add("cross_node_sharing_tier", FormatString("%u", static_cast<unsigned>(caps.options.CrossNodeSharingTier)));
+        addBool("cross_adapter_row_major_texture_supported", caps.options.CrossAdapterRowMajorTextureSupported != FALSE);
+        addBool("vp_rt_array_index_without_gs_supported",
+            caps.options.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation != FALSE);
+        add("resource_heap_tier", FormatString("%u", static_cast<unsigned>(caps.options.ResourceHeapTier)));
+
+        addBool("wave_ops", caps.options1.WaveOps != FALSE);
+        add("wave_lane_count_min", FormatString("%u", caps.options1.WaveLaneCountMin));
+        add("wave_lane_count_max", FormatString("%u", caps.options1.WaveLaneCountMax));
+        add("wave_total_lane_count", FormatString("%u", caps.options1.TotalLaneCount));
+        addBool("expanded_compute_resource_states", caps.options1.ExpandedComputeResourceStates != FALSE);
+        addBool("int64_shader_ops", caps.options1.Int64ShaderOps != FALSE);
+
+        addBool("depth_bounds_test_supported", caps.options2.DepthBoundsTestSupported != FALSE);
+        add("programmable_sample_positions_tier", FormatString("%u", static_cast<unsigned>(caps.options2.ProgrammableSamplePositionsTier)));
+
+        addBool("copy_queue_timestamp_queries_supported", caps.options3.CopyQueueTimestampQueriesSupported != FALSE);
+        addBool("casting_fully_typed_format_supported", caps.options3.CastingFullyTypedFormatSupported != FALSE);
+        add("write_buffer_immediate_support_flags_hex", FormatString("0x%X",
+            static_cast<unsigned>(caps.options3.WriteBufferImmediateSupportFlags)));
+        add("view_instancing_tier", FormatString("%u", static_cast<unsigned>(caps.options3.ViewInstancingTier)));
+        addBool("barycentrics_supported", caps.options3.BarycentricsSupported != FALSE);
+
+        addBool("msaa64kb_aligned_texture_supported", caps.options4.MSAA64KBAlignedTextureSupported != FALSE);
+        add("shared_resource_compatibility_tier", FormatString("%u", static_cast<unsigned>(caps.options4.SharedResourceCompatibilityTier)));
+        addBool("native_16bit_shader_ops_supported", caps.options4.Native16BitShaderOpsSupported != FALSE);
+
+        addBool("srv_only_tiled_resource_tier3", caps.options5.SRVOnlyTiledResourceTier3 != FALSE);
+        add("render_passes_tier", FormatString("%u", static_cast<unsigned>(caps.options5.RenderPassesTier)));
+        add("raytracing_tier", FormatString("%u", static_cast<unsigned>(caps.options5.RaytracingTier)));
+        return f;
+    }
+
+    // ------------------------------------------------------------------
+    // Format table, value encoder/decoder helpers
+    // ------------------------------------------------------------------
+
+    enum class FmtFamily { Float, Unorm, Snorm, Uint, Sint };
+    enum class PackKind { F32, F16, R11G11B10, Bits };
+
+    struct FormatInfo
+    {
+        DXGI_FORMAT format;
+        const char* name;
+        FmtFamily family;
+        PackKind pack;
+        UINT components;
+        UINT bytes;
+        UINT bits[4];
+        UINT shifts[4];
+        int group; // 0 = baseline, 1 = supported-as-a-set, 2 = optional/individual
+    };
+
+    FormatInfo MakeF32(const char* name, DXGI_FORMAT fmt, UINT comps, int group)
+    {
+        FormatInfo fi = {};
+        fi.format = fmt; fi.name = name; fi.family = FmtFamily::Float; fi.pack = PackKind::F32;
+        fi.components = comps; fi.bytes = 4 * comps; fi.group = group;
+        return fi;
+    }
+    FormatInfo MakeF16(const char* name, DXGI_FORMAT fmt, UINT comps, int group)
+    {
+        FormatInfo fi = {};
+        fi.format = fmt; fi.name = name; fi.family = FmtFamily::Float; fi.pack = PackKind::F16;
+        fi.components = comps; fi.bytes = 2 * comps; fi.group = group;
+        return fi;
+    }
+    FormatInfo MakeR11(const char* name, DXGI_FORMAT fmt, int group)
+    {
+        FormatInfo fi = {};
+        fi.format = fmt; fi.name = name; fi.family = FmtFamily::Float; fi.pack = PackKind::R11G11B10;
+        fi.components = 3; fi.bytes = 4; fi.group = group;
+        return fi;
+    }
+    FormatInfo MakeBits(const char* name, DXGI_FORMAT fmt, FmtFamily fam, UINT comps, UINT bytes,
+                        UINT b0, UINT s0, UINT b1, UINT s1, UINT b2, UINT s2, UINT b3, UINT s3, int group)
+    {
+        FormatInfo fi = {};
+        fi.format = fmt; fi.name = name; fi.family = fam; fi.pack = PackKind::Bits;
+        fi.components = comps; fi.bytes = bytes; fi.group = group;
+        fi.bits[0] = b0; fi.shifts[0] = s0;
+        fi.bits[1] = b1; fi.shifts[1] = s1;
+        fi.bits[2] = b2; fi.shifts[2] = s2;
+        fi.bits[3] = b3; fi.shifts[3] = s3;
+        return fi;
+    }
+
+    std::vector<FormatInfo> BuildFormatTable()
+    {
+        std::vector<FormatInfo> t;
+        const FmtFamily F = FmtFamily::Float, U = FmtFamily::Unorm, SN = FmtFamily::Snorm,
+                         UI = FmtFamily::Uint, SI = FmtFamily::Sint;
+
+        // Baseline (always supported).
+        t.push_back(MakeBits("R32_FLOAT", DXGI_FORMAT_R32_FLOAT, F, 1, 4, 32, 0, 0, 0, 0, 0, 0, 0, 0));
+        t.push_back(MakeBits("R32_UINT", DXGI_FORMAT_R32_UINT, UI, 1, 4, 32, 0, 0, 0, 0, 0, 0, 0, 0));
+        t.push_back(MakeBits("R32_SINT", DXGI_FORMAT_R32_SINT, SI, 1, 4, 32, 0, 0, 0, 0, 0, 0, 0, 0));
+
+        // Supported as a set (15 formats).
+        t.push_back(MakeF32("R32G32B32A32_FLOAT", DXGI_FORMAT_R32G32B32A32_FLOAT, 4, 1));
+        t.push_back(MakeBits("R32G32B32A32_UINT", DXGI_FORMAT_R32G32B32A32_UINT, UI, 4, 16, 32, 0, 32, 32, 32, 64, 32, 96, 1));
+        t.push_back(MakeBits("R32G32B32A32_SINT", DXGI_FORMAT_R32G32B32A32_SINT, SI, 4, 16, 32, 0, 32, 32, 32, 64, 32, 96, 1));
+        t.push_back(MakeF16("R16G16B16A16_FLOAT", DXGI_FORMAT_R16G16B16A16_FLOAT, 4, 1));
+        t.push_back(MakeBits("R16G16B16A16_UINT", DXGI_FORMAT_R16G16B16A16_UINT, UI, 4, 8, 16, 0, 16, 16, 16, 32, 16, 48, 1));
+        t.push_back(MakeBits("R16G16B16A16_SINT", DXGI_FORMAT_R16G16B16A16_SINT, SI, 4, 8, 16, 0, 16, 16, 16, 32, 16, 48, 1));
+        t.push_back(MakeBits("R8G8B8A8_UNORM", DXGI_FORMAT_R8G8B8A8_UNORM, U, 4, 4, 8, 0, 8, 8, 8, 16, 8, 24, 1));
+        t.push_back(MakeBits("R8G8B8A8_UINT", DXGI_FORMAT_R8G8B8A8_UINT, UI, 4, 4, 8, 0, 8, 8, 8, 16, 8, 24, 1));
+        t.push_back(MakeBits("R8G8B8A8_SINT", DXGI_FORMAT_R8G8B8A8_SINT, SI, 4, 4, 8, 0, 8, 8, 8, 16, 8, 24, 1));
+        t.push_back(MakeF16("R16_FLOAT", DXGI_FORMAT_R16_FLOAT, 1, 1));
+        t.push_back(MakeBits("R16_UINT", DXGI_FORMAT_R16_UINT, UI, 1, 2, 16, 0, 0, 0, 0, 0, 0, 0, 1));
+        t.push_back(MakeBits("R16_SINT", DXGI_FORMAT_R16_SINT, SI, 1, 2, 16, 0, 0, 0, 0, 0, 0, 0, 1));
+        t.push_back(MakeBits("R8_UNORM", DXGI_FORMAT_R8_UNORM, U, 1, 1, 8, 0, 0, 0, 0, 0, 0, 0, 1));
+        t.push_back(MakeBits("R8_UINT", DXGI_FORMAT_R8_UINT, UI, 1, 1, 8, 0, 0, 0, 0, 0, 0, 0, 1));
+        t.push_back(MakeBits("R8_SINT", DXGI_FORMAT_R8_SINT, SI, 1, 1, 8, 0, 0, 0, 0, 0, 0, 0, 1));
+
+        // Optionally and individually supported formats.
+        t.push_back(MakeBits("R16G16B16A16_UNORM", DXGI_FORMAT_R16G16B16A16_UNORM, U, 4, 8, 16, 0, 16, 16, 16, 32, 16, 48, 2));
+        t.push_back(MakeBits("R16G16B16A16_SNORM", DXGI_FORMAT_R16G16B16A16_SNORM, SN, 4, 8, 16, 0, 16, 16, 16, 32, 16, 48, 2));
+        t.push_back(MakeF32("R32G32_FLOAT", DXGI_FORMAT_R32G32_FLOAT, 2, 2));
+        t.push_back(MakeBits("R32G32_UINT", DXGI_FORMAT_R32G32_UINT, UI, 2, 8, 32, 0, 32, 32, 0, 0, 0, 0, 2));
+        t.push_back(MakeBits("R32G32_SINT", DXGI_FORMAT_R32G32_SINT, SI, 2, 8, 32, 0, 32, 32, 0, 0, 0, 0, 2));
+        t.push_back(MakeBits("R10G10B10A2_UNORM", DXGI_FORMAT_R10G10B10A2_UNORM, U, 4, 4, 10, 0, 10, 10, 10, 20, 2, 30, 2));
+        t.push_back(MakeBits("R10G10B10A2_UINT", DXGI_FORMAT_R10G10B10A2_UINT, UI, 4, 4, 10, 0, 10, 10, 10, 20, 2, 30, 2));
+        t.push_back(MakeR11("R11G11B10_FLOAT", DXGI_FORMAT_R11G11B10_FLOAT, 2));
+        t.push_back(MakeBits("R8G8B8A8_SNORM", DXGI_FORMAT_R8G8B8A8_SNORM, SN, 4, 4, 8, 0, 8, 8, 8, 16, 8, 24, 2));
+        t.push_back(MakeF16("R16G16_FLOAT", DXGI_FORMAT_R16G16_FLOAT, 2, 2));
+        t.push_back(MakeBits("R16G16_UNORM", DXGI_FORMAT_R16G16_UNORM, U, 2, 4, 16, 0, 16, 16, 0, 0, 0, 0, 2));
+        t.push_back(MakeBits("R16G16_UINT", DXGI_FORMAT_R16G16_UINT, UI, 2, 4, 16, 0, 16, 16, 0, 0, 0, 0, 2));
+        t.push_back(MakeBits("R16G16_SNORM", DXGI_FORMAT_R16G16_SNORM, SN, 2, 4, 16, 0, 16, 16, 0, 0, 0, 0, 2));
+        t.push_back(MakeBits("R16G16_SINT", DXGI_FORMAT_R16G16_SINT, SI, 2, 4, 16, 0, 16, 16, 0, 0, 0, 0, 2));
+        t.push_back(MakeBits("R8G8_UNORM", DXGI_FORMAT_R8G8_UNORM, U, 2, 2, 8, 0, 8, 8, 0, 0, 0, 0, 2));
+        t.push_back(MakeBits("R8G8_UINT", DXGI_FORMAT_R8G8_UINT, UI, 2, 2, 8, 0, 8, 8, 0, 0, 0, 0, 2));
+        t.push_back(MakeBits("R8G8_SNORM", DXGI_FORMAT_R8G8_SNORM, SN, 2, 2, 8, 0, 8, 8, 0, 0, 0, 0, 2));
+        t.push_back(MakeBits("R8G8_SINT", DXGI_FORMAT_R8G8_SINT, SI, 2, 2, 8, 0, 8, 8, 0, 0, 0, 0, 2));
+        t.push_back(MakeBits("R16_UNORM", DXGI_FORMAT_R16_UNORM, U, 1, 2, 16, 0, 0, 0, 0, 0, 0, 0, 2));
+        t.push_back(MakeBits("R16_SNORM", DXGI_FORMAT_R16_SNORM, SN, 1, 2, 16, 0, 0, 0, 0, 0, 0, 0, 2));
+        t.push_back(MakeBits("R8_SNORM", DXGI_FORMAT_R8_SNORM, SN, 1, 1, 8, 0, 0, 0, 0, 0, 0, 0, 2));
+        t.push_back(MakeBits("A8_UNORM", DXGI_FORMAT_A8_UNORM, U, 1, 1, 8, 0, 0, 0, 0, 0, 0, 0, 2));
+        // Packed BGR formats put R in the low bits, G next, B next, A highest;
+        // shader components are still R,G,B[,A].
+        t.push_back(MakeBits("B5G6R5_UNORM", DXGI_FORMAT_B5G6R5_UNORM, U, 3, 2, 5, 0, 6, 5, 5, 11, 0, 0, 2));
+        t.push_back(MakeBits("B5G5R5A1_UNORM", DXGI_FORMAT_B5G5R5A1_UNORM, U, 4, 2, 5, 0, 5, 5, 5, 10, 1, 15, 2));
+        t.push_back(MakeBits("B4G4R4A4_UNORM", DXGI_FORMAT_B4G4R4A4_UNORM, U, 4, 2, 4, 0, 4, 4, 4, 8, 4, 12, 2));
+        return t;
+    }
+
+    const std::vector<FormatInfo>& FormatTable()
+    {
+        static const std::vector<FormatInfo> table = BuildFormatTable();
+        return table;
+    }
+
+    const FormatInfo* FindFormat(const std::wstring& name)
+    {
+        std::string n = WideToUtf8(name.c_str());
+        for (const FormatInfo& fi : FormatTable())
+        {
+            if (_stricmp(fi.name, n.c_str()) == 0)
+            {
+                return &fi;
+            }
+        }
+        return nullptr;
+    }
+
+    float MakeFloatValue(UINT i, UINT c)
+    {
+        return 0.25f * static_cast<float>((i + c) % 5u);
+    }
+
+    UINT16 FloatToHalf(float f)
+    {
+        UINT32 bits = 0;
+        memcpy(&bits, &f, 4);
+        const UINT32 sign = (bits >> 16) & 0x8000u;
+        if ((bits & 0x7FFFFFFFu) == 0)
+        {
+            return static_cast<UINT16>(sign);
+        }
+        int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127 + 15;
+        UINT32 mant = bits & 0x7FFFFFu;
+        if (exp <= 0)
+        {
+            if (exp < -10)
+            {
+                return static_cast<UINT16>(sign);
+            }
+            mant |= 0x800000u;
+            const UINT32 m = mant >> (14 - exp);
+            return static_cast<UINT16>(sign | m);
+        }
+        if (exp >= 31)
+        {
+            return static_cast<UINT16>(sign | 0x7C00u);
+        }
+        UINT32 m = mant >> 13;
+        const UINT32 rem = mant & 0x1FFFu;
+        if (rem > 0x1000u || (rem == 0x1000u && (m & 1u)))
+        {
+            ++m;
+            if (m == 0x400u)
+            {
+                m = 0;
+                ++exp;
+            }
+        }
+        return static_cast<UINT16>(sign | (static_cast<UINT32>(exp) << 10) | m);
+    }
+
+    UINT32 PackUnsignedFloat(float f, int mantBits)
+    {
+        if (f == 0.0f)
+        {
+            return 0;
+        }
+        UINT32 bits = 0;
+        memcpy(&bits, &f, 4);
+        const int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127 + 15;
+        const UINT32 mant = bits & 0x7FFFFFu;
+        return (static_cast<UINT32>(exp) << mantBits) | (mant >> (23 - mantBits));
+    }
+
+    UINT64 BitMask(UINT bits)
+    {
+        return bits >= 64 ? ~0ull : ((1ull << bits) - 1ull);
+    }
+
+    void EncodeElem(const FormatInfo& fi, UINT i, BYTE* out)
+    {
+        memset(out, 0, fi.bytes);
+        float fv[4] = {};
+        UINT32 uv[4] = {};
+        INT32 sv[4] = {};
+        for (UINT c = 0; c < fi.components && c < 4; ++c)
+        {
+            fv[c] = MakeFloatValue(i, c);
+            uv[c] = i * 3u + c * 7u + 1u;
+            sv[c] = static_cast<INT32>(i) * 3 - 20 + static_cast<INT32>(c) * 5;
+        }
+        switch (fi.pack)
+        {
+        case PackKind::F32:
+            for (UINT c = 0; c < fi.components; ++c)
+            {
+                memcpy(out + 4 * c, &fv[c], 4);
+            }
+            break;
+        case PackKind::F16:
+            for (UINT c = 0; c < fi.components; ++c)
+            {
+                const UINT16 h = FloatToHalf(fv[c]);
+                memcpy(out + 2 * c, &h, 2);
+            }
+            break;
+        case PackKind::R11G11B10:
+        {
+            const UINT32 p = PackUnsignedFloat(fv[0], 6) |
+                (PackUnsignedFloat(fv[1], 6) << 11) |
+                (PackUnsignedFloat(fv[2], 5) << 22);
+            memcpy(out, &p, 4);
+            break;
+        }
+        case PackKind::Bits:
+        {
+            // Up to 16 bytes per element; accumulate in two 64-bit words so shifts
+            // of 64/96 (4x32-bit UINT/SINT) never hit undefined 64-bit shift counts.
+            UINT64 lo = 0;
+            UINT64 hi = 0;
+            for (UINT c = 0; c < fi.components; ++c)
+            {
+                const UINT bits = fi.bits[c];
+                UINT64 q = 0;
+                if (fi.family == FmtFamily::Float)
+                {
+                    // R32_FLOAT is stored via the packed-bits path as a single 32-bit field.
+                    UINT32 fb = 0;
+                    memcpy(&fb, &fv[c], 4);
+                    q = static_cast<UINT64>(fb) & BitMask(bits);
+                }
+                else if (fi.family == FmtFamily::Uint)
+                {
+                    q = static_cast<UINT64>(uv[c]) & BitMask(bits);
+                }
+                else if (fi.family == FmtFamily::Sint)
+                {
+                    q = static_cast<UINT64>(static_cast<UINT32>(sv[c])) & BitMask(bits);
+                }
+                else if (fi.family == FmtFamily::Unorm)
+                {
+                    const UINT64 maxv = BitMask(bits);
+                    q = static_cast<UINT64>(floorf(fv[c] * static_cast<float>(maxv) + 0.5f)) & maxv;
+                }
+                else // Snorm
+                {
+                    const UINT64 maxv = BitMask(bits - 1);
+                    q = static_cast<UINT64>(floorf(fv[c] * static_cast<float>(maxv) + 0.5f)) & BitMask(bits);
+                }
+                const UINT shift = fi.shifts[c];
+                if (shift < 64)
+                {
+                    lo |= q << shift;
+                }
+                else
+                {
+                    hi |= q << (shift - 64);
+                }
+            }
+            for (UINT b = 0; b < fi.bytes; ++b)
+            {
+                const UINT64 word = b < 8 ? lo : hi;
+                out[b] = static_cast<BYTE>((word >> (8 * (b & 7))) & 0xFF);
+            }
+            break;
+        }
+        }
+    }
+
+    bool CompareLoadLane(const FormatInfo& fi, UINT i, UINT c, UINT32 actualBits, std::string& why)
+    {
+        if (fi.family == FmtFamily::Float)
+        {
+            const float expected = MakeFloatValue(i, c);
+            float actual = 0.0f;
+            memcpy(&actual, &actualBits, 4);
+            if (isnan(actual) || actual != expected)
+            {
+                why = FormatString("elem %u comp %u: expected %.9g got %.9g", i, c, expected, actual);
+                return false;
+            }
+            return true;
+        }
+        if (fi.family == FmtFamily::Uint)
+        {
+            const UINT32 expected = (i * 3u + c * 7u + 1u) & static_cast<UINT32>(BitMask(fi.bits[c]));
+            if (actualBits != expected)
+            {
+                why = FormatString("elem %u comp %u: expected %u got %u", i, c, expected, actualBits);
+                return false;
+            }
+            return true;
+        }
+        if (fi.family == FmtFamily::Sint)
+        {
+            const UINT32 mask = static_cast<UINT32>(BitMask(fi.bits[c]));
+            UINT32 raw = actualBits & mask;
+            const UINT signBit = 1u << (fi.bits[c] - 1);
+            if (raw & signBit)
+            {
+                raw |= ~mask;
+            }
+            const INT32 actual = static_cast<INT32>(raw);
+            const INT32 expected = static_cast<INT32>(i) * 3 - 20 + static_cast<INT32>(c) * 5;
+            if (actual != expected)
+            {
+                why = FormatString("elem %u comp %u: expected %d got %d", i, c, expected, actual);
+                return false;
+            }
+            return true;
+        }
+        // Unorm / Snorm
+        const float expected = MakeFloatValue(i, c);
+        float actual = 0.0f;
+        memcpy(&actual, &actualBits, 4);
+        const UINT bits = fi.bits[c];
+        const float maxv = fi.family == FmtFamily::Unorm
+            ? static_cast<float>((1u << bits) - 1u)
+            : static_cast<float>((1u << (bits - 1)) - 1u);
+        const float tolerance = 1.0f / maxv + 1e-6f;
+        if (isnan(actual) || fabsf(actual - expected) > tolerance)
+        {
+            why = FormatString("elem %u comp %u: expected %.9g got %.9g (tol %.9g)", i, c, expected, actual, tolerance);
+            return false;
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Shader blobs
+    // ------------------------------------------------------------------
+
+    struct ShaderBlob
+    {
+        const char* name;
+        const unsigned char* data;
+        size_t size;
+    };
+
+    const ShaderBlob kTypedStoreBlobs[] =
+    {
+        { "f1", g_sh_typed_store_f1, sizeof(g_sh_typed_store_f1) },
+        { "f2", g_sh_typed_store_f2, sizeof(g_sh_typed_store_f2) },
+        { "f3", g_sh_typed_store_f3, sizeof(g_sh_typed_store_f3) },
+        { "f4", g_sh_typed_store_f4, sizeof(g_sh_typed_store_f4) },
+        { "u1", g_sh_typed_store_u1, sizeof(g_sh_typed_store_u1) },
+        { "u2", g_sh_typed_store_u2, sizeof(g_sh_typed_store_u2) },
+        { "u4", g_sh_typed_store_u4, sizeof(g_sh_typed_store_u4) },
+        { "i1", g_sh_typed_store_i1, sizeof(g_sh_typed_store_i1) },
+        { "i2", g_sh_typed_store_i2, sizeof(g_sh_typed_store_i2) },
+        { "i4", g_sh_typed_store_i4, sizeof(g_sh_typed_store_i4) },
+    };
+
+    const ShaderBlob kTypedLoadBlobs[] =
+    {
+        { "f1", g_sh_typed_load_f1, sizeof(g_sh_typed_load_f1) },
+        { "f2", g_sh_typed_load_f2, sizeof(g_sh_typed_load_f2) },
+        { "f3", g_sh_typed_load_f3, sizeof(g_sh_typed_load_f3) },
+        { "f4", g_sh_typed_load_f4, sizeof(g_sh_typed_load_f4) },
+        { "u1", g_sh_typed_load_u1, sizeof(g_sh_typed_load_u1) },
+        { "u2", g_sh_typed_load_u2, sizeof(g_sh_typed_load_u2) },
+        { "u4", g_sh_typed_load_u4, sizeof(g_sh_typed_load_u4) },
+        { "i1", g_sh_typed_load_i1, sizeof(g_sh_typed_load_i1) },
+        { "i2", g_sh_typed_load_i2, sizeof(g_sh_typed_load_i2) },
+        { "i4", g_sh_typed_load_i4, sizeof(g_sh_typed_load_i4) },
+    };
+
+    const ShaderBlob* SelectTypedBlob(const ShaderBlob* blobs, size_t count, const FormatInfo& fi)
+    {
+        char fam = 'f';
+        switch (fi.family)
+        {
+        case FmtFamily::Float: case FmtFamily::Unorm: case FmtFamily::Snorm: fam = 'f'; break;
+        case FmtFamily::Uint: fam = 'u'; break;
+        case FmtFamily::Sint: fam = 'i'; break;
+        }
+        char name[8] = {};
+        _snprintf_s(name, _countof(name), _TRUNCATE, "%c%u", fam, fi.components);
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (strcmp(blobs[i].name, name) == 0)
+            {
+                return &blobs[i];
+            }
+        }
+        return nullptr;
+    }
+
+    const ShaderBlob* FindUavSlotsBlob(UINT slots)
+    {
+        static const ShaderBlob blobs[] =
+        {
+            { "8", g_sh_uav_slots_8, sizeof(g_sh_uav_slots_8) },
+            { "9", g_sh_uav_slots_9, sizeof(g_sh_uav_slots_9) },
+            { "64", g_sh_uav_slots_64, sizeof(g_sh_uav_slots_64) },
+            { "65", g_sh_uav_slots_65, sizeof(g_sh_uav_slots_65) },
+        };
+        for (const ShaderBlob& b : blobs)
+        {
+            if (static_cast<UINT>(atoi(b.name)) == slots)
+            {
+                return &b;
+            }
+        }
+        return nullptr;
+    }
+
+    // ------------------------------------------------------------------
+    // Device + debug layer context
+    // ------------------------------------------------------------------
+
+    struct DeviceContext
+    {
+        ComPtr<ID3D12Device> device;
+        ComPtr<ID3D12InfoQueue> infoQueue;
+        ComPtr<ID3D12Debug> debugController;
+        bool debugActive = false;
+    };
+
+    // Returns false if the requested debug layer is unavailable (caller skips).
+    bool EnableDebugLayer(const D3D12Api& api, const Options& opts, DeviceContext& ctx, ResultLog& log)
+    {
+        ctx.debugActive = false;
+        if (!opts.debug)
+        {
+            return true;
+        }
+        if (api.getDebugInterface == nullptr)
+        {
+            log.kv("hr_debug_interface", "0x80070002");
+            log.set("SKIPPED_DEBUG_UNAVAILABLE", "SKIP", "D3D12GetDebugInterface export missing");
+            return false;
+        }
+        HRESULT hr = api.getDebugInterface(__uuidof(ID3D12Debug), reinterpret_cast<void**>(ctx.debugController.GetAddressOf()));
+        log.kvHr("hr_debug_interface", hr);
+        if (FAILED(hr) || ctx.debugController == nullptr)
+        {
+            log.set("SKIPPED_DEBUG_UNAVAILABLE", "SKIP", "D3D12GetDebugInterface failed: " + HexHr(hr));
+            return false;
+        }
+        ctx.debugController->EnableDebugLayer();
+        ctx.debugActive = true;
+        log.kvBool("debug_layer_enabled", true);
+        if (opts.gpuValidation)
+        {
+            ComPtr<ID3D12Debug1> debug1;
+            if (SUCCEEDED(ctx.debugController.As(&debug1)))
+            {
+                debug1->SetEnableGPUBasedValidation(TRUE);
+                log.kvBool("gpu_based_validation_enabled", true);
+            }
+            else
+            {
+                log.kvBool("gpu_based_validation_enabled", false);
+                log.set("SKIPPED_GPU_VALIDATION_UNAVAILABLE", "SKIP", "GPU-based validation requested but ID3D12Debug1 unavailable");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    HRESULT CreateDeviceOnAdapter(const D3D12Api& api, IDXGIAdapter* adapter, D3D_FEATURE_LEVEL level,
+                                  DeviceContext& ctx, bool attachInfoQueue)
+    {
+        ctx.device.Reset();
+        ctx.infoQueue.Reset();
+        HRESULT hr = api.createDevice(adapter, level, IID_PPV_ARGS(&ctx.device));
+        if (SUCCEEDED(hr) && attachInfoQueue && ctx.device != nullptr)
+        {
+            if (FAILED(ctx.device.As(&ctx.infoQueue)))
+            {
+                ctx.infoQueue.Reset();
+            }
+        }
+        return hr;
+    }
+
+    const char* SeverityName(D3D12_MESSAGE_SEVERITY sev)
+    {
+        switch (sev)
+        {
+        case D3D12_MESSAGE_SEVERITY_CORRUPTION: return "CORRUPTION";
+        case D3D12_MESSAGE_SEVERITY_ERROR: return "ERROR";
+        case D3D12_MESSAGE_SEVERITY_WARNING: return "WARNING";
+        case D3D12_MESSAGE_SEVERITY_INFO: return "INFO";
+        case D3D12_MESSAGE_SEVERITY_MESSAGE: return "MESSAGE";
+        default: return "OTHER";
+        }
+    }
+
+    void DrainDebugMessages(ResultLog& log, DeviceContext& ctx, const char* phase)
+    {
+        if (ctx.infoQueue == nullptr)
+        {
+            return;
+        }
+        const UINT64 count = ctx.infoQueue->GetNumStoredMessages();
+        unsigned errors = 0, warnings = 0, infos = 0, others = 0;
+        const UINT64 limit = count > 128 ? 128 : count;
+        for (UINT64 i = 0; i < limit; ++i)
+        {
+            SIZE_T len = 0;
+            if (FAILED(ctx.infoQueue->GetMessage(i, nullptr, &len)) || len == 0)
+            {
+                continue;
+            }
+            std::vector<BYTE> buffer(len);
+            D3D12_MESSAGE* msg = reinterpret_cast<D3D12_MESSAGE*>(buffer.data());
+            if (FAILED(ctx.infoQueue->GetMessage(i, msg, &len)))
+            {
+                continue;
+            }
+            switch (msg->Severity)
+            {
+            case D3D12_MESSAGE_SEVERITY_CORRUPTION:
+            case D3D12_MESSAGE_SEVERITY_ERROR: ++errors; break;
+            case D3D12_MESSAGE_SEVERITY_WARNING: ++warnings; break;
+            case D3D12_MESSAGE_SEVERITY_INFO:
+            case D3D12_MESSAGE_SEVERITY_MESSAGE: ++infos; break;
+            default: ++others; break;
+            }
+            const std::string desc = msg->pDescription != nullptr ? msg->pDescription : "";
+            log.kv(FormatString("debug_msg_%s_%llu", phase, static_cast<unsigned long long>(i)),
+                FormatString("sev=%s id=%d desc=%s", SeverityName(msg->Severity),
+                    static_cast<int>(msg->ID), SanitizeLine(desc).c_str()));
+        }
+        log.kv(FormatString("debug_msgs_%s", phase), static_cast<unsigned long long>(count));
+        log.kv(FormatString("debug_errors_%s", phase), static_cast<unsigned long long>(errors));
+        log.kv(FormatString("debug_warnings_%s", phase), static_cast<unsigned long long>(warnings));
+        log.kv(FormatString("debug_infos_%s", phase), static_cast<unsigned long long>(infos + others));
+        if (count > limit)
+        {
+            log.kv(FormatString("debug_msgs_%s_truncated", phase), static_cast<unsigned long long>(count - limit));
+        }
+        ctx.infoQueue->ClearStoredMessages();
+    }
+
+    // ------------------------------------------------------------------
+    // GPU helpers
+    // ------------------------------------------------------------------
+
+    bool IsDeviceRemovedHr(HRESULT hr)
+    {
+        return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_HUNG ||
+               hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+    }
+
+    struct Gpu
+    {
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        ComPtr<ID3D12Fence> fence;
+        HANDLE event = nullptr;
+        UINT64 fenceValue = 0;
+    };
+
+    HRESULT CreateGpu(ID3D12Device* device, Gpu& gpu, std::string& err)
+    {
+        D3D12_COMMAND_QUEUE_DESC qd = {};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        qd.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+        qd.NodeMask = 0;
+        HRESULT hr = device->CreateCommandQueue(&qd, IID_PPV_ARGS(&gpu.queue));
+        if (FAILED(hr)) { err = "CreateCommandQueue: " + HexHr(hr); return hr; }
+        hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&gpu.allocator));
+        if (FAILED(hr)) { err = "CreateCommandAllocator: " + HexHr(hr); return hr; }
+        hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, gpu.allocator.Get(), nullptr,
+            IID_PPV_ARGS(&gpu.list));
+        if (FAILED(hr)) { err = "CreateCommandList: " + HexHr(hr); return hr; }
+        hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gpu.fence));
+        if (FAILED(hr)) { err = "CreateFence: " + HexHr(hr); return hr; }
+        gpu.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (gpu.event == nullptr) { err = "CreateEvent failed"; return E_FAIL; }
+        // Command list starts open; close it so cases can Reset cleanly.
+        gpu.list->Close();
+        return S_OK;
+    }
+
+    void DestroyGpu(Gpu& gpu)
+    {
+        if (gpu.event != nullptr)
+        {
+            CloseHandle(gpu.event);
+            gpu.event = nullptr;
+        }
+        gpu.list.Reset();
+        gpu.fence.Reset();
+        gpu.allocator.Reset();
+        gpu.queue.Reset();
+    }
+
+    struct ExecResult
+    {
+        enum Status { Ok, Timeout, DeviceRemoved, Error } status = Error;
+        HRESULT hr = E_FAIL;
+        HRESULT removedReason = S_OK;
+    };
+
+    const char* ExecStatusName(ExecResult::Status s)
+    {
+        switch (s)
+        {
+        case ExecResult::Ok: return "Ok";
+        case ExecResult::Timeout: return "Timeout";
+        case ExecResult::DeviceRemoved: return "DeviceRemoved";
+        default: return "Error";
+        }
+    }
+
+    ExecResult ExecuteAndWait(ID3D12Device* device, Gpu& gpu, UINT timeoutMs)
+    {
+        ExecResult r;
+        r.hr = gpu.list->Close();
+        if (FAILED(r.hr))
+        {
+            r.status = IsDeviceRemovedHr(r.hr) ? ExecResult::DeviceRemoved : ExecResult::Error;
+            r.removedReason = device->GetDeviceRemovedReason();
+            return r;
+        }
+        ID3D12CommandList* lists[] = { gpu.list.Get() };
+        gpu.queue->ExecuteCommandLists(1, lists);
+
+        ++gpu.fenceValue;
+        r.hr = gpu.queue->Signal(gpu.fence.Get(), gpu.fenceValue);
+        if (FAILED(r.hr))
+        {
+            r.removedReason = device->GetDeviceRemovedReason();
+            r.status = (IsDeviceRemovedHr(r.hr) || FAILED(r.removedReason)) ? ExecResult::DeviceRemoved : ExecResult::Error;
+            return r;
+        }
+        if (gpu.fence->GetCompletedValue() < gpu.fenceValue)
+        {
+            r.hr = gpu.fence->SetEventOnCompletion(gpu.fenceValue, gpu.event);
+            if (FAILED(r.hr))
+            {
+                r.removedReason = device->GetDeviceRemovedReason();
+                r.status = (IsDeviceRemovedHr(r.hr) || FAILED(r.removedReason)) ? ExecResult::DeviceRemoved : ExecResult::Error;
+                return r;
+            }
+            const DWORD wait = WaitForSingleObject(gpu.event, timeoutMs);
+            if (wait != WAIT_OBJECT_0)
+            {
+                r.removedReason = device->GetDeviceRemovedReason();
+                if (FAILED(r.removedReason))
+                {
+                    r.status = ExecResult::DeviceRemoved;
+                }
+                else
+                {
+                    r.status = ExecResult::Timeout;
+                }
+                r.hr = E_FAIL;
+                return r;
+            }
+        }
+        r.removedReason = device->GetDeviceRemovedReason();
+        if (FAILED(r.removedReason))
+        {
+            r.status = ExecResult::DeviceRemoved;
+            r.hr = r.removedReason;
+            return r;
+        }
+        r.status = ExecResult::Ok;
+        r.hr = S_OK;
+        return r;
+    }
+
+    HRESULT CreateBuffer(ID3D12Device* device, D3D12_HEAP_TYPE heapType, UINT64 width,
+                         D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initialState,
+                         ComPtr<ID3D12Resource>& out)
+    {
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = heapType;
+        hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        hp.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+        hp.CreationNodeMask = 1;
+        hp.VisibleNodeMask = 1;
+        D3D12_RESOURCE_DESC rd = {};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Alignment = 0;
+        rd.Width = width;
+        rd.Height = 1;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_UNKNOWN;
+        rd.SampleDesc.Count = 1;
+        rd.SampleDesc.Quality = 0;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        rd.Flags = flags;
+        return device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, initialState, nullptr, IID_PPV_ARGS(&out));
+    }
+
+    HRESULT CreateUploadBuffer(ID3D12Device* device, const void* data, UINT64 size, ComPtr<ID3D12Resource>& out)
+    {
+        HRESULT hr = CreateBuffer(device, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ, out);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+        void* p = nullptr;
+        D3D12_RANGE readRange = { 0, 0 };
+        hr = out->Map(0, &readRange, &p);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+        if (data != nullptr)
+        {
+            memcpy(p, data, static_cast<size_t>(size));
+        }
+        else
+        {
+            memset(p, 0, static_cast<size_t>(size));
+        }
+        out->Unmap(0, nullptr);
+        return S_OK;
+    }
+
+    HRESULT CreateReadbackBuffer(ID3D12Device* device, UINT64 size, ComPtr<ID3D12Resource>& out)
+    {
+        return CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, size, D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST, out);
+    }
+
+    HRESULT CreateDefaultUavBuffer(ID3D12Device* device, UINT64 size, ComPtr<ID3D12Resource>& out)
+    {
+        return CreateBuffer(device, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON, out);
+    }
+
+    bool ReadBackBytes(ID3D12Resource* readback, UINT64 size, void* out)
+    {
+        void* p = nullptr;
+        D3D12_RANGE readRange = { 0, static_cast<SIZE_T>(size) };
+        if (FAILED(readback->Map(0, &readRange, &p)))
+        {
+            return false;
+        }
+        memcpy(out, p, static_cast<size_t>(size));
+        D3D12_RANGE written = { 0, 0 };
+        readback->Unmap(0, &written);
+        return true;
+    }
+
+    void Barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* res,
+                 D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+    {
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = res;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = before;
+        b.Transition.StateAfter = after;
+        list->ResourceBarrier(1, &b);
+    }
+
+    HRESULT CreateRootSignature(const D3D12Api& api, ID3D12Device* device,
+                                const D3D12_ROOT_SIGNATURE_DESC& desc,
+                                ComPtr<ID3D12RootSignature>& out, std::string& serErr)
+    {
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC vdesc = {};
+        vdesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+        vdesc.Desc_1_0 = desc;
+        ComPtr<ID3DBlob> blob;
+        ComPtr<ID3DBlob> errBlob;
+        HRESULT hr = api.serializeVersionedRootSignature(&vdesc, &blob, &errBlob);
+        if (FAILED(hr))
+        {
+            if (errBlob != nullptr)
+            {
+                serErr.assign(static_cast<const char*>(errBlob->GetBufferPointer()), errBlob->GetBufferSize());
+            }
+            return hr;
+        }
+        return device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&out));
+    }
+
+    HRESULT CreateComputePso(ID3D12Device* device, ID3D12RootSignature* rs,
+                             const unsigned char* code, SIZE_T size,
+                             ComPtr<ID3D12PipelineState>& out)
+    {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
+        d.pRootSignature = rs;
+        d.CS.pShaderBytecode = code;
+        d.CS.BytecodeLength = size;
+        d.NodeMask = 0;
+        return device->CreateComputePipelineState(&d, IID_PPV_ARGS(&out));
+    }
+
+    struct DescriptorHeap
+    {
+        ComPtr<ID3D12DescriptorHeap> heap;
+        UINT increment = 0;
+    };
+
+    HRESULT CreateUavDescriptorHeap(ID3D12Device* device, UINT count, DescriptorHeap& out)
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.NumDescriptors = count;
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        hd.NodeMask = 0;
+        HRESULT hr = device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&out.heap));
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+        out.increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        return S_OK;
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE CpuHandleAt(const DescriptorHeap& h, UINT index)
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE handle = h.heap->GetCPUDescriptorHandleForHeapStart();
+        handle.ptr += static_cast<SIZE_T>(index) * h.increment;
+        return handle;
+    }
+
+    D3D12_GPU_DESCRIPTOR_HANDLE GpuHandleAt(const DescriptorHeap& h, UINT index)
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE handle = h.heap->GetGPUDescriptorHandleForHeapStart();
+        handle.ptr += static_cast<SIZE_T>(index) * h.increment;
+        return handle;
+    }
+
+    void CreateBufferUav(ID3D12Device* device, const DescriptorHeap& h, UINT index,
+                         ID3D12Resource* resource, DXGI_FORMAT format, UINT numElements,
+                         D3D12_BUFFER_UAV_FLAGS uavFlags = D3D12_BUFFER_UAV_FLAG_NONE)
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC vd = {};
+        vd.Format = format;
+        vd.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        vd.Buffer.FirstElement = 0;
+        vd.Buffer.NumElements = numElements;
+        vd.Buffer.StructureByteStride = 0;
+        vd.Buffer.CounterOffsetInBytes = 0;
+        vd.Buffer.Flags = uavFlags;
+        device->CreateUnorderedAccessView(resource, nullptr, &vd, CpuHandleAt(h, index));
+    }
+
+    // Standard classification for an API failure that ended the pipeline.
+    std::string ClassifyApiFailure(HRESULT hr)
+    {
+        return IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : std::string("REJECT");
+    }
+
+    std::string VerdictFromExpectation(bool expectSuccess, const std::string& classification)
+    {
+        if (classification == "DEVICE_REMOVED" || classification == "TIMEOUT")
+        {
+            return "TDR";
+        }
+        if (classification == "HARNESS_ERROR")
+        {
+            return "HARNESS_ERROR";
+        }
+        if (classification.rfind("SKIPPED_", 0) == 0)
+        {
+            return "SKIP";
+        }
+        const bool ok = classification == "OK_CORRECT";
+        const bool rejected = classification.rfind("REJECT_", 0) == 0;
+        if (expectSuccess)
+        {
+            return ok ? "PASS" : "CONTRADICTS_REPORT";
+        }
+        if (rejected)
+        {
+            return "PASS";
+        }
+        return "CONTRADICTS_REPORT";
+    }
+
+    std::string VerdictFromObservation(const std::string& classification)
+    {
+        if (classification == "DEVICE_REMOVED" || classification == "TIMEOUT")
+        {
+            return "TDR";
+        }
+        if (classification == "HARNESS_ERROR")
+        {
+            return "HARNESS_ERROR";
+        }
+        if (classification.rfind("SKIPPED_", 0) == 0)
+        {
+            return "SKIP";
+        }
+        if (classification == "OK_INCORRECT")
+        {
+            return "CONTRADICTS_REPORT";
+        }
+        return "PASS";
+    }
+
+    // ------------------------------------------------------------------
+    // Case helpers
+    // ------------------------------------------------------------------
+
+    void InitLog(ResultLog& log, const Options& opts)
+    {
+        log.resultsDir = opts.resultsDir;
+        log.key = opts.key;
+        log.kv("case", WideToUtf8(opts.caseName.c_str()));
+        log.kv("key", SanitizeKey(opts.key));
+        log.kv("param", WideToUtf8(opts.param.c_str()));
+        log.kvBool("debug", opts.debug);
+        log.kvBool("gpu_validation", opts.gpuValidation);
+        log.kv("d3d12_mode", opts.useProxy ? "proxy" : "system");
+        log.kv("timeout_ms", static_cast<unsigned long long>(opts.timeoutMs));
+    }
+
+    void MarkStep(ResultLog& log, const std::string& step)
+    {
+        AppendProgress(log.resultsDir, "RUN " + SanitizeKey(log.key) + " " + step);
+        log.kv("last_step", step);
+    }
+
+    void AddCapsFieldsToLog(ResultLog& log, const std::vector<std::pair<std::string, std::string>>& fields)
+    {
+        for (const auto& kv : fields)
+        {
+            log.kv(kv.first, kv.second);
+        }
+    }
+
+    bool OpenDeviceAndCaps(const D3D12Api& api, const Options& opts, const AdapterEntry& adapter,
+                           size_t adapterIndex, DeviceContext& ctx, ResultLog& log, Caps& caps, std::string& err)
+    {
+        if (!EnableDebugLayer(api, opts, ctx, log))
+        {
+            err.clear();
+            return false;
+        }
+        MarkStep(log, "device");
+        const HRESULT hr = CreateDeviceOnAdapter(api, adapter.adapter.Get(), adapter.maxLevel, ctx, ctx.debugActive);
+        log.kvHr("hr_device", hr);
+        if (FAILED(hr))
+        {
+            log.harness("D3D12CreateDevice at reported max level failed: " + HexHr(hr));
+            err = "device";
+            return false;
+        }
+        DrainDebugMessages(log, ctx, "device");
+        if (!QueryCaps(ctx.device.Get(), caps, err))
+        {
+            log.harness(err);
+            return false;
+        }
+        AddCapsFieldsToLog(log, BuildCapsFields(caps, adapter, adapterIndex, api, opts));
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Preflight cases
+    // ------------------------------------------------------------------
+
+    int CaseAdapters(const D3D12Api& api, const Options& opts, ResultLog& log)
+    {
+        std::vector<AdapterEntry> entries;
+        std::string err;
+        if (!EnumerateAdapters(api, entries, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        log.kv("adapter_count", static_cast<unsigned long long>(entries.size()));
+        for (size_t i = 0; i < entries.size(); ++i)
+        {
+            const AdapterEntry& e = entries[i];
+            log.kv(FormatString("adapter_%zu_description", i), WideToUtf8(e.desc.Description));
+            log.kv(FormatString("adapter_%zu_vendor_id", i), FormatString("0x%04X", e.desc.VendorId));
+            log.kv(FormatString("adapter_%zu_device_id", i), FormatString("0x%04X", e.desc.DeviceId));
+            log.kv(FormatString("adapter_%zu_software", i), e.isSoftware ? "1" : "0");
+            log.kv(FormatString("adapter_%zu_d3d12_supported", i), e.d3d12Supported ? "1" : "0");
+            log.kv(FormatString("adapter_%zu_max_feature_level", i),
+                WideToUtf8(FeatureLevelToName(e.maxLevel).c_str()));
+            log.kv(FormatString("adapter_%zu_luid", i), FormatString("0x%08lX%08lX",
+                static_cast<unsigned long>(e.desc.AdapterLuid.HighPart),
+                static_cast<unsigned long>(e.desc.AdapterLuid.LowPart)));
+            log.kv(FormatString("adapter_%zu_umd_version", i), e.umdVersion);
+        }
+        size_t selected = 0;
+        if (SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.kv("selected_adapter_index", static_cast<unsigned long long>(selected));
+            log.kv("selected_adapter_description", WideToUtf8(entries[selected].desc.Description));
+        }
+        else
+        {
+            log.kv("selected_adapter_error", err);
+        }
+        log.set("OBSERVED", "PASS", FormatString("%zu adapter(s) enumerated", entries.size()));
+        return FinishCase(log);
+    }
+
+    int CaseCapsBaseline(const D3D12Api& api, const Options& opts, ResultLog& log)
+    {
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        const AdapterEntry& adapter = entries[selected];
+
+        DeviceContext ctx;
+        if (!EnableDebugLayer(api, opts, ctx, log))
+        {
+            return FinishCase(log);
+        }
+        MarkStep(log, "device");
+        const HRESULT hr = CreateDeviceOnAdapter(api, adapter.adapter.Get(), adapter.maxLevel, ctx, ctx.debugActive);
+        log.kvHr("hr_device", hr);
+        if (FAILED(hr))
+        {
+            log.harness("D3D12CreateDevice failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        DrainDebugMessages(log, ctx, "device");
+        Caps caps;
+        if (!QueryCaps(ctx.device.Get(), caps, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        const auto fields = BuildCapsFields(caps, adapter, selected, api, opts);
+        AddCapsFieldsToLog(log, fields);
+
+        std::string baseline;
+        for (const auto& kv : fields)
+        {
+            baseline += kv.first + "=" + SanitizeLine(kv.second) + "\r\n";
+        }
+        EnsureDirectory(opts.resultsDir);
+        const std::wstring tmpPath = opts.resultsDir + L"\\caps_baseline.txt.tmp";
+        const std::wstring finalPath = opts.resultsDir + L"\\caps_baseline.txt";
+        WriteFileBytesFlushed(tmpPath, baseline, false);
+        MoveFileExW(tmpPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+        log.kv("caps_baseline_file", WideToUtf8(finalPath.c_str()));
+
+        log.set("OK_CORRECT", "PASS",
+            FormatString("baseline written: %s max=%s sm=%s typed_uav_add=%d binding_tier=%u tiled_tier=%u",
+                WideToUtf8(adapter.desc.Description).c_str(),
+                WideToUtf8(FeatureLevelToName(caps.maxFeatureLevel).c_str()).c_str(),
+                ShaderModelString(caps.highestShaderModel).c_str(),
+                caps.options.TypedUAVLoadAdditionalFormats ? 1 : 0,
+                static_cast<unsigned>(caps.options.ResourceBindingTier),
+                static_cast<unsigned>(caps.options.TiledResourcesTier)));
+        return FinishCase(log);
+    }
+
+    int CaseLevelAboveMaxRejected(const D3D12Api& api, const Options& opts, ResultLog& log)
+    {
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        const AdapterEntry& adapter = entries[selected];
+        const D3D_FEATURE_LEVEL atMax = adapter.maxLevel;
+        const D3D_FEATURE_LEVEL above = NextFeatureLevel(atMax);
+        log.kv("adapter_max_feature_level", WideToUtf8(FeatureLevelToName(atMax).c_str()));
+        log.kv("request_above_level", WideToUtf8(FeatureLevelToName(above).c_str()));
+
+        DeviceContext ctx;
+        if (!EnableDebugLayer(api, opts, ctx, log))
+        {
+            return FinishCase(log);
+        }
+
+        bool aboveRejected = true;
+        bool sawDeviceRemoved = false;
+        if (above != static_cast<D3D_FEATURE_LEVEL>(0))
+        {
+            MarkStep(log, "create_above");
+            const HRESULT hrAbove = CreateDeviceOnAdapter(api, adapter.adapter.Get(), above, ctx, ctx.debugActive);
+            log.kvHr("hr_request_above", hrAbove);
+            if (SUCCEEDED(hrAbove))
+            {
+                aboveRejected = false;
+            }
+            if (IsDeviceRemovedHr(hrAbove))
+            {
+                sawDeviceRemoved = true;
+            }
+            DrainDebugMessages(log, ctx, "create_above");
+            ctx.device.Reset();
+            ctx.infoQueue.Reset();
+        }
+
+        MarkStep(log, "create_at_max");
+        const HRESULT hrAtMax = CreateDeviceOnAdapter(api, adapter.adapter.Get(), atMax, ctx, ctx.debugActive);
+        log.kvHr("hr_request_at_max", hrAtMax);
+        if (IsDeviceRemovedHr(hrAtMax))
+        {
+            sawDeviceRemoved = true;
+        }
+        DrainDebugMessages(log, ctx, "create_at_max");
+        const bool atMaxAccepted = SUCCEEDED(hrAtMax);
+
+        if (sawDeviceRemoved)
+        {
+            log.set("DEVICE_REMOVED", "TDR", "device removed during feature level creation test");
+            return FinishCase(log);
+        }
+        const bool ok = aboveRejected && atMaxAccepted;
+        const std::string cls = ok ? "OK_CORRECT" : "OK_INCORRECT";
+        log.set(cls, VerdictFromExpectation(true, cls),
+            FormatString("above(%s)=%s at_max(%s)=%s",
+                WideToUtf8(FeatureLevelToName(above).c_str()).c_str(),
+                above == static_cast<D3D_FEATURE_LEVEL>(0) ? "n/a" : (aboveRejected ? "rejected" : "ACCEPTED"),
+                WideToUtf8(FeatureLevelToName(atMax).c_str()).c_str(),
+                atMaxAccepted ? "accepted" : "REJECTED"));
+        return FinishCase(log);
+    }
+
+    int CaseDebugAvailable(const D3D12Api& api, ResultLog& log)
+    {
+        if (api.getDebugInterface == nullptr)
+        {
+            log.kv("hr_debug_interface", "0x80070002");
+            log.set("DEBUG_UNAVAILABLE", "PASS", "D3D12GetDebugInterface export missing");
+            return FinishCase(log);
+        }
+        ComPtr<ID3D12Debug> debug;
+        const HRESULT hr = api.getDebugInterface(__uuidof(ID3D12Debug), reinterpret_cast<void**>(debug.GetAddressOf()));
+        log.kvHr("hr_debug_interface", hr);
+        if (SUCCEEDED(hr) && debug != nullptr)
+        {
+            log.set("DEBUG_AVAILABLE", "PASS", "D3D12GetDebugInterface succeeded");
+        }
+        else
+        {
+            log.set("DEBUG_UNAVAILABLE", "PASS", "D3D12GetDebugInterface failed: " + HexHr(hr));
+        }
+        return FinishCase(log);
+    }
+
+    int CaseRequiresFlagCheck(ResultLog& log)
+    {
+        typedef HRESULT(WINAPI* PFN_D3DReflect)(LPCVOID, SIZE_T, REFIID, void**);
+        const std::wstring compilerPath = SystemDirectory() + L"\\d3dcompiler_47.dll";
+        HMODULE compiler = LoadLibraryW(compilerPath.c_str());
+        if (compiler == nullptr)
+        {
+            log.harness("could not load " + WideToUtf8(compilerPath.c_str()));
+            return FinishCase(log);
+        }
+        auto reflect = reinterpret_cast<PFN_D3DReflect>(GetProcAddress(compiler, "D3DReflect"));
+        if (reflect == nullptr)
+        {
+            log.harness("D3DReflect export missing");
+            return FinishCase(log);
+        }
+        const unsigned long long kTypedUavLoadAdditionalFormats = 0x800ull;
+        bool allHaveFlag = true;
+        for (const ShaderBlob& blob : kTypedLoadBlobs)
+        {
+            ComPtr<ID3D12ShaderReflection> refl;
+            const HRESULT hr = reflect(blob.data, blob.size, __uuidof(ID3D12ShaderReflection),
+                reinterpret_cast<void**>(refl.GetAddressOf()));
+            if (FAILED(hr) || refl == nullptr)
+            {
+                log.harness(FormatString("D3DReflect failed for typed_load_%s: 0x%08lX",
+                    blob.name, static_cast<unsigned long>(hr)));
+                return FinishCase(log);
+            }
+            const UINT64 flags = refl->GetRequiresFlags();
+            log.kvHex(std::string("requires_typed_load_") + blob.name, flags);
+            // fxc emits the flag for multi-component element types (which may bind to an
+            // additional format). Scalar f1/u1/i1 only ever bind to the baseline R32_*
+            // formats, so the compiler leaves the flag clear; that is expected and recorded.
+            const bool scalarElement = strlen(blob.name) == 2 && blob.name[1] == '1';
+            if (!scalarElement && (flags & kTypedUavLoadAdditionalFormats) == 0)
+            {
+                allHaveFlag = false;
+            }
+        }
+        const std::string cls = allHaveFlag ? "OK_CORRECT" : "OK_INCORRECT";
+        log.set(cls, VerdictFromExpectation(true, cls),
+            allHaveFlag ? "multi-component typed-load blobs carry TYPED_UAV_LOAD_ADDITIONAL_FORMATS (0x800); scalar blobs clear (expected)"
+                        : "one or more multi-component typed-load blobs lack TYPED_UAV_LOAD_ADDITIONAL_FORMATS (0x800)");
+        return FinishCase(log);
+    }
+
+    int CaseTiledTierCheck(const D3D12Api& api, const Options& opts, ResultLog& log, size_t adapterIndex)
+    {
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        log.set("OBSERVED", "PASS",
+            FormatString("TiledResourcesTier=%u (functional Tier-2 probe deferred)",
+                static_cast<unsigned>(caps.options.TiledResourcesTier)));
+        (void)adapterIndex;
+        return FinishCase(log);
+    }
+
+    // ------------------------------------------------------------------
+    // Raw UAV dispatch (single root UAV at u0) used by SM / min-precision cases
+    // ------------------------------------------------------------------
+
+    struct RawDispatchResult
+    {
+        std::string classification;
+        std::string detail;
+        std::vector<BYTE> output;
+        bool harness = false;
+    };
+
+    RawDispatchResult RunRawUavDispatch(const D3D12Api& api, const Options& opts, DeviceContext& ctx,
+                                        ResultLog& log, const unsigned char* blob, size_t blobSize,
+                                        UINT outputBytes)
+    {
+        RawDispatchResult r;
+        ID3D12Device* dev = ctx.device.Get();
+
+        D3D12_ROOT_PARAMETER param = {};
+        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        param.Descriptor.ShaderRegister = 0;
+        param.Descriptor.RegisterSpace = 0;
+        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
+        rsDesc.NumParameters = 1;
+        rsDesc.pParameters = &param;
+        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        MarkStep(log, "root_signature");
+        ComPtr<ID3D12RootSignature> rs;
+        std::string serErr;
+        HRESULT hr = CreateRootSignature(api, dev, rsDesc, rs, serErr);
+        log.kvHr("hr_root_signature", hr);
+        if (!serErr.empty()) log.kv("root_signature_error", serErr);
+        if (FAILED(hr))
+        {
+            r.classification = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG";
+            r.detail = "root signature failed: " + HexHr(hr);
+            return r;
+        }
+
+        MarkStep(log, "pso");
+        ComPtr<ID3D12PipelineState> pso;
+        hr = CreateComputePso(dev, rs.Get(), blob, blobSize, pso);
+        log.kvHr("hr_pso", hr);
+        DrainDebugMessages(log, ctx, "pso");
+        if (FAILED(hr))
+        {
+            r.classification = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO";
+            r.detail = "PSO creation failed: " + HexHr(hr);
+            return r;
+        }
+
+        MarkStep(log, "dispatch");
+        Gpu gpu;
+        std::string err;
+        hr = CreateGpu(dev, gpu, err);
+        if (FAILED(hr))
+        {
+            log.harness(err);
+            r.harness = true;
+            r.classification = "HARNESS_ERROR";
+            r.detail = err;
+            return r;
+        }
+
+        const UINT64 width = (static_cast<UINT64>(outputBytes) + 255ull) & ~255ull;
+        ComPtr<ID3D12Resource> outBuf;
+        ComPtr<ID3D12Resource> readback;
+        hr = CreateDefaultUavBuffer(dev, width, outBuf);
+        if (SUCCEEDED(hr)) hr = CreateReadbackBuffer(dev, width, readback);
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            log.harness("buffer creation failed: " + HexHr(hr));
+            r.harness = true;
+            r.classification = "HARNESS_ERROR";
+            r.detail = "buffer creation failed";
+            return r;
+        }
+
+        hr = gpu.allocator->Reset();
+        if (SUCCEEDED(hr)) hr = gpu.list->Reset(gpu.allocator.Get(), nullptr);
+        if (SUCCEEDED(hr))
+        {
+            Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            gpu.list->SetComputeRootSignature(rs.Get());
+            gpu.list->SetPipelineState(pso.Get());
+            gpu.list->SetComputeRootUnorderedAccessView(0, outBuf->GetGPUVirtualAddress());
+            gpu.list->Dispatch(1, 1, 1);
+            Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            gpu.list->CopyBufferRegion(readback.Get(), 0, outBuf.Get(), 0, width);
+        }
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            log.kvHr("hr_record", hr);
+            DrainDebugMessages(log, ctx, "dispatch");
+            if (IsDeviceRemovedHr(hr))
+            {
+                r.classification = "DEVICE_REMOVED";
+                r.detail = "record failed, device removed: " + HexHr(hr);
+                return r;
+            }
+            log.harness("command recording failed: " + HexHr(hr));
+            r.harness = true;
+            r.classification = "HARNESS_ERROR";
+            r.detail = "command recording failed";
+            return r;
+        }
+
+        const ExecResult exec = ExecuteAndWait(dev, gpu, opts.timeoutMs);
+        log.kv("exec_status", ExecStatusName(exec.status));
+        log.kvHr("hr_exec", exec.hr);
+        log.kvHr("removed_reason", exec.removedReason);
+        DrainDebugMessages(log, ctx, "dispatch");
+
+        if (exec.status == ExecResult::Timeout)
+        {
+            DestroyGpu(gpu);
+            r.classification = "TIMEOUT";
+            r.detail = FormatString("fence wait timed out after %u ms", opts.timeoutMs);
+            return r;
+        }
+        if (exec.status == ExecResult::DeviceRemoved)
+        {
+            DestroyGpu(gpu);
+            r.classification = "DEVICE_REMOVED";
+            r.detail = "device removed: " + HexHr(exec.removedReason);
+            return r;
+        }
+        if (exec.status == ExecResult::Error)
+        {
+            DestroyGpu(gpu);
+            log.harness("execution failed: " + HexHr(exec.hr));
+            r.harness = true;
+            r.classification = "HARNESS_ERROR";
+            r.detail = "execution failed";
+            return r;
+        }
+
+        r.output.resize(outputBytes);
+        if (!ReadBackBytes(readback.Get(), outputBytes, r.output.data()))
+        {
+            DestroyGpu(gpu);
+            log.harness("readback map failed");
+            r.harness = true;
+            r.classification = "HARNESS_ERROR";
+            r.detail = "readback map failed";
+            return r;
+        }
+        DestroyGpu(gpu);
+        r.classification = "OK_CORRECT";
+        return r;
+    }
+
+    int CaseSm60Pso(const D3D12Api& api, const Options& opts, ResultLog& log, bool int64Variant)
+    {
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        const bool smAtLeast60 = static_cast<unsigned>(caps.highestShaderModel) >= 0x60u;
+        const bool op = int64Variant ? (caps.options1.Int64ShaderOps != FALSE) : (caps.options1.WaveOps != FALSE);
+        const bool expectSuccess = smAtLeast60 && op;
+        log.kvBool("sm_at_least_60", smAtLeast60);
+        log.kvBool(int64Variant ? "int64_shader_ops" : "wave_ops", op);
+        log.kvBool("expect_success", expectSuccess);
+
+        ID3D12Device* dev = ctx.device.Get();
+        D3D12_ROOT_PARAMETER param = {};
+        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        param.Descriptor.ShaderRegister = 0;
+        param.Descriptor.RegisterSpace = 0;
+        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
+        rsDesc.NumParameters = 1;
+        rsDesc.pParameters = &param;
+        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        MarkStep(log, "root_signature");
+        ComPtr<ID3D12RootSignature> rs;
+        std::string serErr;
+        HRESULT hr = CreateRootSignature(api, dev, rsDesc, rs, serErr);
+        log.kvHr("hr_root_signature", hr);
+        std::string cls;
+        std::string why;
+        if (FAILED(hr))
+        {
+            cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG";
+            why = "root signature failed: " + HexHr(hr);
+        }
+        else
+        {
+            MarkStep(log, "pso");
+            ComPtr<ID3D12PipelineState> pso;
+            const ShaderBlob& blob = int64Variant
+                ? ShaderBlob{ "sm60_int64", g_sh_sm60_int64, sizeof(g_sh_sm60_int64) }
+                : ShaderBlob{ "sm60_wave", g_sh_sm60_wave, sizeof(g_sh_sm60_wave) };
+            hr = CreateComputePso(dev, rs.Get(), blob.data, blob.size, pso);
+            log.kvHr("hr_pso", hr);
+            DrainDebugMessages(log, ctx, "pso");
+            if (FAILED(hr))
+            {
+                cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO";
+                why = "PSO creation failed: " + HexHr(hr);
+            }
+            else
+            {
+                cls = "OK_CORRECT";
+                why = "PSO creation succeeded";
+            }
+        }
+        log.set(cls, VerdictFromExpectation(expectSuccess, cls), why);
+        return FinishCase(log);
+    }
+
+    int CaseSm60Dispatch(const D3D12Api& api, const Options& opts, ResultLog& log, bool int64Variant)
+    {
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        const bool smAtLeast60 = static_cast<unsigned>(caps.highestShaderModel) >= 0x60u;
+        const bool op = int64Variant ? (caps.options1.Int64ShaderOps != FALSE) : (caps.options1.WaveOps != FALSE);
+        const bool expectSuccess = smAtLeast60 && op;
+        log.kvBool("sm_at_least_60", smAtLeast60);
+        log.kvBool(int64Variant ? "int64_shader_ops" : "wave_ops", op);
+        log.kvBool("expect_success", expectSuccess);
+
+        const ShaderBlob& blob = int64Variant
+            ? ShaderBlob{ "sm60_int64", g_sh_sm60_int64, sizeof(g_sh_sm60_int64) }
+            : ShaderBlob{ "sm60_wave", g_sh_sm60_wave, sizeof(g_sh_sm60_wave) };
+        const UINT numThreads = int64Variant ? 16 : 32;
+        const UINT outputBytes = numThreads * 8;
+
+        RawDispatchResult r = RunRawUavDispatch(api, opts, ctx, log, blob.data, blob.size, outputBytes);
+        if (r.harness)
+        {
+            return FinishCase(log);
+        }
+        std::string cls = r.classification;
+        std::string detail = r.detail;
+        if (cls == "OK_CORRECT")
+        {
+            bool ok = true;
+            for (UINT tid = 0; tid < numThreads; ++tid)
+            {
+                const UINT32 lo = *reinterpret_cast<const UINT32*>(&r.output[tid * 8]);
+                const UINT32 hi = *reinterpret_cast<const UINT32*>(&r.output[tid * 8 + 4]);
+                UINT32 expLo = 0, expHi = 0;
+                if (int64Variant)
+                {
+                    const unsigned long long a = static_cast<unsigned long long>(tid) * 0x100000003ull + 0x123456789ull;
+                    const unsigned long long rr = a * 3ull + (a << 5) + (a >> 7);
+                    expLo = static_cast<UINT32>(rr & 0xFFFFFFFFull);
+                    expHi = static_cast<UINT32>(rr >> 32);
+                    if (lo != expLo || hi != expHi)
+                    {
+                        detail = FormatString("tid %u: expected lo=0x%08X hi=0x%08X got lo=0x%08X hi=0x%08X",
+                            tid, expLo, expHi, lo, hi);
+                        ok = false;
+                        break;
+                    }
+                }
+                else
+                {
+                    expLo = 528u; // sum(lane+1), lane 0..31
+                    expHi = (31u - tid) * 3u + 1u;
+                    if (lo != expLo || hi != expHi)
+                    {
+                        detail = FormatString("tid %u: expected sum=%u read=%u got sum=%u read=%u",
+                            tid, expLo, expHi, lo, hi);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            cls = ok ? "OK_CORRECT" : "OK_INCORRECT";
+            if (ok) detail = "output correct";
+        }
+        log.set(cls, VerdictFromExpectation(expectSuccess, cls), detail);
+        return FinishCase(log);
+    }
+
+    int CaseMinPrec(const D3D12Api& api, const Options& opts, ResultLog& log)
+    {
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        RawDispatchResult r = RunRawUavDispatch(api, opts, ctx, log, g_sh_minprec, sizeof(g_sh_minprec), 16 * 4);
+        if (r.harness)
+        {
+            return FinishCase(log);
+        }
+        std::string cls = r.classification;
+        std::string detail = r.detail;
+        if (cls == "OK_CORRECT")
+        {
+            bool ok = true;
+            for (UINT tid = 0; tid < 16; ++tid)
+            {
+                const UINT32 actualBits = *reinterpret_cast<const UINT32*>(&r.output[tid * 4]);
+                const float a = static_cast<float>(tid) * 0.5f + 1.0f;
+                const float expected = a * a;
+                UINT32 expBits = 0;
+                memcpy(&expBits, &expected, 4);
+                if (actualBits != expBits)
+                {
+                    float actual = 0.0f;
+                    memcpy(&actual, &actualBits, 4);
+                    detail = FormatString("tid %u: expected %.9g (0x%08X) got %.9g (0x%08X)",
+                        tid, expected, expBits, actual, actualBits);
+                    ok = false;
+                    break;
+                }
+            }
+            cls = ok ? "OK_CORRECT" : "OK_INCORRECT";
+            if (ok) detail = "min16float output correct (promotion legal)";
+        }
+        log.set(cls, VerdictFromExpectation(true, cls), detail);
+        return FinishCase(log);
+    }
+
+    // ------------------------------------------------------------------
+    // Typed UAV store / load cases
+    // ------------------------------------------------------------------
+
+    int CaseTyped(bool isStore, const D3D12Api& api, const Options& opts, ResultLog& log)
+    {
+        std::wstring formatName = opts.param.empty() ? std::wstring(L"R32_FLOAT") : opts.param;
+        const FormatInfo* fi = FindFormat(formatName);
+        if (fi == nullptr)
+        {
+            log.harness("unknown format: " + WideToUtf8(formatName.c_str()));
+            return FinishCase(log);
+        }
+        if (fi->group == 2 && !opts.allFormats)
+        {
+            log.set("SKIPPED_OPTIONAL_DISABLED", "SKIP", "optional format requires --all-formats");
+            return FinishCase(log);
+        }
+
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        ID3D12Device* dev = ctx.device.Get();
+
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = {};
+        fs.Format = fi->format;
+        const HRESULT hrFs = dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs));
+        log.kvHr("hr_format_support", hrFs);
+        log.kvHex("format_support1", static_cast<unsigned long long>(fs.Support1));
+        log.kvHex("format_support2", static_cast<unsigned long long>(fs.Support2));
+        log.kv("format_name", fi->name);
+        log.kv("format_group", fi->group == 0 ? "baseline" : (fi->group == 1 ? "set" : "optional"));
+        if (FAILED(hrFs))
+        {
+            log.harness("CheckFeatureSupport(FORMAT_SUPPORT) failed: " + HexHr(hrFs));
+            return FinishCase(log);
+        }
+        if ((fs.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) == 0)
+        {
+            log.set("SKIPPED_BUFFER_UNSUPPORTED", "SKIP",
+                std::string("format has no buffer support: ") + fi->name);
+            return FinishCase(log);
+        }
+
+        bool expectSuccess = true;
+        bool observe = false;
+        if (isStore)
+        {
+            const bool storeSupported = (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
+            if (fi->group != 0 && !storeSupported)
+            {
+                log.set("SKIPPED_TYPED_STORE_UNSUPPORTED", "SKIP",
+                    std::string("format lacks UAV_TYPED_STORE: ") + fi->name);
+                return FinishCase(log);
+            }
+            expectSuccess = true;
+        }
+        else
+        {
+            if (fi->group == 0)
+            {
+                expectSuccess = true;
+            }
+            else if (fi->group == 1)
+            {
+                expectSuccess = caps.options.TypedUAVLoadAdditionalFormats != FALSE;
+                observe = !expectSuccess;
+            }
+            else
+            {
+                expectSuccess = (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0;
+                observe = !expectSuccess;
+            }
+        }
+        log.kvBool("expect_success", expectSuccess);
+        log.kvBool("observe_mode", observe);
+
+        const ShaderBlob* blob = isStore
+            ? SelectTypedBlob(kTypedStoreBlobs, _countof(kTypedStoreBlobs), *fi)
+            : SelectTypedBlob(kTypedLoadBlobs, _countof(kTypedLoadBlobs), *fi);
+        if (blob == nullptr)
+        {
+            log.harness(std::string("no shader blob for format family/components of ") + fi->name);
+            return FinishCase(log);
+        }
+        log.kv("shader_blob", blob->name);
+
+        auto finalize = [&](const std::string& cls, const std::string& why) -> int
+        {
+            const std::string verdict = observe ? VerdictFromObservation(cls) : VerdictFromExpectation(expectSuccess, cls);
+            log.set(cls, verdict, FormatString("format=%s %s", fi->name, why.c_str()));
+            return FinishCase(log);
+        };
+
+        const UINT elemSize = fi->bytes;
+        const UINT elements = 16;
+        const UINT kBufSize = 256;
+
+        D3D12_DESCRIPTOR_RANGE range = {};
+        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        range.NumDescriptors = isStore ? 1 : 2;
+        range.BaseShaderRegister = 0;
+        range.RegisterSpace = 0;
+        range.OffsetInDescriptorsFromTableStart = 0;
+        D3D12_ROOT_PARAMETER param = {};
+        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        param.DescriptorTable.NumDescriptorRanges = 1;
+        param.DescriptorTable.pDescriptorRanges = &range;
+        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
+        rsDesc.NumParameters = 1;
+        rsDesc.pParameters = &param;
+        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        MarkStep(log, "root_signature");
+        ComPtr<ID3D12RootSignature> rs;
+        std::string serErr;
+        HRESULT hr = CreateRootSignature(api, dev, rsDesc, rs, serErr);
+        log.kvHr("hr_root_signature", hr);
+        if (!serErr.empty()) log.kv("root_signature_error", serErr);
+        if (FAILED(hr))
+        {
+            return finalize(IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG",
+                "root signature failed: " + HexHr(hr));
+        }
+
+        MarkStep(log, "resources");
+        ComPtr<ID3D12Resource> upload;
+        ComPtr<ID3D12Resource> srcBuf;
+        ComPtr<ID3D12Resource> dstBuf;
+        ComPtr<ID3D12Resource> readback;
+        DescriptorHeap heap;
+
+        BYTE sourceBytes[kBufSize] = {};
+        for (UINT i = 0; i < elements; ++i)
+        {
+            EncodeElem(*fi, i, sourceBytes + i * elemSize);
+        }
+        hr = CreateDefaultUavBuffer(dev, kBufSize, dstBuf);
+        if (SUCCEEDED(hr)) hr = CreateReadbackBuffer(dev, kBufSize, readback);
+        if (SUCCEEDED(hr) && !isStore)
+        {
+            hr = CreateUploadBuffer(dev, sourceBytes, kBufSize, upload);
+            if (SUCCEEDED(hr)) hr = CreateDefaultUavBuffer(dev, kBufSize, srcBuf);
+        }
+        if (SUCCEEDED(hr)) hr = CreateUavDescriptorHeap(dev, range.NumDescriptors, heap);
+        if (FAILED(hr))
+        {
+            log.harness("resource/heap creation failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        MarkStep(log, "views");
+        if (isStore)
+        {
+            CreateBufferUav(dev, heap, 0, dstBuf.Get(), fi->format, elements);
+        }
+        else
+        {
+            CreateBufferUav(dev, heap, 0, srcBuf.Get(), fi->format, elements);
+            CreateBufferUav(dev, heap, 1, dstBuf.Get(), DXGI_FORMAT_R32_UINT, elements * 4);
+        }
+        DrainDebugMessages(log, ctx, "views");
+
+        MarkStep(log, "pso");
+        ComPtr<ID3D12PipelineState> pso;
+        hr = CreateComputePso(dev, rs.Get(), blob->data, blob->size, pso);
+        log.kvHr("hr_pso", hr);
+        DrainDebugMessages(log, ctx, "pso");
+        if (FAILED(hr))
+        {
+            return finalize(IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO",
+                "PSO creation failed: " + HexHr(hr));
+        }
+
+        MarkStep(log, "dispatch");
+        Gpu gpu;
+        hr = CreateGpu(dev, gpu, err);
+        if (FAILED(hr))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        hr = gpu.allocator->Reset();
+        if (SUCCEEDED(hr)) hr = gpu.list->Reset(gpu.allocator.Get(), nullptr);
+        if (SUCCEEDED(hr) && !isStore)
+        {
+            Barrier(gpu.list.Get(), srcBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            gpu.list->CopyBufferRegion(srcBuf.Get(), 0, upload.Get(), 0, kBufSize);
+            Barrier(gpu.list.Get(), srcBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        if (SUCCEEDED(hr))
+        {
+            Barrier(gpu.list.Get(), dstBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            gpu.list->SetComputeRootSignature(rs.Get());
+            gpu.list->SetPipelineState(pso.Get());
+            ID3D12DescriptorHeap* heaps[] = { heap.heap.Get() };
+            gpu.list->SetDescriptorHeaps(1, heaps);
+            gpu.list->SetComputeRootDescriptorTable(0, GpuHandleAt(heap, 0));
+            gpu.list->Dispatch(1, 1, 1);
+            Barrier(gpu.list.Get(), dstBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            gpu.list->CopyBufferRegion(readback.Get(), 0, dstBuf.Get(), 0, kBufSize);
+        }
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            log.kvHr("hr_record", hr);
+            DrainDebugMessages(log, ctx, "dispatch");
+            if (IsDeviceRemovedHr(hr))
+            {
+                return finalize("DEVICE_REMOVED", "record failed, device removed: " + HexHr(hr));
+            }
+            log.harness("command recording failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        const ExecResult exec = ExecuteAndWait(dev, gpu, opts.timeoutMs);
+        log.kv("exec_status", ExecStatusName(exec.status));
+        log.kvHr("hr_exec", exec.hr);
+        log.kvHr("removed_reason", exec.removedReason);
+        DrainDebugMessages(log, ctx, "dispatch");
+        DestroyGpu(gpu);
+
+        if (exec.status == ExecResult::Timeout)
+        {
+            return finalize("TIMEOUT", FormatString("fence wait timed out after %u ms", opts.timeoutMs));
+        }
+        if (exec.status == ExecResult::DeviceRemoved)
+        {
+            return finalize("DEVICE_REMOVED", "device removed: " + HexHr(exec.removedReason));
+        }
+        if (exec.status == ExecResult::Error)
+        {
+            log.harness("execution failed: " + HexHr(exec.hr));
+            return FinishCase(log);
+        }
+
+        BYTE actual[kBufSize] = {};
+        if (!ReadBackBytes(readback.Get(), kBufSize, actual))
+        {
+            log.harness("readback map failed");
+            return FinishCase(log);
+        }
+
+        if (isStore)
+        {
+            UINT mismatches = 0;
+            std::string firstMismatch;
+            for (UINT i = 0; i < elements; ++i)
+            {
+                for (UINT b = 0; b < elemSize; ++b)
+                {
+                    const UINT off = i * elemSize + b;
+                    if (actual[off] != sourceBytes[off])
+                    {
+                        if (mismatches == 0)
+                        {
+                            firstMismatch = FormatString("elem %u byte %u: expected 0x%02X got 0x%02X",
+                                i, b, sourceBytes[off], actual[off]);
+                        }
+                        ++mismatches;
+                    }
+                }
+            }
+            log.kv("mismatches", static_cast<unsigned long long>(mismatches));
+            if (mismatches == 0)
+            {
+                return finalize("OK_CORRECT", "typed store bytes match");
+            }
+            return finalize("OK_INCORRECT", FormatString("%u byte(s) differ; first: %s", mismatches, firstMismatch.c_str()));
+        }
+
+        UINT mismatches = 0;
+        std::string firstMismatch;
+        for (UINT i = 0; i < elements; ++i)
+        {
+            for (UINT c = 0; c < fi->components; ++c)
+            {
+                const UINT lane = i * 4 + c;
+                UINT32 actualBits = 0;
+                memcpy(&actualBits, actual + lane * 4, 4);
+                std::string why;
+                if (!CompareLoadLane(*fi, i, c, actualBits, why))
+                {
+                    if (mismatches == 0)
+                    {
+                        firstMismatch = why;
+                    }
+                    ++mismatches;
+                }
+            }
+        }
+        log.kv("mismatches", static_cast<unsigned long long>(mismatches));
+        if (mismatches == 0)
+        {
+            return finalize("OK_CORRECT", "typed load values match");
+        }
+        return finalize("OK_INCORRECT", FormatString("%u lane(s) differ; first: %s", mismatches, firstMismatch.c_str()));
+    }
+
+    // ------------------------------------------------------------------
+    // UAV slot count case
+    // ------------------------------------------------------------------
+
+    int CaseUavSlots(const D3D12Api& api, const Options& opts, ResultLog& log)
+    {
+        if (opts.param.empty())
+        {
+            log.harness("uav_slots requires --param <N>");
+            return FinishCase(log);
+        }
+        wchar_t* end = nullptr;
+        const unsigned long parsed = wcstoul(opts.param.c_str(), &end, 10);
+        if (end == opts.param.c_str() || *end != L'\0' || parsed == 0 || parsed > 65)
+        {
+            log.harness("invalid uav_slots param: " + WideToUtf8(opts.param.c_str()));
+            return FinishCase(log);
+        }
+        const UINT slots = static_cast<UINT>(parsed);
+        const ShaderBlob* blob = FindUavSlotsBlob(slots);
+        if (blob == nullptr)
+        {
+            log.harness(FormatString("no shader blob for uav_slots %u (supported: 8, 9, 64, 65)", slots));
+            return FinishCase(log);
+        }
+
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+
+        UINT limit = 64;
+        if (caps.options.ResourceBindingTier == D3D12_RESOURCE_BINDING_TIER_1 &&
+            caps.maxFeatureLevel == D3D_FEATURE_LEVEL_11_0)
+        {
+            limit = 8;
+        }
+        else if (caps.options.ResourceBindingTier == D3D12_RESOURCE_BINDING_TIER_3)
+        {
+            limit = 65; // boundary beyond 64: 65 allowed on tier 3
+        }
+        const bool expectSuccess = slots <= limit;
+        log.kv("uav_slots_requested", static_cast<unsigned long long>(slots));
+        log.kv("binding_tier_limit", static_cast<unsigned long long>(limit));
+        log.kvBool("expect_success", expectSuccess);
+
+        auto finalize = [&](const std::string& cls, const std::string& why) -> int
+        {
+            log.set(cls, VerdictFromExpectation(expectSuccess, cls),
+                FormatString("slots=%u limit=%u %s", slots, limit, why.c_str()));
+            return FinishCase(log);
+        };
+
+        ID3D12Device* dev = ctx.device.Get();
+        D3D12_DESCRIPTOR_RANGE range = {};
+        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        range.NumDescriptors = slots;
+        range.BaseShaderRegister = 0;
+        range.RegisterSpace = 0;
+        range.OffsetInDescriptorsFromTableStart = 0;
+        D3D12_ROOT_PARAMETER param = {};
+        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        param.DescriptorTable.NumDescriptorRanges = 1;
+        param.DescriptorTable.pDescriptorRanges = &range;
+        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
+        rsDesc.NumParameters = 1;
+        rsDesc.pParameters = &param;
+        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        MarkStep(log, "root_signature");
+        ComPtr<ID3D12RootSignature> rs;
+        std::string serErr;
+        HRESULT hr = CreateRootSignature(api, dev, rsDesc, rs, serErr);
+        log.kvHr("hr_root_signature", hr);
+        if (!serErr.empty()) log.kv("root_signature_error", serErr);
+        if (FAILED(hr))
+        {
+            return finalize(IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG",
+                "root signature failed: " + HexHr(hr));
+        }
+
+        MarkStep(log, "resources");
+        const UINT kBufSize = 256;
+        const UINT kElems = 16;
+        const UINT inputCount = slots - 1;
+        ComPtr<ID3D12Resource> outBuf;
+        ComPtr<ID3D12Resource> readback;
+        ComPtr<ID3D12Resource> upload;
+        std::vector<ComPtr<ID3D12Resource>> inputs(inputCount);
+        DescriptorHeap heap;
+
+        std::vector<BYTE> uploadBytes(static_cast<size_t>(inputCount) * kBufSize, 0);
+        for (UINT k = 1; k < slots; ++k)
+        {
+            for (UINT i = 0; i < kElems; ++i)
+            {
+                const UINT32 v = k * 1000u + i;
+                memcpy(&uploadBytes[static_cast<size_t>(k - 1) * kBufSize + i * 4], &v, 4);
+            }
+        }
+        hr = CreateDefaultUavBuffer(dev, kBufSize, outBuf);
+        if (SUCCEEDED(hr)) hr = CreateReadbackBuffer(dev, kBufSize, readback);
+        if (SUCCEEDED(hr) && inputCount > 0)
+        {
+            hr = CreateUploadBuffer(dev, uploadBytes.data(), uploadBytes.size(), upload);
+        }
+        if (SUCCEEDED(hr))
+        {
+            for (UINT k = 0; k < inputCount && SUCCEEDED(hr); ++k)
+            {
+                hr = CreateDefaultUavBuffer(dev, kBufSize, inputs[k]);
+            }
+        }
+        if (SUCCEEDED(hr)) hr = CreateUavDescriptorHeap(dev, slots, heap);
+        if (FAILED(hr))
+        {
+            log.harness("resource/heap creation failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        MarkStep(log, "views");
+        CreateBufferUav(dev, heap, 0, outBuf.Get(), DXGI_FORMAT_R32_UINT, kElems);
+        for (UINT k = 0; k < inputCount; ++k)
+        {
+            CreateBufferUav(dev, heap, k + 1, inputs[k].Get(), DXGI_FORMAT_R32_UINT, kElems);
+        }
+        DrainDebugMessages(log, ctx, "views");
+
+        MarkStep(log, "pso");
+        ComPtr<ID3D12PipelineState> pso;
+        hr = CreateComputePso(dev, rs.Get(), blob->data, blob->size, pso);
+        log.kvHr("hr_pso", hr);
+        DrainDebugMessages(log, ctx, "pso");
+        if (FAILED(hr))
+        {
+            return finalize(IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO",
+                "PSO creation failed: " + HexHr(hr));
+        }
+
+        MarkStep(log, "dispatch");
+        Gpu gpu;
+        hr = CreateGpu(dev, gpu, err);
+        if (FAILED(hr))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        hr = gpu.allocator->Reset();
+        if (SUCCEEDED(hr)) hr = gpu.list->Reset(gpu.allocator.Get(), nullptr);
+        if (SUCCEEDED(hr))
+        {
+            for (UINT k = 0; k < inputCount; ++k)
+            {
+                Barrier(gpu.list.Get(), inputs[k].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                gpu.list->CopyBufferRegion(inputs[k].Get(), 0, upload.Get(),
+                    static_cast<UINT64>(k) * kBufSize, kBufSize);
+                Barrier(gpu.list.Get(), inputs[k].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+            Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            gpu.list->SetComputeRootSignature(rs.Get());
+            gpu.list->SetPipelineState(pso.Get());
+            ID3D12DescriptorHeap* heaps[] = { heap.heap.Get() };
+            gpu.list->SetDescriptorHeaps(1, heaps);
+            gpu.list->SetComputeRootDescriptorTable(0, GpuHandleAt(heap, 0));
+            gpu.list->Dispatch(1, 1, 1);
+            Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            gpu.list->CopyBufferRegion(readback.Get(), 0, outBuf.Get(), 0, kBufSize);
+        }
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            log.kvHr("hr_record", hr);
+            DrainDebugMessages(log, ctx, "dispatch");
+            if (IsDeviceRemovedHr(hr))
+            {
+                return finalize("DEVICE_REMOVED", "record failed, device removed: " + HexHr(hr));
+            }
+            log.harness("command recording failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        const ExecResult exec = ExecuteAndWait(dev, gpu, opts.timeoutMs);
+        log.kv("exec_status", ExecStatusName(exec.status));
+        log.kvHr("hr_exec", exec.hr);
+        log.kvHr("removed_reason", exec.removedReason);
+        DrainDebugMessages(log, ctx, "dispatch");
+        DestroyGpu(gpu);
+
+        if (exec.status == ExecResult::Timeout)
+        {
+            return finalize("TIMEOUT", FormatString("fence wait timed out after %u ms", opts.timeoutMs));
+        }
+        if (exec.status == ExecResult::DeviceRemoved)
+        {
+            return finalize("DEVICE_REMOVED", "device removed: " + HexHr(exec.removedReason));
+        }
+        if (exec.status == ExecResult::Error)
+        {
+            log.harness("execution failed: " + HexHr(exec.hr));
+            return FinishCase(log);
+        }
+
+        BYTE actual[kBufSize] = {};
+        if (!ReadBackBytes(readback.Get(), kBufSize, actual))
+        {
+            log.harness("readback map failed");
+            return FinishCase(log);
+        }
+        const UINT64 kSum = static_cast<UINT64>(slots) * (slots - 1) / 2;
+        UINT mismatches = 0;
+        std::string firstMismatch;
+        for (UINT i = 0; i < kElems; ++i)
+        {
+            UINT32 got = 0;
+            memcpy(&got, actual + i * 4, 4);
+            const UINT32 expected = static_cast<UINT32>(1000ull * kSum + static_cast<UINT64>(i) * (slots - 1));
+            if (got != expected)
+            {
+                if (mismatches == 0)
+                {
+                    firstMismatch = FormatString("elem %u: expected %u got %u", i, expected, got);
+                }
+                ++mismatches;
+            }
+        }
+        log.kv("mismatches", static_cast<unsigned long long>(mismatches));
+        if (mismatches == 0)
+        {
+            return finalize("OK_CORRECT", "all slots summed correctly");
+        }
+        return finalize("OK_INCORRECT", FormatString("%u mismatch(es); first: %s", mismatches, firstMismatch.c_str()));
+    }
+
+    // ------------------------------------------------------------------
+    // Unbounded UAV descriptor range case
+    // ------------------------------------------------------------------
+
+    int CaseUnboundedRange(const D3D12Api& api, const Options& opts, ResultLog& log)
+    {
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        const bool expectSuccess = caps.options.ResourceBindingTier == D3D12_RESOURCE_BINDING_TIER_3;
+        log.kvBool("expect_success", expectSuccess);
+
+        auto finalize = [&](const std::string& cls, const std::string& why) -> int
+        {
+            log.set(cls, VerdictFromExpectation(expectSuccess, cls),
+                FormatString("unbounded uav range: %s", why.c_str()));
+            return FinishCase(log);
+        };
+
+        ID3D12Device* dev = ctx.device.Get();
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+        ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        ranges[0].NumDescriptors = 1;
+        ranges[0].BaseShaderRegister = 0;
+        ranges[0].RegisterSpace = 0;
+        ranges[0].OffsetInDescriptorsFromTableStart = 0;
+        ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        ranges[1].NumDescriptors = UINT_MAX;
+        ranges[1].BaseShaderRegister = 1;
+        ranges[1].RegisterSpace = 0;
+        ranges[1].OffsetInDescriptorsFromTableStart = 0;
+        D3D12_ROOT_PARAMETER params[2] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[0].DescriptorTable.NumDescriptorRanges = 1;
+        params[0].DescriptorTable.pDescriptorRanges = &ranges[0];
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable.NumDescriptorRanges = 1;
+        params[1].DescriptorTable.pDescriptorRanges = &ranges[1];
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
+        rsDesc.NumParameters = 2;
+        rsDesc.pParameters = params;
+        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        MarkStep(log, "root_signature");
+        ComPtr<ID3D12RootSignature> rs;
+        std::string serErr;
+        HRESULT hr = CreateRootSignature(api, dev, rsDesc, rs, serErr);
+        log.kvHr("hr_root_signature", hr);
+        if (!serErr.empty()) log.kv("root_signature_error", serErr);
+        if (FAILED(hr))
+        {
+            return finalize(IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG",
+                "root signature failed: " + HexHr(hr));
+        }
+
+        MarkStep(log, "resources");
+        const UINT kBufSize = 256;
+        const UINT kElems = 16;
+        ComPtr<ID3D12Resource> outBuf;
+        ComPtr<ID3D12Resource> readback;
+        ComPtr<ID3D12Resource> upload;
+        ComPtr<ID3D12Resource> input0;
+        ComPtr<ID3D12Resource> input1;
+        DescriptorHeap heap;
+
+        BYTE uploadBytes[2 * kBufSize] = {};
+        for (UINT i = 0; i < kElems; ++i)
+        {
+            const UINT32 a = i;
+            const UINT32 b = 1000u + i;
+            memcpy(uploadBytes + i * 4, &a, 4);
+            memcpy(uploadBytes + kBufSize + i * 4, &b, 4);
+        }
+        hr = CreateDefaultUavBuffer(dev, kBufSize, outBuf);
+        if (SUCCEEDED(hr)) hr = CreateReadbackBuffer(dev, kBufSize, readback);
+        if (SUCCEEDED(hr)) hr = CreateUploadBuffer(dev, uploadBytes, sizeof(uploadBytes), upload);
+        if (SUCCEEDED(hr)) hr = CreateDefaultUavBuffer(dev, kBufSize, input0);
+        if (SUCCEEDED(hr)) hr = CreateDefaultUavBuffer(dev, kBufSize, input1);
+        if (SUCCEEDED(hr)) hr = CreateUavDescriptorHeap(dev, 3, heap);
+        if (FAILED(hr))
+        {
+            log.harness("resource/heap creation failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        MarkStep(log, "views");
+        CreateBufferUav(dev, heap, 0, outBuf.Get(), DXGI_FORMAT_R32_UINT, kElems);
+        CreateBufferUav(dev, heap, 1, input0.Get(), DXGI_FORMAT_R32_UINT, kElems);
+        CreateBufferUav(dev, heap, 2, input1.Get(), DXGI_FORMAT_R32_UINT, kElems);
+        DrainDebugMessages(log, ctx, "views");
+
+        MarkStep(log, "pso");
+        ComPtr<ID3D12PipelineState> pso;
+        hr = CreateComputePso(dev, rs.Get(), g_sh_unbounded, sizeof(g_sh_unbounded), pso);
+        log.kvHr("hr_pso", hr);
+        DrainDebugMessages(log, ctx, "pso");
+        if (FAILED(hr))
+        {
+            return finalize(IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO",
+                "PSO creation failed: " + HexHr(hr));
+        }
+
+        MarkStep(log, "dispatch");
+        Gpu gpu;
+        hr = CreateGpu(dev, gpu, err);
+        if (FAILED(hr))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        hr = gpu.allocator->Reset();
+        if (SUCCEEDED(hr)) hr = gpu.list->Reset(gpu.allocator.Get(), nullptr);
+        if (SUCCEEDED(hr))
+        {
+            Barrier(gpu.list.Get(), input0.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            gpu.list->CopyBufferRegion(input0.Get(), 0, upload.Get(), 0, kBufSize);
+            Barrier(gpu.list.Get(), input0.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            Barrier(gpu.list.Get(), input1.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            gpu.list->CopyBufferRegion(input1.Get(), 0, upload.Get(), kBufSize, kBufSize);
+            Barrier(gpu.list.Get(), input1.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            gpu.list->SetComputeRootSignature(rs.Get());
+            gpu.list->SetPipelineState(pso.Get());
+            ID3D12DescriptorHeap* heaps[] = { heap.heap.Get() };
+            gpu.list->SetDescriptorHeaps(1, heaps);
+            gpu.list->SetComputeRootDescriptorTable(0, GpuHandleAt(heap, 0));
+            gpu.list->SetComputeRootDescriptorTable(1, GpuHandleAt(heap, 1));
+            gpu.list->Dispatch(1, 1, 1);
+            Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            gpu.list->CopyBufferRegion(readback.Get(), 0, outBuf.Get(), 0, kBufSize);
+        }
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            log.kvHr("hr_record", hr);
+            DrainDebugMessages(log, ctx, "dispatch");
+            if (IsDeviceRemovedHr(hr))
+            {
+                return finalize("DEVICE_REMOVED", "record failed, device removed: " + HexHr(hr));
+            }
+            log.harness("command recording failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        const ExecResult exec = ExecuteAndWait(dev, gpu, opts.timeoutMs);
+        log.kv("exec_status", ExecStatusName(exec.status));
+        log.kvHr("hr_exec", exec.hr);
+        log.kvHr("removed_reason", exec.removedReason);
+        DrainDebugMessages(log, ctx, "dispatch");
+        DestroyGpu(gpu);
+
+        if (exec.status == ExecResult::Timeout)
+        {
+            return finalize("TIMEOUT", FormatString("fence wait timed out after %u ms", opts.timeoutMs));
+        }
+        if (exec.status == ExecResult::DeviceRemoved)
+        {
+            return finalize("DEVICE_REMOVED", "device removed: " + HexHr(exec.removedReason));
+        }
+        if (exec.status == ExecResult::Error)
+        {
+            log.harness("execution failed: " + HexHr(exec.hr));
+            return FinishCase(log);
+        }
+
+        BYTE actual[kBufSize] = {};
+        if (!ReadBackBytes(readback.Get(), kBufSize, actual))
+        {
+            log.harness("readback map failed");
+            return FinishCase(log);
+        }
+        UINT mismatches = 0;
+        std::string firstMismatch;
+        for (UINT i = 0; i < kElems; ++i)
+        {
+            UINT32 got = 0;
+            memcpy(&got, actual + i * 4, 4);
+            const UINT32 expected = 1000u + 2u * i;
+            if (got != expected)
+            {
+                if (mismatches == 0)
+                {
+                    firstMismatch = FormatString("elem %u: expected %u got %u", i, expected, got);
+                }
+                ++mismatches;
+            }
+        }
+        log.kv("mismatches", static_cast<unsigned long long>(mismatches));
+        if (mismatches == 0)
+        {
+            return finalize("OK_CORRECT", "unbounded range resolved descriptors correctly");
+        }
+        return finalize("OK_INCORRECT", FormatString("%u mismatch(es); first: %s", mismatches, firstMismatch.c_str()));
+    }
+
+    // ------------------------------------------------------------------
+    // Argument parsing / main
+    // ------------------------------------------------------------------
+
+    void PrintUsage()
+    {
+        printf(
+            "caps_probe.exe --case <name> [options]\n"
+            "  --case <name>        case to run (see tests/caps_probe_design.md)\n"
+            "  --param <value>      case parameter (format name for typed_*, slot count for uav_slots)\n"
+            "  --key <key>          ledger key (default derived from case/param/debug)\n"
+            "  --results <dir>      durable results directory (default <exe dir>\\caps_results)\n"
+            "  --adapter <auto|index|substring>  adapter selection (default auto)\n"
+            "  --vendor <0x....>    filter by adapter vendor id\n"
+            "  --device <0x....>    filter by adapter device id\n"
+            "  --list-adapters      print adapters and exit\n"
+            "  --d3d12 <system|proxy>  d3d12 module to load (default system)\n"
+            "  --debug <off|on>     D3D12 debug layer (default off)\n"
+            "  --gpu-validation     enable GPU-based validation (requires --debug on)\n"
+            "  --timeout-ms <N>     fence wait timeout in ms (default 5000)\n"
+            "  --all-formats        allow optional typed-UAV formats\n"
+            "  --formats <set|optional|all>\n"
+            "  --observe | --verify\n"
+            "  --retry-crashed\n"
+            "  --help\n");
+    }
+
+    bool ParseUIntValue(const std::wstring& text, UINT& out)
+    {
+        wchar_t* end = nullptr;
+        const unsigned long value = wcstoul(text.c_str(), &end, 0);
+        if (end == text.c_str() || *end != L'\0' || value > 0xFFFFFFFFul)
+        {
+            return false;
+        }
+        out = static_cast<UINT>(value);
+        return true;
+    }
+
+    int RunMain(int argc, wchar_t** argv)
+    {
+        Options opts;
+        for (int i = 1; i < argc; ++i)
+        {
+            const std::wstring arg = argv[i];
+            auto nextValue = [&](std::wstring& out) -> bool
+            {
+                if (i + 1 >= argc)
+                {
+                    return false;
+                }
+                out = argv[++i];
+                return true;
+            };
+            if (EqualsNoCase(arg, L"--case")) { if (!nextValue(opts.caseName)) { printf("missing value for --case\n"); return 1; } }
+            else if (EqualsNoCase(arg, L"--key")) { if (!nextValue(opts.key)) { printf("missing value for --key\n"); return 1; } }
+            else if (EqualsNoCase(arg, L"--param")) { if (!nextValue(opts.param)) { printf("missing value for --param\n"); return 1; } }
+            else if (EqualsNoCase(arg, L"--results")) { if (!nextValue(opts.resultsDir)) { printf("missing value for --results\n"); return 1; } }
+            else if (EqualsNoCase(arg, L"--adapter")) { if (!nextValue(opts.adapterSpec)) { printf("missing value for --adapter\n"); return 1; } opts.haveAdapterSpec = true; }
+            else if (EqualsNoCase(arg, L"--vendor")) { std::wstring v; if (!nextValue(v) || !ParseUIntValue(v, opts.vendor)) { printf("invalid --vendor\n"); return 1; } opts.haveVendor = true; }
+            else if (EqualsNoCase(arg, L"--device")) { std::wstring v; if (!nextValue(v) || !ParseUIntValue(v, opts.device)) { printf("invalid --device\n"); return 1; } opts.haveDevice = true; }
+            else if (EqualsNoCase(arg, L"--list-adapters")) { opts.listAdapters = true; }
+            else if (EqualsNoCase(arg, L"--d3d12"))
+            {
+                std::wstring v;
+                if (!nextValue(v) || !(EqualsNoCase(v, L"system") || EqualsNoCase(v, L"proxy")))
+                {
+                    printf("invalid --d3d12 (expected system|proxy)\n");
+                    return 1;
+                }
+                opts.useProxy = EqualsNoCase(v, L"proxy");
+            }
+            else if (EqualsNoCase(arg, L"--debug"))
+            {
+                std::wstring v;
+                if (!nextValue(v) || !(EqualsNoCase(v, L"on") || EqualsNoCase(v, L"off")))
+                {
+                    printf("invalid --debug (expected on|off)\n");
+                    return 1;
+                }
+                opts.debug = EqualsNoCase(v, L"on");
+            }
+            else if (EqualsNoCase(arg, L"--gpu-validation")) { opts.gpuValidation = true; }
+            else if (EqualsNoCase(arg, L"--timeout-ms"))
+            {
+                std::wstring v;
+                if (!nextValue(v) || !ParseUIntValue(v, opts.timeoutMs) || opts.timeoutMs == 0)
+                {
+                    printf("invalid --timeout-ms\n");
+                    return 1;
+                }
+            }
+            else if (EqualsNoCase(arg, L"--all-formats")) { opts.allFormats = true; opts.formatsMode = L"all"; }
+            else if (EqualsNoCase(arg, L"--formats"))
+            {
+                std::wstring v;
+                if (!nextValue(v) || !(EqualsNoCase(v, L"set") || EqualsNoCase(v, L"optional") || EqualsNoCase(v, L"all")))
+                {
+                    printf("invalid --formats (expected set|optional|all)\n");
+                    return 1;
+                }
+                opts.formatsMode = v;
+                if (EqualsNoCase(v, L"all")) opts.allFormats = true;
+            }
+            else if (EqualsNoCase(arg, L"--observe")) { opts.verify = false; }
+            else if (EqualsNoCase(arg, L"--verify")) { opts.verify = true; }
+            else if (EqualsNoCase(arg, L"--retry-crashed")) { opts.retryCrashed = true; }
+            else if (EqualsNoCase(arg, L"--help") || EqualsNoCase(arg, L"-h") || EqualsNoCase(arg, L"/?"))
+            {
+                PrintUsage();
+                return 0;
+            }
+            else
+            {
+                printf("unknown argument: %s\n", Narrow(arg.c_str()).c_str());
+                PrintUsage();
+                return 1;
+            }
+        }
+
+        if (opts.resultsDir.empty())
+        {
+            opts.resultsDir = ExeDirectory() + L"\\caps_results";
+        }
+
+        D3D12Api api;
+        std::string err;
+        if (!LoadD3D12Api(opts, api, err))
+        {
+            printf("[caps_probe] HARNESS_ERROR: %s\n", err.c_str());
+            return 1;
+        }
+
+        if (opts.listAdapters)
+        {
+            std::vector<AdapterEntry> entries;
+            if (!EnumerateAdapters(api, entries, err))
+            {
+                printf("[caps_probe] HARNESS_ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            printf("Adapters (%zu), d3d12 module: %s\n", entries.size(), WideToUtf8(api.modulePath.c_str()).c_str());
+            for (size_t i = 0; i < entries.size(); ++i)
+            {
+                const AdapterEntry& e = entries[i];
+                printf("  [%zu] %s | vendor=0x%04X device=0x%04X | software=%d | d3d12=%d | max_fl=%s | umd=%s\n",
+                    i, WideToUtf8(e.desc.Description).c_str(), e.desc.VendorId, e.desc.DeviceId,
+                    e.isSoftware ? 1 : 0, e.d3d12Supported ? 1 : 0,
+                    WideToUtf8(FeatureLevelToName(e.maxLevel).c_str()).c_str(), WideToUtf8(e.umdVersion.c_str()).c_str());
+            }
+            return 0;
+        }
+
+        if (opts.caseName.empty())
+        {
+            printf("--case is required\n");
+            PrintUsage();
+            return 1;
+        }
+
+        if (opts.key.empty())
+        {
+            const bool hasDebugDimension =
+                !(EqualsNoCase(opts.caseName, L"adapters") || EqualsNoCase(opts.caseName, L"caps_baseline") ||
+                  EqualsNoCase(opts.caseName, L"level_above_max_rejected") || EqualsNoCase(opts.caseName, L"debug_available") ||
+                  EqualsNoCase(opts.caseName, L"requires_flag_check"));
+            std::wstring key = opts.caseName;
+            if (!opts.param.empty())
+            {
+                key += L"_" + opts.param;
+            }
+            if (hasDebugDimension)
+            {
+                key += opts.debug ? L"_debug_on" : L"_debug_off";
+            }
+            opts.key = key;
+        }
+
+        EnsureDirectory(opts.resultsDir);
+
+        ResultLog log;
+        InitLog(log, opts);
+        const std::wstring& c = opts.caseName;
+
+        if (EqualsNoCase(c, L"adapters")) return CaseAdapters(api, opts, log);
+        if (EqualsNoCase(c, L"caps_baseline")) return CaseCapsBaseline(api, opts, log);
+        if (EqualsNoCase(c, L"level_above_max_rejected")) return CaseLevelAboveMaxRejected(api, opts, log);
+        if (EqualsNoCase(c, L"debug_available")) return CaseDebugAvailable(api, log);
+        if (EqualsNoCase(c, L"requires_flag_check")) return CaseRequiresFlagCheck(log);
+        if (EqualsNoCase(c, L"sm60_wave_pso")) return CaseSm60Pso(api, opts, log, false);
+        if (EqualsNoCase(c, L"sm60_int64_pso")) return CaseSm60Pso(api, opts, log, true);
+        if (EqualsNoCase(c, L"sm60_wave_dispatch")) return CaseSm60Dispatch(api, opts, log, false);
+        if (EqualsNoCase(c, L"sm60_int64_dispatch")) return CaseSm60Dispatch(api, opts, log, true);
+        if (EqualsNoCase(c, L"minprec_min16_shader")) return CaseMinPrec(api, opts, log);
+        if (EqualsNoCase(c, L"typed_store")) return CaseTyped(true, api, opts, log);
+        if (EqualsNoCase(c, L"typed_load")) return CaseTyped(false, api, opts, log);
+        if (EqualsNoCase(c, L"uav_slots")) return CaseUavSlots(api, opts, log);
+        if (EqualsNoCase(c, L"unbounded_uav_range")) return CaseUnboundedRange(api, opts, log);
+        if (EqualsNoCase(c, L"tiled_tier_check")) return CaseTiledTierCheck(api, opts, log, 0);
+
+        log.harness("unknown case: " + WideToUtf8(c.c_str()));
+        return FinishCase(log);
+    }
+
+} // namespace
+
+int wmain(int argc, wchar_t** argv)
+{
+    return RunMain(argc, argv);
+}

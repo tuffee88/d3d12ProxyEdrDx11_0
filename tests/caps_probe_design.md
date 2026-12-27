@@ -48,7 +48,7 @@ results under `build/caps_results/` (see "Crash resilience").
 | `uav_slots N` | limit = f(ResourceBindingTier, reported FL): Tier1+FL11_0 => 8; Tier1+>=11_1 => 64; Tier2 => 64; Tier3 => 64 boundary (65 allowed). N <= limit -> `OK_CORRECT`; N > limit on Tier <= 2 -> rejection expected. `limit` / `limit+1` resolve from baseline. |
 | `unbounded_uav_range` | Tier 3 -> `OK_CORRECT`; Tier <= 2 -> rejection expected |
 | `minprec_min16_shader` | always `OK_CORRECT` (min precision may be promoted to fp32) |
-| `requires_flag_check` | typed-load fxc blobs carry `D3D_SHADER_REQUIRES_TYPED_UAV_LOAD_ADDITIONAL_FORMATS` |
+| `requires_flag_check` | multi-component typed-load fxc blobs carry `D3D_SHADER_REQUIRES_TYPED_UAV_LOAD_ADDITIONAL_FORMATS`; scalar `f1/u1/i1` (baseline R32_* only) are expected clear, recorded for reference |
 | `tiled_tier_check` | report-only; functional Tier-2 probe deferred |
 
 ## Files

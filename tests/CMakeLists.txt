@@ -34,3 +34,19 @@ target_compile_definitions(proxy_test PRIVATE
 )
 
 target_compile_options(proxy_test PRIVATE /W3 /permissive-)
+
+# Hardware capability probe (E1). Like proxy_test, it does NOT link d3d12.lib;
+# it resolves D3D12CreateDevice/D3D12GetDebugInterface/D3D12SerializeVersionedRootSignature
+# and CreateDXGIFactory1 with GetProcAddress so it can load either system d3d12.dll
+# or a fixture-local proxy d3d12.dll. Requires a real D3D12 adapter at run time.
+add_executable(caps_probe
+    caps_probe.cpp
+)
+
+target_compile_definitions(caps_probe PRIVATE
+    UNICODE
+    _UNICODE
+    WIN32
+)
+
+target_compile_options(caps_probe PRIVATE /W3 /permissive-)

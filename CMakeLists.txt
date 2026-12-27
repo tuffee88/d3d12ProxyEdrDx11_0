@@ -29,6 +29,7 @@ set_target_properties(d3d12AddExp PROPERTIES
 
 add_library(d3d12_proxy SHARED
     dllmain.cpp
+    dllAuxCaps.cpp
     dllAuxCfg.cpp
     dllAuxDbg.cpp
     dllAuxFwd.cpp

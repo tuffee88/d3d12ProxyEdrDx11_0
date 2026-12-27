@@ -32,6 +32,7 @@
 #include <dxgi.h>
 
 #include "dllAuxCfg.h"
+#include "dllAuxCaps.h"
 
 extern void enablePixRuntimeAttach(void);
 
@@ -273,6 +274,7 @@ BOOL APIENTRY DllMain( HMODULE hModule,
         break;
     case DLL_PROCESS_DETACH:
         ProxyLog(L"INFO", L"Proxy DLL process detach");
+        ProxyCapsUninstallAll();
         if (hL != NULL)
         {
             FreeLibrary(hL);
@@ -305,6 +307,19 @@ HRESULT Proxy_D3D12CreateDevice(
     {
         ProxyLog(L"ERROR", L"D3D12CreateDevice - Original function address unavailable, quitting!");
         return S_FALSE;
+    }
+
+    /*When an advertised feature-level ceiling is configured, requests above it fail
+     *just like on a real device (DXGI_ERROR_UNSUPPORTED). Requests at/below it are
+     *still resolved to the real driver's level so the hoist can create a device.*/
+    if (config.caps.featureLevelOverrideEnabled && MinimumFeatureLevel > config.caps.featureLevelOverride)
+    {
+        ProxyLog(
+            L"WARN",
+            L"D3D12CreateDevice requested=%s exceeds OverrideFeatureLevel=%s; returning DXGI_ERROR_UNSUPPORTED",
+            ProxyFeatureLevelName(MinimumFeatureLevel),
+            ProxyFeatureLevelName(config.caps.featureLevelOverride));
+        return DXGI_ERROR_UNSUPPORTED;
     }
 
     D3D_FEATURE_LEVEL resolvedLevel = MinimumFeatureLevel;
@@ -362,6 +377,21 @@ HRESULT Proxy_D3D12CreateDevice(
     if (static_cast<unsigned long>(hD) >= 0x887A0000UL)
     {
         ProxyLog(L"WARN", L"Possible DXGI_ERROR code, check MSDN for more information on: 0x%08lX", static_cast<unsigned long>(hD));
+    }
+
+    const bool capsHookWanted = config.caps.AnyOverride() || config.caps.capsTrace;
+    if (SUCCEEDED(hD) && ppDevice != nullptr && *ppDevice != nullptr && capsHookWanted)
+    {
+        const bool hooked = ProxyCapsInstallDeviceHook(*ppDevice);
+        if (hooked)
+        {
+            ProxyLog(L"INFO", L"Caps overlay: CheckFeatureSupport hook installed (overrides=%d, CapsTrace=%d)",
+                config.caps.AnyOverride() ? 1 : 0, config.caps.capsTrace ? 1 : 0);
+        }
+        else
+        {
+            ProxyLog(L"WARN", L"Caps overlay: could not install CheckFeatureSupport hook (vtable patch failed)");
+        }
     }
 
     return hD;

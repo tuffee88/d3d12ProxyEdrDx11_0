@@ -1,0 +1,753 @@
+KEPLER -> DX12 FL 12_0 HOIST INVESTIGATION - SESSION SUMMARY
+============================================================
+
+Date: 2026-12-27
+Host: Windows 10 19045
+Test adapters:
+  - NVIDIA Quadro K6000 (GK110), vendor 0x10DE, device 0x103A,
+    driver R475.14, max feature level 11_0.
+  - Intel UHD Graphics 630 (positive control), vendor 0x8086,
+    device 0x3E98, max feature level 12_1.
+  - The host monitor is attached to the Intel iGPU; the K6000 has no
+    display output attached.
+
+This file combines:
+  Part 1 - quick recap and feasibility assessment (planning-mode summary).
+  Part 2 - detailed session notes, including the initial feature-level gap
+           analysis for FL 11_1 and FL 12_0, all experiments, results,
+           limits, and next steps.
+
+For in-repo details see:
+  tests/caps_probe_e1_findings.md
+  tests/caps_probe_e2_findings.md
+  tests/caps_probe_sfi0_findings.md
+  tests/caps_probe_hoist_findings.md
+  tests/caps_probe_hoist_fl12_findings.md
+  tests/triangle_demo_design.md
+  tests/triangle_demo_findings.md
+Raw durable output is gitignored under build/ (see Part 2, section 10).
+
+
+==============================================================================
+PART 1 - QUICK SUMMARY
+==============================================================================
+
+Main investigation results
+
+- Baseline typed-UAV gate is real and consistent across pipelines.
+  Multi-component typed UAV loads carry SFI0 bit 0x800
+  (TYPED_UAV_LOAD_ADDITIONAL_FORMATS). On K6000 (FL 11_0,
+  TypedUAVLoadAdditionalFormats=0), PSO creation fails with E_INVALIDARG and
+  debug message 622 - confirmed for compute PSOs and now for a canonical VS/PS
+  graphics PSO. Intel UHD 630 accepts and renders correctly.
+
+- SFI0 strip+rehash is a "wrong lowering", not a fix. Clearing 0x800 and
+  recomputing the DXBC checksum makes K6000 accept the PSO with zero debug
+  errors, but the UMD executes a degraded raw-dword load: component 0 = raw
+  first dword, components 1-2 = 0, component 3 = 1.0 for float formats. On
+  compute this gives OK_INCORRECT; on the triangle demo it produces a red-only
+  triangle (sum_g=0, red channel identical to the correct frame). Intel still
+  renders the original correctly, confirming the corruption is K6000-specific.
+  Without rehashing, the blob is rejected as corrupt (debug 322).
+
+- Scalar-R32 hoisting reconstructs the correct semantics within baseline
+  FL 11_0. A lowered shader using baseline scalar R32 loads plus an R32_* view
+  remap (NumElements scaled, same byte span) is accepted cleanly on K6000 and
+  matches Intel. This was shown for the six 32-bit vector formats and for the
+  FL 12_0 mandatory sub-32-bit formats (R16*/R8*, via raw R32_UINT view plus
+  in-shader unpack). The graphics demo adds a VS/PS data point: hoisted mode 3
+  restores G/B on K6000, and K6000 vs Intel differs by at most 1 LSB in 4738
+  of 262144 pixels (rasterization rounding only).
+
+- No TDR, crash, device-removal, or debug-layer errors in any accepted hoisted
+  run.
+
+Feasibility assessment: hoisting Kepler to DX12 FL 12_0
+
+For the typed-UAV-load capability gap: high feasibility as a targeted lowering
+layer.
+
+- The hardware/UMD can execute the lowered baseline path correctly; the data
+  path, view remap semantics, and validation behavior are proven on K6000.
+- The same strategy covers both the optional 32-bit additional formats and the
+  FL 12_0 mandatory sub-32-bit formats.
+- The patch is a lowering, not a capability lie: the shader/view pair uses
+  only baseline FL 11_0 operations, so the native K6000 driver accepts it
+  without debug errors.
+
+For a general "Kepler driver stack reports/delivers DX12 FL 12_0": not yet
+demonstrated.
+
+- These are precompiled POCs, not a rewriter or driver-stack hook. A real
+  implementation needs DXBC/DXIL analysis and rewriting, PSO/view creation
+  interception, descriptor/root-signature plumbing, and broad coverage
+  (non-zero FirstElement, stores sharing remapped views, textures/SRVs, pixel
+  shaders, compute, libraries, etc.).
+- FL 12_0 has other mandatory requirements beyond typed UAV loads - notably
+  Tiled Resources Tier 2. None of the non-typed-load requirements were shown
+  emulatable on GK110.
+- Only single small buffers and a single triangle were exercised; performance
+  impact of scalarizing vector loads was not measured.
+
+Bottom line: Strong, bit-exact proof that the typed-UAV-load blocker can be
+hoisted on K6000 for compute and graphics shaders within baseline FL 11_0.
+A full FL 12_0 hoist of the Kepler stack remains plausible only for
+shader-level features and is unproven overall; the next gate is auditing and
+testing the remaining mandatory FL 12_0 features before claiming general
+FL 12_0 capability.
+
+
+==============================================================================
+PART 2 - DETAILED SESSION NOTES
+==============================================================================
+
+1. STARTING HYPOTHESIS AND EARLY FEATURE-LEVEL GAP ANALYSIS
+-----------------------------------------------------------
+
+The project originally existed to make games that ask for a higher D3D12
+feature level run on K6000 (e.g. Elden Ring on FL 11_0). The session started
+from the question: how far is K6000/R475 from FL 11_1 and FL 12_0 if we compare
+its real CheckFeatureSupport dump against documented mandatory minimums, and
+which gaps could be bridged by minimal call patching / shader lowering versus
+which are genuine walls?
+
+Early conclusions before running the probes:
+
+- The proxy only intercepts DLL exports (mainly D3D12CreateDevice). Lying
+  about capability queries requires hooking CheckFeatureSupport, which is a
+  method on ID3D12Device, not an export. E2 later implemented an in-place
+  vtable hook for that.
+
+- Spoofing a feature level only helps if the app then chooses an underlying
+  path that is actually compatible with the real hardware. Creating a
+  FL 12_0-only resource/PSO still reaches the real runtime/UMD and is rejected
+  unless the calls are also translated.
+
+Capability gaps were classified into useful buckets:
+
+  1. Free to spoof (no hardware requirement; e.g. min precision promotion).
+  2. Hardware/driver may already do it but reports conservatively (candidate:
+     typed UAV load additional formats) - needs experiment.
+  3. Representable by API translation (view remaps, resource format/flag
+     changes, query emulation) - needs broader hook surface.
+  4. Shader-level / shader model features (DXIL validator and UMD wall).
+  5. Genuine wall (e.g. sparse/tiled resources Tier 2, mesh shaders, DXR).
+
+1.1 FL 11_1 coverage on K6000
+
+K6000 already satisfies the functional FL 11_1 deltas found in the baseline:
+
+- HighestShaderModel = 6.5 (0x65), WaveOps = TRUE (lanes min=max=32, total
+  2880), Int64ShaderOps = TRUE, ExpandedComputeResourceStates = TRUE,
+  DoublePrecisionFloatShaderOps = TRUE (expected for GK110). E1 later proved
+  SM 6.5 wave/int64 compute PSOs and dispatches actually work, not just report.
+- ResourceBindingTier = 2. D3D12 FL 11_1 requires 64 UAV slots (or equivalent
+  tier); Tier 2 provides 64 UAV slots across stages. E1 confirmed 8, 9 and 64
+  UAV slots work, and 65/unbounded are rejected as expected at Tier 2.
+- Tiled Resources is optional at FL 11_1; K6000 reports Tier 1, so this does
+  not block an 11_1 label.
+- MinPrecisionSupport = 0, Native16BitShaderOps = 0. Native 16-bit is optional
+  at 12_0 and not required at 11_1. Min-precision is an optimization flag:
+  the spec permits promotion to fp32, and E1's minprec_min16 shader passes by
+  fp32 promotion. It is not a hard functional gap.
+- Other caps already present and consistent with a modern 12_x-class feature
+  surface: ViewInstancingTier 1, CopyQueueTimestampQueriesSupported,
+  CastingFullyTypedFormatSupported, WriteBufferImmediate on all queue types,
+  MSAA64KBAlignedTextureSupported, SharedResourceCompatibilityTier 2,
+  existing heaps, DepthBoundsTestSupported, RasterizerDesc2Supported,
+  UnalignedBlockTexturesSupported, ExecuteIndirectTier 1_0,
+  RenderPassesValid, BackgroundProcessingSupported.
+
+Result: 11_0 -> 11_1 looked essentially free on K6000, and E1/E2 later
+confirmed that a label-only OverrideFeatureLevel=11_1 is consistent with the
+measured capabilities. Caveat: E1 did not systematically exercise UAVs in
+every shader stage; the triangle demo's mode 3 does prove a baseline scalar
+UAV load works in a vertex shader on K6000.
+
+1.2 Missing FL 12_0 mandatory features on K6000
+
+Only two capabilities from the D3D12 FL 12_0 mandatory set are missing on
+K6000:
+
+  1. Typed UAV Load additional formats.
+     K6000 reports TypedUAVLoadAdditionalFormats = 0 (only the three baseline
+     R32_FLOAT/UINT/SINT formats are advertised). FL 12_0 requires typed UAV
+     loads for 18 formats (the 3 baseline + 15 additional: R32G32*,
+     R32G32B32A32*, R16G16B16A16*, R8G8B8A8*, plus scalar R16/R8 formats).
+     Your game traces (Assassin's Creed Valhalla, God of War, etc.) pointed at
+     this exact bit.
+
+  2. Tiled Resources Tier 2.
+     K6000 reports TiledResourcesTier = 1; FL 12_0 requires Tier 2. E1 had
+     only a report-only tiled_tier_check and deferred a functional Tier-2
+     probe. E2 can override the reported tier, but no execution/emulation POC
+     exists for Tier 2. Treat this as a genuine remaining gap.
+
+Resource Binding Tier 2 (the other FL 12_0 baseline) is already met; the
+"more than 8 UAV slots" game complaints are already addressable at the API
+level via Tier 2, and a feature-level label could satisfy games that gate on
+FL rather than on the tier query.
+
+Not mandatory at FL 12_0 (do not fake just for a 12_0 label):
+- Conservative rasterization (optional at 12_0; required at 12_1). K6000: none.
+- Rasterizer Ordered Views (optional at 12_0; required at 12_1). K6000: false.
+- Barycentrics, Native16BitShaderOps (optional).
+- SRV-only tiled resource Tier 3, PS specified stencil ref,
+  VP/RT array index without GS, ProgrammableSamplePositionsTier (optional).
+- Raytracing, mesh shaders, sampler feedback, VRS (not FL 12_0 mandatory).
+- ResourceHeapTier = 1 is a real resource-heap constraint, not a 12_0
+  requirement; spoofing it is unsafe because mixed-type heaps would fail.
+- RenderPassesTier = 0 is not required; Intel 12_1 also reports 0.
+- Shader-specified stencil reference is optional.
+- MinPrecisionSupport is a safe optimization flag/override candidate; min16
+  shaders still run via legal fp32 promotion.
+
+Initial open hypothesis: TypedUAVLoadAdditionalFormats might be policy or
+compliance rather than silicon, because Kepler can read these formats through
+SRVs and typed stores are already allowed. The experiments below tested that
+directly on the real R475 UMD.
+
+
+2. E1 - SYSTEM CAPABILITY PROBE AND TYPED UAV MATRIX
+-----------------------------------------------------
+
+Probe-only tool: tests/caps_probe.exe, run with --d3d12 system so the real
+System32 D3D12 stack was exercised (not the proxy). Design:
+tests/caps_probe_design.md. Findings: tests/caps_probe_e1_findings.md.
+Durable K6000 output: build/caps_results/.
+
+K6000 baseline (build/caps_results/caps_baseline.txt):
+- adapter_umd_version = 30.0.14.7514, probed max feature level = 11_0.
+- HighestShaderModel 6.5, WaveOps 1, Int64ShaderOps 1,
+  ExpandedComputeResourceStates 1, DoublePrecisionFloatShaderOps 1.
+- ResourceBindingTier 2, ResourceHeapTier 1, TiledResourcesTier 1.
+- TypedUAVLoadAdditionalFormats 0, MinPrecisionSupport 0,
+  Native16BitShaderOps 0, RenderPassesTier 0.
+- ROVsSupported 0, ConservativeRasterizationTier 0, Barycentrics 0,
+  RaytracingTier 0. ViewInstancingTier 1, DepthBoundsTestSupported 1,
+  MSAA64KBAlignedTextureSupported 1, SharedResourceCompatibilityTier 2.
+
+E1 matrix result: all 108 scheduled K6000 runs completed: 82 PASS,
+18 CONTRADICTS_REPORT, 8 SKIP, 0 TDR, 0 CRASHED, 0 HARNESS_ERROR. Debug off
+and debug on produced identical classifications.
+
+Confirmed working on K6000 (PASS):
+- SM 6.5 wave PSO and dispatch, int64 dispatch.
+- Baseline typed store R32_FLOAT and baseline typed load R32_FLOAT.
+- Multi-component fxc blobs carry SFI0 0x800; scalar blobs clear.
+- 8, 9 and 64 UAV slots; 65 and unbounded rejected as expected for Tier 2.
+- Min-precision min16 shader runs via fp32 promotion.
+- 11_1 device creation is rejected while 11_0 is accepted (true system max).
+
+Typed UAV load behavior on K6000 (TypedUAVLoadAdditionalFormats=0):
+- 9 multi-component set formats reject PSO creation with 0x80070057
+  (E_INVALIDARG) and, with debug layer, message 622:
+    R32G32B32A32_{FLOAT,UINT,SINT},
+    R16G16B16A16_{FLOAT,UINT,SINT},
+    R8G8B8A8_{UNORM,UINT,SINT}.
+- 6 scalar set formats are accepted by PSO creation but return wrong data
+  (raw 32-bit word reinterpretation):
+    R16_{FLOAT,UINT,SINT}, R8_{UNORM,UINT,SINT}.
+- 3 optional scalar formats are also accepted-but-wrong:
+    R16_UNORM, R16_SNORM, R8_SNORM.
+  Total 18 CONTRADICTS_REPORT (9 formats x debug off/on) for accepted-but-wrong
+  data.
+- Optional sweep (25 formats): 4 formats lack FORMAT_SUPPORT1_BUFFER and are
+  skipped (A8_UNORM, B5G6R5_UNORM, B5G5R5A1_UNORM, B4G4R4A4_UNORM); 18 other
+  buffer-capable optional formats reject PSO as expected; 3 are the
+  accepted-but-wrong scalar cases above.
+
+Key conclusion: the card does not merely under-report typed loads. Any shader
+that typed-loads a sub-32-bit scalar format can be accepted and then silently
+corrupt data. This is a real UMD limitation, not just a caps-reporting policy.
+
+Intel UHD 630 positive control:
+- All 16 formats whose caps say typed load is supported (baseline R32_FLOAT +
+  the 15 additional formats) return OK_CORRECT, validating the shader blobs,
+  CPU encoder and comparisons.
+- Intel's own optional-format anomalies (13 accepted-but-wrong formats despite
+  support2 bit clear, plus 8 conservative cap findings) are pre-existing and
+  unrelated to K6000; they make Intel an imperfect oracle for optional formats
+  but a strong control for the 18 FL 12_0 mandatory formats.
+
+E1 implications recorded at the time:
+- 11_0 -> 11_1 has no red capability on this card; label-only
+  OverrideFeatureLevel=11_1 is consistent.
+- 11_0/11_1 -> 12_0 has two reds: TypedUAVLoadAdditionalFormats=false and
+  TiledResourcesTier=1. MinPrecisionSupport is an optimization flag, not a
+  hard gap.
+- Blindly overriding typed UAV caps is dangerous: games would hit PSO
+  rejection or silent data corruption unless the shader/view is also lowered
+  or instrumented.
+- Already-working caps need no spoofing: ResourceBindingTier 2 / 64 UAV slots,
+  WaveOps, Int64, typed stores, baseline typed loads.
+- Tier-2 Tiled Resources remains the other 12_0 red; its functional probe was
+  deferred.
+
+
+3. E2 - CAPABILITY OVERLAY AND WHAT SPOOFING ALONE DOES
+-------------------------------------------------------
+
+E2 tested the proxy's CheckFeatureSupport overlay on K6000 and Intel. Design:
+tests/caps_probe_e2_design.md. Findings: tests/caps_probe_e2_findings.md.
+Durable output: build/caps_overlay_results/ (K6000),
+build/caps_overlay_results_intel/ (Intel), plus fixtures dirs.
+
+Implementation verified:
+- Config parsing in dllAuxCfg.*, per-vtable in-place hook of
+  ID3D12Device::CheckFeatureSupport slot 13 in dllAuxCaps.*/dllmain.cpp; original
+  slots restored at DLL_PROCESS_DETACH; no COM wrapper, so QI identity,
+  refcounts, GetDevice and debug layer semantics are unchanged.
+- Mock tests 7/7; real-device tests 8/8; proxy regression 10/10.
+- Overrides only modify named fields after the original call succeeds and only
+  when DataSize is large enough. CapsTrace logs before/after values.
+
+Profiles run (K6000: explicit adapter filter mandatory because every adapter
+reports the overridden max):
+- unconfigured: 46 PASS, 12 CONTRADICTS_REPORT (the 6 pre-existing scalar
+  sub-32-bit accepted-but-wrong formats x debug off/on from E1).
+- fl12_label (OverrideFeatureLevel=12_0 only): 46 PASS, 12 CONTRADICTS_REPORT.
+  Only FEATURE_LEVELS/probe max changes to 12_0; TypedUAVLoadAdditionalFormats
+  stays 0, TiledResourcesTier stays 1, MinPrecisionSupport stays 0, all format
+  support bits and execution results unchanged. Probe max and
+  CheckFeatureSupport now agree at the override ceiling.
+- fl12_typed_set (FL 12_0 + TypedUAVLoad=1 + 15-format set + Tiled Tier 2 +
+  MinPrecision 16bit, --all-formats): 64 PASS, 36 CONTRADICTS_REPORT, 8 SKIP.
+  Breakdown: 9 multi-component set formats reject PSO (18 runs); 6 scalar set
+  formats accepted-but-wrong (12 runs); 3 optional scalar formats accepted-
+  but-wrong (6 runs); 18 remaining buffer-capable optional formats reject
+  (36 runs, PASS); 4 no-buffer optional formats skipped (8 runs).
+- fl12_typed_32 (explicit 32-bit list: R32_FLOAT/UINT/SINT, R32G32_*,
+  R32G32B32A32_*, --all-formats --typed-32): 11 PASS, 12 CONTRADICTS_REPORT.
+  Scalar R32_FLOAT/UINT/SINT are OK_CORRECT; all six R32G32*/R32G32B32A32*
+  vector formats reject PSO creation (debug 622 with debug on). There are no
+  accepted-but-wrong 32-bit formats.
+
+Intel positive control:
+- unconfigured: 56 PASS, 2 CONTRADICTS_REPORT (pre-existing
+  sm60_wave_dispatch pair); fl12_label identical.
+- fl12_typed_set: 72 PASS, 28 CONTRADICTS_REPORT, 8 SKIP. The 28 are the
+  pre-existing 2 wave-dispatch plus 26 optional-format anomalies. Compared to
+  E1, only caps_baseline, level_above_max_rejected and tiled_tier_check differ
+  (the intended 12_0/tier-2 overrides).
+- fl12_typed_32: 23 PASS, 0 contradictions.
+
+Key conclusion: the overlay honestly reports what was configured but does not
+make K6000 execute missing formats. Advertising the 15-format set guarantees
+PSO/correctness failures on K6000; advertising scalar R32-only is safe on
+Intel but still rejects K6000 vector formats. The overlay is opt-in and
+default transparent; it remains a reporting layer only.
+
+
+4. SFI0-STRIP EXPERIMENT - BYPASSING THE GATE DOES NOT HOIST
+-------------------------------------------------------------
+
+Design/findings: tests/caps_probe_sfi0_design.md,
+tests/caps_probe_sfi0_findings.md. Durable output: build/caps_results/
+(K6000) and build/caps_sfi0_results_intel/ (Intel). Matrix: 12
+multi-component formats x 6 modes x debug off/on = 144 runs per adapter.
+
+Modes and results:
+- baseline: Intel OK_CORRECT; K6000 REJECT_PSO (E_INVALIDARG, debug 622).
+- strip (clear SFI0 0x800, do not rehash): both adapters REJECT_PSO, debug 322
+  "shader is corrupt or in an unrecognized format". This is the first failure
+  point: DXBC checksum validation runs before the feature gate.
+- bad_hash (SFI0 unchanged, checksum byte flipped): Intel rejects with 322;
+  K6000 rejects with 622 + 322.
+- strip_rehash (clear 0x800 + recompute checksum): accepted on both adapters
+  with zero debug errors. Intel OK_CORRECT; K6000 OK_INCORRECT for all 12
+  formats.
+- zero_rehash (zero flags DWORD + rehash) and drop_rehash (remove entire SFI0
+  chunk + rehash): same as strip_rehash - accepted on K6000, OK_INCORRECT on
+  all 12; OK_CORRECT on Intel.
+
+Degraded K6000 behavior is uniform:
+- component 0 = raw first 32-bit dword of the element with no format
+  conversion (for packed 16/8-bit formats this is the packed first 32 bits),
+- components 1 and 2 = 0,
+- for 4-component formats component 3 = 1.0f (float family) or 1 (uint family);
+  for 2-component formats component 1 = 0.
+
+Examples (element 0):
+- R32G32_FLOAT: expected 0, 0.25 -> actual 0, 0.
+- R32G32B32A32_FLOAT: expected 0, 0.25, 0.5, 0.75 -> actual 0, 0, 0, 1.0.
+- R8G8B8A8_UNORM: expected 0, 0.25, 0.5, 0.75 -> actual raw word 0xBF804000
+  reinterpreted as float (-1.00195312), 0, 0, 1.0.
+- R16G16B16A16_UINT: expected 1, 8, 15, 22 -> actual 0x00080001, 0, 0, 1.
+
+Key conclusions:
+- The runtime feature gate is enforced by SFI0 bit 0x800 after container
+  checksum validation; it is not a SHEX/RDEF parse rejection. The UMD accepts
+  the stripped bytecode but cannot perform the multi-component typed
+  conversion.
+- Stripping the flag is not a usable capability hoist; it silently produces
+  wrong data on K6000 (and potentially corrupts rendering in real apps).
+- Any future bytecode rewrite in a proxy must recompute the DXBC checksum.
+- Not tested there: graphics pipelines (later covered by triangle_demo),
+  pipeline libraries, CreatePipelineState, other containers, NVAPI
+  CreateComputePipelineState, CUDA ground truth.
+
+
+5. R32 HOIST-PATCH POC - SCALAR R32 VIEW + LOWERED SHADER
+----------------------------------------------------------
+
+Design/findings: tests/caps_probe_hoist_design.md,
+tests/caps_probe_hoist_findings.md. Durable output: build/caps_results/
+(K6000, E1 root) and build/caps_hoist_results_intel/ (Intel). Matrix: 9
+formats (3 scalar R32 controls + 6 vector R32G32/R32G32B32A32 formats) x debug
+off/on = 18 variants per adapter.
+
+POC:
+- Precompiled lowered shader blobs (g_sh_hoist_*, no SFI0, valid DXBC
+  checksum) replace real rewriting.
+- View descriptor remap in HoistPatchR32: same byte span, NumElements scaled.
+  Example: vector [16] of R32G32B32A32 -> scalar R32_FLOAT[64].
+- 16 elements at FirstElement=0.
+
+K6000 results:
+- Scalar R32_FLOAT/UINT/SINT controls are identity (OK_CORRECT, patch_needed=0).
+- All six vector formats before: REJECT_PSO. After: OK_CORRECT, 0 mismatches,
+  zero debug errors, patch_verified=1, patch_demonstrated=1.
+- Debug on original vector PSO fails with E_INVALIDARG + 622. Debug on and off
+  identical.
+
+Intel positive control:
+- All 9 formats before and after OK_CORRECT, 0 mismatches, debug clean,
+  lanes_identical=1 (patched output equals original vector output bit-for-bit).
+
+Cross-adapter:
+- For every format, K6000 after lanes equal Intel's original vector before
+  lanes bit-for-bit (e.g. R32G32B32A32_FLOAT lane bits 0, 0x3E800000,
+  0x3F000000, 0x3F400000).
+- View byte span equal; lowered blobs no SFI0; checksum valid.
+
+Key conclusions:
+- The hoist hypothesis is confirmed end-to-end on K6000 within baseline
+  FL 11_0 typed-buffer rules. No capability hoist is involved; patched shader
+  and view are ordinary scalar R32 typed accesses. No TDR/crash/UMD rejection.
+- Real proxy would need a DXBC/DXIL lowering pass plus CreateUnorderedAccessView
+  and PSO hook plumbing and descriptor-target interception; POC validates data
+  path and semantics only.
+- Scope: compute shaders, typed buffer UAVs, six 32-bit vector formats, 16
+  elements at FirstElement=0 (scaling rule implemented/logged, not exercised
+  nonzero), loads only; no textures/SRVs/graphics/sub-32-bit/stores sharing
+  the view/descriptor-heap copies.
+
+
+6. FL 12_0 MANDATORY SUB-32-BIT HOIST POC
+------------------------------------------
+
+Design/findings: tests/caps_probe_hoist_fl12_design.md,
+tests/caps_probe_hoist_fl12_findings.md. Durable output: build/caps_results/
+(K6000, E1 root) and build/caps_hoist_fl12_results_intel/ (Intel). Matrix: all
+12 FL 12_0 mandatory sub-32-bit formats x debug off/on = 24 variants per
+adapter.
+
+Formats: R16G16B16A16_{FLOAT,UINT,SINT}, R8G8B8A8_{UNORM,UINT,SINT},
+R16_{FLOAT,UINT,SINT}, R8_{UNORM,UINT,SINT}.
+
+POC:
+- Precompiled lowered shader blobs g_sh_hoist_fl12_* (no SFI0, valid
+  checksum) plus raw R32_UINT view remap over same byte span, with shader-side
+  unpack/decode.
+- View remaps (all same byte span):
+    R16G16B16A16_*[16] -> R32_UINT[32]
+    R8G8B8A8_*[16]    -> R32_UINT[16]
+    R16_*[16]         -> R32_UINT[8]
+    R8_*[16]          -> R32_UINT[4]
+
+K6000 results:
+- 6 multi-component formats before REJECT_PSO (E_INVALIDARG + 622 with debug).
+- 6 scalar sub-32-bit formats before OK_INCORRECT (accepted-but-wrong raw word
+  behavior from E1).
+- All 12 after: OK_CORRECT, 0 mismatches, zero debug errors, patch_needed=1,
+  patch_verified=1, patch_demonstrated=1. Debug off/on identical.
+- All 12 lowered blobs: patched_sfi0_present=0, checksum valid, byte span
+  equal.
+
+Intel positive control:
+- All 12 before and after OK_CORRECT, 0 mismatches, debug clean,
+  lanes_identical=1, patch_demonstrated=0.
+
+Cross-adapter:
+- For every format K6000 after lanes equal Intel original before lanes
+  bit-for-bit within existing CompareLoadLane tolerance (UNORM b/255.0f, half
+  floats bit-exact, UINT zero-extend, SINT sign-extend).
+- Example R16G16B16A16_FLOAT element 0: 0, 0.25, 0.5, 0.75 matches Intel
+  bit-for-bit.
+
+Key conclusions:
+- Together with hoist_patch, the hoist POC now covers all 18 FL 12_0 mandatory
+  typed-UAV-load formats: 6 R32 formats and 12 sub-32-bit formats.
+- Lowering sub-32-bit formats to raw R32_UINT buffer views plus shader-side
+  unpack/decode recovers exact FL 12_0 semantics on K6000 with no capability
+  hoist, no TDR/crash, and no debug errors.
+- Production proxy still needs real DXBC/DXIL lowering (unpack/decode
+  instruction synthesis) and view/PSO/descriptor hooks.
+- Scope: compute, typed buffer UAVs, 16 elements at FirstElement=0 (byte-aligned
+  FirstElement remap rule implemented/logged, not exercised nonzero), loads
+  only, no textures/SRVs/graphics/descriptor-heap copies, optional non-FL12_0
+  sub-32-bit formats not covered.
+
+
+7. GRAPHICS TRIANGLE DEMO - CANONICAL VS/PS CONFIRMATION
+--------------------------------------------------------
+
+Files added:
+- tests/triangle_demo.cpp: standalone console Win32/D3D12 demo.
+- tests/dxbc_strip.h: standalone DXBC chunk parser, checksum, SFI0 read and
+  strip+rehash helpers (same algorithms as probe, kept separate).
+- tests/shaders/triangle.hlsl + build_shaders.bat lines + regenerated
+  tests/generated/shaders_generated.h (blobs g_sh_tri_orig_vs 716 bytes,
+  g_sh_tri_hoist_vs 1000 bytes, g_sh_tri_ps 520 bytes; existing blobs
+  unchanged).
+- tests/run_triangle_demo.bat: headless driver (CRLF).
+- tests/triangle_demo_design.md, tests/triangle_demo_findings.md.
+- triangle_demo target in tests/CMakeLists.txt; resolves D3D12 exports from
+  System32 d3d12.dll so it does not load the proxy from build/bin/Release.
+- Demo does not modify proxy behavior or existing probe cases.
+
+Modes:
+- Mode 1 "original": tri_orig_vs RWBuffer<float4> src : register(u0),
+  R32G32B32A32_FLOAT[3] view over 48-byte color buffer; SFI0 flags 0x804.
+- Mode 2 "strip_rehash": runtime clears SFI0 0x800 (byte offset 552) and
+  recomputes checksum; same original vector shader/view.
+- Mode 3 "hoisted_r32": tri_hoist_vs RWBuffer<float> with four scalar loads per
+  vertex color, R32_FLOAT[12] view over same 48 bytes; SFI0 flags 0x4.
+- Geometry is an ordinary upload-heap POSITION float3 vertex buffer plus
+  SV_VertexID color index. PS is pass-through. RTV R8G8B8A8_UNORM, 512x512.
+  Clear color dark blue (0, 0, 0.2, 1) with green=0 so sum_g isolates the
+  triangle. Source colors red, green, blue.
+- Interactive keys 1/2/3 switch mode, Esc quits; title reports PSO status,
+  HRESULT and debug IDs. --headless/--dump renders one offscreen frame, reads
+  it back, writes top-down 32-bit BMP (swizzled to BGRA), prints a RESULT
+  ledger line (SFI0/checksum metadata, PSO HRESULT, debug errors/IDs, FNV
+  digest, channel sums). --vendor/--device select adapter; --debug enables
+  debug layer; --timeout-ms bounds fence waits.
+
+Results (durable: build/caps_triangle_results_k6000/ and
+build/caps_triangle_results_intel/):
+- Intel UHD 630: all modes PSO accepted, zero debug errors, same RGB triangle
+  digest 9E8FA5E527CB4F11; sum_r=6275912, sum_g=6261757, sum_b=15870973.
+- K6000 mode 1: CreateGraphicsPipelineState returns E_INVALIDARG 0x80070057.
+  Debug off: 0 captured debug errors; debug on: exactly one error, ID 622
+  ("Shader uses new Typed UAV Load formats..."). Draw not issued; dark-blue
+  rejected clear: sum_r=0, sum_g=0, sum_b=51*262144=13369344, digest
+  D63892E252C50383 for both debug off/on.
+- K6000 mode 2: PSO accepted (0x00000000), zero debug errors, draw issued.
+  Red-only triangle: sum_r=6274040, sum_g=0, sum_b=9609216,
+  nonzero_g_pixels=0, digest 876492F31A4D7773. Of the 73728 triangle pixels,
+  73344 are pure red and 384 pure black (red rounds to 0 near bottom corners).
+  Red channel is identical to mode 3 in every pixel (0 differing red pixels).
+- K6000 mode 3: PSO accepted, zero debug errors, digests
+  8AF862AD3F1C0ADB; sum_r=6274040, sum_g=6260276, sum_b=15869492,
+  nonzero_g_pixels=73345, nonzero_b_pixels=261761. Red unchanged vs mode 2;
+  G/B restored. All mode 2 triangle pixels had G=B=0; in mode 3 within the
+  73728-pixel triangle, 73345 have G>0, 73345 have B>0, and 72962 have both
+  >0 (Intel's correct frame has the same 72962 both-nonzero triangle pixels).
+- K6000 mode 3 vs Intel mode 1: 4738 differing pixels out of 262144, all by
+  exactly 1 LSB (R: 1872 pixels, G: 1481, B: 1481, A: 0). This is fixed-function
+  rasterization/interpolation rounding, not typed-load semantics. Triangle
+  pixel count identical (73728).
+- Debug off vs debug on pixel digests identical for every mode/adapter.
+- No device removed (0), timeout, TDR, or crash; windowed swapchain path also
+  checked with --frames on both adapters.
+
+Key conclusions:
+- The SFI0 0x800 / TypedUAVLoadAdditionalFormats gate is enforced identically
+  at CreateGraphicsPipelineState for a vertex shader as for compute PSOs.
+- SFI0 strip+rehash wrong lowering applies to graphics pipelines too and is
+  visible as red-only graphical corruption with no rejection/TDR.
+- Hoisted scalar R32 shader + view remap works in a canonical VS/PS pipeline
+  and renders correctly on K6000 within baseline FL 11_0.
+- Host display note: monitor is attached to Intel iGPU at 1920x1200. Run
+  `build\bin\Release\triangle_demo.exe --vendor 0x8086 --device 0x3E98` to see
+  the visible window; keys 1/2/3 switch, Esc quits. K6000 windowed runs did
+  complete Present, but K6000 has no attached display; K6000 evidence is
+  available as BMP dumps under build/caps_triangle_results_k6000/cases/.
+
+
+8. FEASIBILITY ASSESSMENT - HOISTING KEPLER TO DX12 FL 12_0
+------------------------------------------------------------
+
+Status by FL 12_0 mandatory item on K6000:
+
+  Item                                  K6000        Status
+  ------------------------------------  -----------  -------------------------
+  Resource Binding Tier 2               Tier 2       already met
+  Typed UAV Loads (18 formats)          missing      hoist POC proven on
+                                                     compute (18/18 formats)
+                                                     and graphics VS (float4)
+  Tiled Resources Tier 2                Tier 1       missing; no POC; treat
+                                                     as genuine remaining gap
+
+What is proven:
+- The typed-UAV-load gap is technically bridgeable on K6000 within baseline
+  FL 11_0 using shader lowering + view remap, with clean debug output and
+  bit-exact reconstruction vs Intel for compute, and correct rendering for a
+  VS/PS graphics pipeline (within 1 LSB rasterization differences).
+- No capability lie is needed for the lowered shader/view pair: scalar R32
+  accesses and raw R32_UINT views are baseline/native and accepted natively.
+
+What is not proven / remaining work:
+- Full FL 12_0 hoist requires Tiled Resources Tier 2 as well; no functional
+  Tier-2 POC exists. K6000 reports Tier 1. Tiled Tier 2 is likely a much harder
+  gap than typed loads (tile mapping, sparse resources), though apps may rarely
+  exercise it.
+- The POCs use precompiled lowered blobs and manual view pairs. A real proxy
+  needs a DXBC/DXIL rewriter (vector split, sub-32-bit unpack/decode synthesis,
+  container checksum recompute) and hooks around PSO creation, UAV view
+  creation / descriptor writes. That is a substantial engineering step.
+- Coverage is narrow: buffers only, 16 elements, FirstElement=0, loads only,
+  one float4 VS color load in graphics, no textures/SRVs, no stores sharing the
+  remapped view, no descriptor heap copies, no pipeline libraries, no DXIL
+  shader model 6.x lowering.
+- Performance was not measured. Scalarizing vector loads increases load
+  instruction count and may affect bandwidth/latency; unknown in practice.
+- The remaining optional FL 12_1+ features (conservative raster, ROV, etc.)
+  are not present and are not required for a 12_0 label, but games that
+  actually require them would still fail.
+- No real game has been run against a working hoist implementation; only
+  probes and the demo. Game/DRM profiling remains future work.
+
+Overall verdict:
+- Targeted typed-UAV-load hoist: HIGH feasibility, proven data path on compute
+  and graphics, covers all 18 FL 12_0 mandatory typed-load formats across the
+  POCs.
+- General "Kepler driver stack is FL 12_0": NOT YET established. Two mandatory
+  FL 12_0 reds existed; one (typed UAV loads) has a functional hoist POC, the
+  other (Tiled Resources Tier 2) does not. A real rewriter/hook layer is still
+  needed. Treat 12_0 as an early-stage research target, not a finished
+  capability.
+
+
+9. OPEN QUESTIONS / NEXT STEPS
+-------------------------------
+
+- Functional Tiled Resources Tier 2 probe on K6000; assess whether any Tier-2
+  mandatory behavior is executable and whether an emulation/lowering path is
+  realistic. This is the main remaining FL 12_0 mandatory gap.
+- Decide whether to invest in a real DXBC/DXIL rewriting pass and proxy hooks
+  (PSO creation + UAV view creation/descriptor writes), or keep hoisting as a
+  probe/POC/research artifact.
+- If developing the rewriter: start with 32-bit vector -> scalar R32 split
+  (proven), then sub-32-bit unpack/decode (proven math), then first-element
+  scaling and descriptor/root-signature variants, then graphics PS and other
+  stages, textures/SRVs, stores sharing remapped views.
+- Measure performance of scalarized loads on K6000.
+- Validate whether any 12_1+ optional features are needed by target titles;
+  do not fake them unless a specific fallback exists.
+- Investigate the real-game path: which CheckFeatureSupport enums and PSO/view
+  patterns games issue, and whether SM 5.x-only shaders dominate the target
+  set (if shaders are SM 5.x, DXIL/SM 6 wall may be avoidable).
+- Host display/automation: Intel iGPU is the display adapter; use it for
+  visible windows and exact positive-control pixels. K6000 output is verified
+  via headless BMP/readback.
+
+Potential safety rules learned:
+- Never strip SFI0 without true lowering; accepted-but-wrong output is worse
+  than PSO rejection.
+- Any DXBC bytecode patch must recompute the DXBC checksum.
+- Keep overrides opt-in and honest; do not spoof caps the driver cannot
+  execute without a paired lowering/fallback.
+- ResourceHeapTier and other real constraints must not be spoofed blindly.
+
+
+10. KEY FILES, RESULTS ROOTS, AND COMMANDS
+------------------------------------------
+
+In-repo docs:
+  tests/caps_probe_design.md
+  tests/caps_probe_e1_findings.md
+  tests/caps_probe_e2_design.md
+  tests/caps_probe_e2_findings.md
+  tests/caps_probe_sfi0_design.md
+  tests/caps_probe_sfi0_findings.md
+  tests/caps_probe_hoist_design.md
+  tests/caps_probe_hoist_findings.md
+  tests/caps_probe_hoist_fl12_design.md
+  tests/caps_probe_hoist_fl12_findings.md
+  tests/triangle_demo_design.md
+  tests/triangle_demo_findings.md
+
+Key source/test files:
+  tests/caps_probe.cpp
+  tests/run_caps_probe.bat
+  tests/run_caps_overlay.bat
+  tests/run_triangle_demo.bat
+  tests/triangle_demo.cpp
+  tests/dxbc_strip.h
+  tests/shaders/triangle.hlsl
+  tests/shaders/build_shaders.bat
+  tests/generated/shaders_generated.h
+  dllAuxCaps.* / dllAuxCfg.* / dllmain.cpp (E2 overlay)
+
+Durable results (gitignored under build/):
+  build/caps_results/                      K6000 E1 + SFI0/hoist roots
+  build/caps_sfi0_results_intel/           Intel SFI0 control
+  build/caps_overlay_results/              K6000 E2 profiles
+  build/caps_overlay_results_intel/        Intel E2 profiles
+  build/caps_hoist_results_intel/          Intel R32 hoist control
+  build/caps_hoist_fl12_results_intel/     Intel FL12 sub-32-bit control
+  build/caps_triangle_results_k6000/       K6000 triangle demo (ledger, BMPs)
+  build/caps_triangle_results_intel/       Intel triangle control
+
+Useful commands (from repo root):
+  cmake build:
+    "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" --build build --config Release --parallel
+
+  regression:
+    tests\run_tests.bat build\bin\Release
+
+  E1:
+    tests\run_caps_probe.bat --results build\caps_results
+    tests\run_caps_probe.bat --results build\caps_results --all-formats
+
+  E2:
+    tests\run_caps_overlay.bat --phase mock
+    tests\run_caps_overlay.bat --phase real
+    tests\run_caps_overlay.bat --phase matrix --vendor 0x10DE --device 0x103A
+    tests\run_caps_overlay.bat --phase matrix --vendor 0x8086 --device 0x3E98 --results-root build\caps_overlay_results_intel --fixtures-root build\caps_overlay_fixtures_intel
+
+  SFI0:
+    tests\run_caps_probe.bat build\bin\Release --sfi0-strip --vendor 0x8086 --device 0x3E98 --results build\caps_sfi0_results_intel
+    tests\run_caps_probe.bat build\bin\Release --sfi0-strip --vendor 0x10DE --device 0x103A
+
+  R32 hoist:
+    tests\run_caps_probe.bat build\bin\Release --hoist-patch --vendor 0x8086 --device 0x3E98 --results build\caps_hoist_results_intel
+    tests\run_caps_probe.bat build\bin\Release --hoist-patch --vendor 0x10DE --device 0x103A
+
+  FL12 sub-32-bit hoist:
+    tests\run_caps_probe.bat build\bin\Release --hoist-patch-fl12 --vendor 0x8086 --device 0x3E98 --results build\caps_hoist_fl12_results_intel
+    tests\run_caps_probe.bat build\bin\Release --hoist-patch-fl12 --vendor 0x10DE --device 0x103A
+
+  triangle demo headless evidence:
+    tests\run_triangle_demo.bat build\bin\Release --vendor 0x8086 --device 0x3E98 --results build\caps_triangle_results_intel
+    tests\run_triangle_demo.bat build\bin\Release --vendor 0x10DE --device 0x103A --results build\caps_triangle_results_k6000
+
+  triangle demo visible window (Intel is the display adapter):
+    build\bin\Release\triangle_demo.exe --vendor 0x8086 --device 0x3E98
+    build\bin\Release\triangle_demo.exe --vendor 0x10DE --device 0x103A --mode 2 --debug
+
+Batch files keep CRLF line endings. Set D3D12_PROXY_DISABLE_PIX=1 for
+consistency with the probe drivers (the batch drivers do this). The triangle
+demo resolves D3D12 from System32 and does not exercise the proxy.
+
+Recent commit history (newest first):
+  ab89597 tests: add typed-UAV-load triangle demo findings (Intel control + K6000)
+  633db5f tests: add standalone typed-UAV-load triangle demo and evidence driver
+  f971907 tests: add FL 12_0 sub-32-bit hoist-patch POC findings (Intel control + K6000)
+  c66957f caps_probe: add FL 12_0 mandatory sub-32-bit hoist-patch POC case and matrix
+  d67c8bc tests: add R32 hoist-patch POC findings (Intel control + K6000)
+  efceb42 caps_probe: add R32 hoist-patch POC case, shaders and driver matrix
+  6483e6f tests: add SFI0-strip findings (Intel control + K6000)
+  19b6fd7 caps_probe: add SFI0-strip experiment case and driver matrix
+  c39e356 tests: add E2 capability overlay findings (K6000 + Intel)
+  748a86d tests: enable optional formats in 32-bit overlay profile; document probe max behavior
+  5e324f9 tests: add E2 overlay tests and probe proxy-dir/typed-32 matrix
+  1e85f33 proxy: E2 capability overlay config and CheckFeatureSupport hook
+  6653a74 caps_probe: add E2 capability overlay design
+  fb83fe7 Record E1 caps probe findings for K6000 and Intel positive control
+  2f67a5b Add caps_probe E1 probe executable and crash-resilient driver
+
+End of session summary.

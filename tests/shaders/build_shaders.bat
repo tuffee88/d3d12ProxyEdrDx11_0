@@ -59,6 +59,12 @@ call :fxc g_sh_typed_load_u4 cs_5_0 load_u4.h typed_load.hlsl /D "K_U4=1"
 call :fxc g_sh_typed_load_i1 cs_5_0 load_i1.h typed_load.hlsl /D "K_I1=1"
 call :fxc g_sh_typed_load_i2 cs_5_0 load_i2.h typed_load.hlsl /D "K_I2=1"
 call :fxc g_sh_typed_load_i4 cs_5_0 load_i4.h typed_load.hlsl /D "K_I4=1"
+call :fxc g_sh_hoist_f2 cs_5_0 hoist_f2.h typed_load_r32.hlsl /D "K_F2=1"
+call :fxc g_sh_hoist_f4 cs_5_0 hoist_f4.h typed_load_r32.hlsl /D "K_F4=1"
+call :fxc g_sh_hoist_u2 cs_5_0 hoist_u2.h typed_load_r32.hlsl /D "K_U2=1"
+call :fxc g_sh_hoist_u4 cs_5_0 hoist_u4.h typed_load_r32.hlsl /D "K_U4=1"
+call :fxc g_sh_hoist_i2 cs_5_0 hoist_i2.h typed_load_r32.hlsl /D "K_I2=1"
+call :fxc g_sh_hoist_i4 cs_5_0 hoist_i4.h typed_load_r32.hlsl /D "K_I4=1"
 call :fxc g_sh_minprec cs_5_0 minprec.h minprec.hlsl
 call :fxc g_sh_unbounded cs_5_1 unbounded.h unbounded.hlsl /enable_unbounded_descriptor_tables
 call :fxc g_sh_uav_slots_8 cs_5_0 uav_slots_8.h uav_slots.hlsl /D "UINPUTS=7"

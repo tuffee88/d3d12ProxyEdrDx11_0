@@ -1232,6 +1232,30 @@ namespace
         { "i4", g_sh_typed_load_i4, sizeof(g_sh_typed_load_i4) },
     };
 
+    const ShaderBlob kHoistBlobs[] =
+    {
+        { "hoist_f2", g_sh_hoist_f2, sizeof(g_sh_hoist_f2) },
+        { "hoist_f4", g_sh_hoist_f4, sizeof(g_sh_hoist_f4) },
+        { "hoist_u2", g_sh_hoist_u2, sizeof(g_sh_hoist_u2) },
+        { "hoist_u4", g_sh_hoist_u4, sizeof(g_sh_hoist_u4) },
+        { "hoist_i2", g_sh_hoist_i2, sizeof(g_sh_hoist_i2) },
+        { "hoist_i4", g_sh_hoist_i4, sizeof(g_sh_hoist_i4) },
+    };
+
+    const ShaderBlob* FindHoistBlob(char fam, UINT components)
+    {
+        char name[16] = {};
+        _snprintf_s(name, _countof(name), _TRUNCATE, "hoist_%c%u", fam, components);
+        for (const ShaderBlob& b : kHoistBlobs)
+        {
+            if (strcmp(b.name, name) == 0)
+            {
+                return &b;
+            }
+        }
+        return nullptr;
+    }
+
     const ShaderBlob* SelectTypedBlob(const ShaderBlob* blobs, size_t count, const FormatInfo& fi)
     {
         char fam = 'f';
@@ -1710,6 +1734,217 @@ namespace
     }
 
     // ------------------------------------------------------------------
+    // R32 hoist-patcher (POC; see tests/caps_probe_hoist_design.md)
+    // ------------------------------------------------------------------
+    //
+    // Stands in for a future DXBC/DXIL lowering pass plus view remap: maps a
+    // typed vector buffer format to scalar R32 with NumElements multiplied by
+    // the component count, and pairs it with the precompiled scalar-R32 shader
+    // that issues one load per component. Scalar R32 inputs are identity.
+
+    bool ReadDxbcSfi0Info(const BYTE* data, size_t size, bool& present, UINT32& flags,
+                          bool& checksumValid, std::string& err)
+    {
+        std::vector<DxbcChunk> chunks;
+        if (!ParseDxbcChunks(data, size, chunks, err))
+        {
+            return false;
+        }
+        present = false;
+        flags = 0;
+        for (const DxbcChunk& c : chunks)
+        {
+            if (strcmp(c.fourcc, "SFI0") == 0)
+            {
+                present = true;
+                if (c.size >= 8)
+                {
+                    memcpy(&flags, data + c.offset + 8, 4);
+                }
+                break;
+            }
+        }
+        BYTE calc[16] = {};
+        DxbcChecksum(data, size, calc);
+        checksumValid = memcmp(calc, data + 4, 16) == 0;
+        return true;
+    }
+
+    struct HoistPatchInput
+    {
+        const FormatInfo* format = nullptr;
+        const ShaderBlob* originalShader = nullptr;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC sourceViewDesc = {};
+        UINT logicalElementCount = 0;
+    };
+
+    struct HoistPatchResult
+    {
+        bool ok = false;
+        bool patchNeeded = false;
+        bool unsupported = false;
+        std::string err;
+        std::string summary;
+        char family = 'f';
+        const unsigned char* shaderData = nullptr;
+        size_t shaderSize = 0;
+        const ShaderBlob* patchedBlob = nullptr;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC patchedViewDesc = {};
+        DXGI_FORMAT patchedFormat = DXGI_FORMAT_UNKNOWN;
+        UINT patchedNumElements = 0;
+        UINT64 patchedFirstElement = 0;
+        bool originalSfi0Present = false;
+        UINT32 originalSfi0Flags = 0;
+        bool originalChecksumValid = false;
+        bool patchedSfi0Present = false;
+        UINT32 patchedSfi0Flags = 0;
+        bool patchedChecksumValid = false;
+        UINT64 bytesSpanBefore = 0;
+        UINT64 bytesSpanAfter = 0;
+    };
+
+    bool IsHoistSupportedFormat(const FormatInfo& fi)
+    {
+        const bool familyOk = fi.family == FmtFamily::Float || fi.family == FmtFamily::Uint ||
+                              fi.family == FmtFamily::Sint;
+        const bool compsOk = fi.components == 1 || fi.components == 2 || fi.components == 4;
+        return familyOk && compsOk && fi.bytes == 4u * fi.components;
+    }
+
+    DXGI_FORMAT HoistR32FormatForFamily(FmtFamily family)
+    {
+        if (family == FmtFamily::Float) return DXGI_FORMAT_R32_FLOAT;
+        if (family == FmtFamily::Uint) return DXGI_FORMAT_R32_UINT;
+        return DXGI_FORMAT_R32_SINT;
+    }
+
+    const char* HoistR32Name(DXGI_FORMAT format)
+    {
+        switch (format)
+        {
+        case DXGI_FORMAT_R32_FLOAT: return "R32_FLOAT";
+        case DXGI_FORMAT_R32_UINT: return "R32_UINT";
+        case DXGI_FORMAT_R32_SINT: return "R32_SINT";
+        default: return "?";
+        }
+    }
+
+    HoistPatchResult HoistPatchR32(const HoistPatchInput& in)
+    {
+        HoistPatchResult r;
+        if (in.format == nullptr || in.originalShader == nullptr)
+        {
+            r.err = "missing patch input";
+            return r;
+        }
+        const FormatInfo& fi = *in.format;
+        if (!IsHoistSupportedFormat(fi))
+        {
+            r.unsupported = true;
+            r.err = std::string("format is not scalar R32 or a 32-bit typed vector format: ") + fi.name;
+            return r;
+        }
+        if (fi.family == FmtFamily::Float) r.family = 'f';
+        else if (fi.family == FmtFamily::Uint) r.family = 'u';
+        else r.family = 'i';
+
+        std::string err;
+        if (!ReadDxbcSfi0Info(in.originalShader->data, in.originalShader->size,
+                r.originalSfi0Present, r.originalSfi0Flags, r.originalChecksumValid, err))
+        {
+            r.err = "original blob: " + err;
+            return r;
+        }
+
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC& vd = in.sourceViewDesc;
+        if (vd.ViewDimension != D3D12_UAV_DIMENSION_BUFFER || vd.Buffer.NumElements == 0 ||
+            (in.logicalElementCount != 0 && in.logicalElementCount != vd.Buffer.NumElements))
+        {
+            r.err = "unsupported source view descriptor for hoist patch";
+            return r;
+        }
+
+        r.patchedViewDesc = vd;
+        r.patchedFormat = vd.Format;
+        r.patchedNumElements = vd.Buffer.NumElements;
+        r.patchedFirstElement = vd.Buffer.FirstElement;
+        r.bytesSpanBefore = static_cast<UINT64>(vd.Buffer.NumElements) * fi.bytes;
+
+        if (fi.components == 1)
+        {
+            r.patchNeeded = false;
+            r.shaderData = in.originalShader->data;
+            r.shaderSize = in.originalShader->size;
+            r.patchedBlob = in.originalShader;
+            r.patchedFormat = fi.format;
+            r.patchedSfi0Present = r.originalSfi0Present;
+            r.patchedSfi0Flags = r.originalSfi0Flags;
+            r.patchedChecksumValid = r.originalChecksumValid;
+            r.bytesSpanAfter = r.bytesSpanBefore;
+            r.summary = FormatString("identity %s (scalar R32, no patch)", fi.name);
+            r.ok = true;
+            return r;
+        }
+
+        const DXGI_FORMAT newFormat = HoistR32FormatForFamily(fi.family);
+        const ShaderBlob* lowered = FindHoistBlob(r.family, fi.components);
+        if (lowered == nullptr)
+        {
+            r.err = FormatString("no lowered hoist blob for %s", fi.name);
+            return r;
+        }
+
+        bool loweredSfi0Present = false;
+        UINT32 loweredSfi0Flags = 0;
+        bool loweredChecksumValid = false;
+        if (!ReadDxbcSfi0Info(lowered->data, lowered->size, loweredSfi0Present, loweredSfi0Flags,
+                loweredChecksumValid, err))
+        {
+            r.err = "lowered blob: " + err;
+            return r;
+        }
+        if (!loweredChecksumValid)
+        {
+            r.err = std::string("lowered blob ") + lowered->name + " has invalid DXBC checksum";
+            return r;
+        }
+        if (loweredSfi0Present && (loweredSfi0Flags & 0x800u) != 0)
+        {
+            r.err = std::string("lowered blob ") + lowered->name + " still sets SFI0 0x800";
+            return r;
+        }
+
+        r.patchNeeded = true;
+        r.shaderData = lowered->data;
+        r.shaderSize = lowered->size;
+        r.patchedBlob = lowered;
+        r.patchedFormat = newFormat;
+        r.patchedNumElements = vd.Buffer.NumElements * fi.components;
+        r.patchedFirstElement = vd.Buffer.FirstElement * fi.components;
+        // (FirstElement is 64-bit in D3D12_UNORDERED_ACCESS_VIEW_DESC.)
+        r.patchedViewDesc.Format = newFormat;
+        r.patchedViewDesc.Buffer.NumElements = r.patchedNumElements;
+        r.patchedViewDesc.Buffer.FirstElement = r.patchedFirstElement;
+        r.patchedViewDesc.Buffer.StructureByteStride = 0;
+        r.bytesSpanAfter = static_cast<UINT64>(r.patchedNumElements) * 4u;
+        if (r.bytesSpanAfter != r.bytesSpanBefore)
+        {
+            r.err = FormatString("patched byte span %llu differs from original %llu",
+                static_cast<unsigned long long>(r.bytesSpanAfter),
+                static_cast<unsigned long long>(r.bytesSpanBefore));
+            return r;
+        }
+        r.patchedSfi0Present = loweredSfi0Present;
+        r.patchedSfi0Flags = loweredSfi0Flags;
+        r.patchedChecksumValid = loweredChecksumValid;
+        r.summary = FormatString("view %s[%u] -> %s[%u] shader %s -> %s",
+            fi.name, vd.Buffer.NumElements, HoistR32Name(newFormat), r.patchedNumElements,
+            in.originalShader->name, lowered->name);
+        r.ok = true;
+        return r;
+    }
+
+    // ------------------------------------------------------------------
     // Device + debug layer context
     // ------------------------------------------------------------------
 
@@ -1792,11 +2027,11 @@ namespace
         }
     }
 
-    void DrainDebugMessages(ResultLog& log, DeviceContext& ctx, const char* phase)
+    unsigned DrainDebugMessages(ResultLog& log, DeviceContext& ctx, const char* phase)
     {
         if (ctx.infoQueue == nullptr)
         {
-            return;
+            return 0;
         }
         const UINT64 count = ctx.infoQueue->GetNumStoredMessages();
         unsigned errors = 0, warnings = 0, infos = 0, others = 0;
@@ -1837,6 +2072,7 @@ namespace
             log.kv(FormatString("debug_msgs_%s_truncated", phase), static_cast<unsigned long long>(count - limit));
         }
         ctx.infoQueue->ClearStoredMessages();
+        return errors;
     }
 
     // ------------------------------------------------------------------
@@ -2141,6 +2377,12 @@ namespace
         vd.Buffer.StructureByteStride = 0;
         vd.Buffer.CounterOffsetInBytes = 0;
         vd.Buffer.Flags = uavFlags;
+        device->CreateUnorderedAccessView(resource, nullptr, &vd, CpuHandleAt(h, index));
+    }
+
+    void CreateBufferUavFromDesc(ID3D12Device* device, const DescriptorHeap& h, UINT index,
+                                 ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC& vd)
+    {
         device->CreateUnorderedAccessView(resource, nullptr, &vd, CpuHandleAt(h, index));
     }
 
@@ -3477,6 +3719,439 @@ namespace
     }
 
     // ------------------------------------------------------------------
+    // R32 hoist-patch POC (opt-in, self-contained, probe-only)
+    // ------------------------------------------------------------------
+    //
+    // Runs the original typed-load PSO + vector view ("before"), applies the
+    // R32 hoist patch (scalar R32 view remap + precompiled lowered shader) and
+    // runs the patched pair ("after") on the same source data. See
+    // tests/caps_probe_hoist_design.md. One process per (format, debug).
+    int CaseHoistPatch(const D3D12Api& api, const Options& opts, ResultLog& log)
+    {
+        const std::wstring formatName = opts.param.empty() ? std::wstring(L"R32G32_FLOAT") : opts.param;
+        const FormatInfo* fi = FindFormat(formatName);
+        if (fi == nullptr)
+        {
+            log.harness("unknown format: " + WideToUtf8(formatName.c_str()));
+            return FinishCase(log);
+        }
+        if (!IsHoistSupportedFormat(*fi))
+        {
+            log.set("SKIPPED_HOIST_UNSUPPORTED_FORMAT", "SKIP",
+                std::string("format is not scalar R32 or a 32-bit typed vector format: ") + fi->name);
+            return FinishCase(log);
+        }
+
+        const ShaderBlob* origBlob = SelectTypedBlob(kTypedLoadBlobs, _countof(kTypedLoadBlobs), *fi);
+        if (origBlob == nullptr)
+        {
+            log.harness(std::string("no typed-load shader blob for format ") + fi->name);
+            return FinishCase(log);
+        }
+
+        log.kv("format_name", fi->name);
+        log.kv("format_group", fi->group == 0 ? "baseline" : (fi->group == 1 ? "set" : "optional"));
+        log.kv("original_blob", origBlob->name);
+        log.kv("original_blob_size", static_cast<unsigned long long>(origBlob->size));
+
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        ID3D12Device* dev = ctx.device.Get();
+
+        const UINT elements = 16;
+        const UINT kBufSize = 256;
+        const DXGI_FORMAT expectedAfterFormat = HoistR32FormatForFamily(fi->family);
+
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = {};
+        fs.Format = fi->format;
+        const HRESULT hrFs = dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs));
+        log.kvHr("hr_format_support", hrFs);
+        log.kvHex("format_support1", static_cast<unsigned long long>(fs.Support1));
+        log.kvHex("format_support2", static_cast<unsigned long long>(fs.Support2));
+        if (FAILED(hrFs))
+        {
+            log.harness("CheckFeatureSupport(FORMAT_SUPPORT) failed: " + HexHr(hrFs));
+            return FinishCase(log);
+        }
+        if ((fs.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) == 0)
+        {
+            log.set("SKIPPED_BUFFER_UNSUPPORTED", "SKIP",
+                std::string("format has no buffer support: ") + fi->name);
+            return FinishCase(log);
+        }
+
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fsAfter = {};
+        fsAfter.Format = expectedAfterFormat;
+        const HRESULT hrFsAfter = dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fsAfter, sizeof(fsAfter));
+        log.kvHr("hr_format_support_after", hrFsAfter);
+        log.kv("format_name_after", HoistR32Name(expectedAfterFormat));
+        log.kvHex("format_support1_after", static_cast<unsigned long long>(fsAfter.Support1));
+        if (FAILED(hrFsAfter))
+        {
+            log.harness("CheckFeatureSupport(FORMAT_SUPPORT, R32) failed: " + HexHr(hrFsAfter));
+            return FinishCase(log);
+        }
+        if ((fsAfter.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) == 0)
+        {
+            log.set("SKIPPED_BUFFER_UNSUPPORTED", "SKIP",
+                std::string("scalar R32 format has no buffer support: ") + HoistR32Name(expectedAfterFormat));
+            return FinishCase(log);
+        }
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC sourceViewDesc = {};
+        sourceViewDesc.Format = fi->format;
+        sourceViewDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        sourceViewDesc.Buffer.FirstElement = 0;
+        sourceViewDesc.Buffer.NumElements = elements;
+        sourceViewDesc.Buffer.StructureByteStride = 0;
+        sourceViewDesc.Buffer.CounterOffsetInBytes = 0;
+        sourceViewDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+
+        D3D12_DESCRIPTOR_RANGE range = {};
+        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        range.NumDescriptors = 2;
+        range.BaseShaderRegister = 0;
+        range.RegisterSpace = 0;
+        range.OffsetInDescriptorsFromTableStart = 0;
+        D3D12_ROOT_PARAMETER param = {};
+        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        param.DescriptorTable.NumDescriptorRanges = 1;
+        param.DescriptorTable.pDescriptorRanges = &range;
+        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
+        rsDesc.NumParameters = 1;
+        rsDesc.pParameters = &param;
+        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        MarkStep(log, "root_signature");
+        ComPtr<ID3D12RootSignature> rs;
+        std::string serErr;
+        HRESULT hr = CreateRootSignature(api, dev, rsDesc, rs, serErr);
+        log.kvHr("hr_root_signature", hr);
+        if (!serErr.empty()) log.kv("root_signature_error", serErr);
+        if (FAILED(hr))
+        {
+            log.set(IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG",
+                VerdictFromExpectation(true, IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG"),
+                "root signature failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        MarkStep(log, "resources");
+        ComPtr<ID3D12Resource> upload;
+        ComPtr<ID3D12Resource> srcBuf;
+        ComPtr<ID3D12Resource> dstBuf;
+        ComPtr<ID3D12Resource> readback;
+        DescriptorHeap heapBefore;
+        DescriptorHeap heapAfter;
+
+        BYTE sourceBytes[kBufSize] = {};
+        for (UINT i = 0; i < elements; ++i)
+        {
+            EncodeElem(*fi, i, sourceBytes + i * fi->bytes);
+        }
+        hr = CreateDefaultUavBuffer(dev, kBufSize, dstBuf);
+        if (SUCCEEDED(hr)) hr = CreateReadbackBuffer(dev, kBufSize, readback);
+        if (SUCCEEDED(hr)) hr = CreateUploadBuffer(dev, sourceBytes, kBufSize, upload);
+        if (SUCCEEDED(hr)) hr = CreateDefaultUavBuffer(dev, kBufSize, srcBuf);
+        if (SUCCEEDED(hr)) hr = CreateUavDescriptorHeap(dev, 2, heapBefore);
+        if (SUCCEEDED(hr)) hr = CreateUavDescriptorHeap(dev, 2, heapAfter);
+        if (FAILED(hr))
+        {
+            log.harness("resource/heap creation failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        MarkStep(log, "views_before");
+        CreateBufferUav(dev, heapBefore, 0, srcBuf.Get(), fi->format, elements);
+        CreateBufferUav(dev, heapBefore, 1, dstBuf.Get(), DXGI_FORMAT_R32_UINT, elements * 4);
+        DrainDebugMessages(log, ctx, "views_before");
+
+        // Stage dispatcher shared by before/after. Restores resource states so
+        // the second stage can reuse srcBuf/dstBuf/readback.
+        auto dispatchStage = [&](const char* prefix, ID3D12PipelineState* stagePso,
+                                 const DescriptorHeap& stageHeap, std::string& cls,
+                                 std::string& why, std::string& lanesOut) -> bool
+        {
+            const std::string p(prefix);
+            lanesOut.clear();
+            MarkStep(log, p + "_dispatch");
+            Gpu gpu;
+            std::string gerr;
+            HRESULT hr2 = CreateGpu(dev, gpu, gerr);
+            if (FAILED(hr2))
+            {
+                log.harness(gerr);
+                cls = "HARNESS_ERROR";
+                why = gerr;
+                return false;
+            }
+            hr2 = gpu.allocator->Reset();
+            if (SUCCEEDED(hr2)) hr2 = gpu.list->Reset(gpu.allocator.Get(), nullptr);
+            if (SUCCEEDED(hr2))
+            {
+                Barrier(gpu.list.Get(), srcBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                gpu.list->CopyBufferRegion(srcBuf.Get(), 0, upload.Get(), 0, kBufSize);
+                Barrier(gpu.list.Get(), srcBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                Barrier(gpu.list.Get(), dstBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                gpu.list->SetComputeRootSignature(rs.Get());
+                gpu.list->SetPipelineState(stagePso);
+                ID3D12DescriptorHeap* heaps[] = { stageHeap.heap.Get() };
+                gpu.list->SetDescriptorHeaps(1, heaps);
+                gpu.list->SetComputeRootDescriptorTable(0, GpuHandleAt(stageHeap, 0));
+                gpu.list->Dispatch(1, 1, 1);
+                Barrier(gpu.list.Get(), dstBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                gpu.list->CopyBufferRegion(readback.Get(), 0, dstBuf.Get(), 0, kBufSize);
+                Barrier(gpu.list.Get(), dstBuf.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                Barrier(gpu.list.Get(), srcBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+            }
+            if (FAILED(hr2))
+            {
+                DestroyGpu(gpu);
+                log.kvHr(p + "_hr_record", hr2);
+                DrainDebugMessages(log, ctx, (p + "_dispatch").c_str());
+                if (IsDeviceRemovedHr(hr2))
+                {
+                    cls = "DEVICE_REMOVED";
+                    why = "record failed, device removed: " + HexHr(hr2);
+                    return false;
+                }
+                const std::string msg = "command recording failed: " + HexHr(hr2);
+                log.harness(msg);
+                cls = "HARNESS_ERROR";
+                why = msg;
+                return false;
+            }
+
+            const ExecResult exec = ExecuteAndWait(dev, gpu, opts.timeoutMs);
+            log.kv(p + "_exec_status", ExecStatusName(exec.status));
+            log.kvHr(p + "_hr_exec", exec.hr);
+            log.kvHr(p + "_removed_reason", exec.removedReason);
+            DrainDebugMessages(log, ctx, (p + "_dispatch").c_str());
+            DestroyGpu(gpu);
+
+            if (exec.status == ExecResult::Timeout)
+            {
+                cls = "TIMEOUT";
+                why = FormatString("fence wait timed out after %u ms", opts.timeoutMs);
+                return false;
+            }
+            if (exec.status == ExecResult::DeviceRemoved)
+            {
+                cls = "DEVICE_REMOVED";
+                why = "device removed: " + HexHr(exec.removedReason);
+                return false;
+            }
+            if (exec.status == ExecResult::Error)
+            {
+                log.harness("execution failed: " + HexHr(exec.hr));
+                cls = "HARNESS_ERROR";
+                why = "execution failed: " + HexHr(exec.hr);
+                return false;
+            }
+
+            BYTE actual[kBufSize] = {};
+            if (!ReadBackBytes(readback.Get(), kBufSize, actual))
+            {
+                log.harness("readback map failed");
+                cls = "HARNESS_ERROR";
+                why = "readback map failed";
+                return false;
+            }
+            UINT mismatches = 0;
+            std::string firstMismatch;
+            for (UINT i = 0; i < elements; ++i)
+            {
+                for (UINT c = 0; c < fi->components; ++c)
+                {
+                    const UINT lane = i * 4 + c;
+                    UINT32 actualBits = 0;
+                    memcpy(&actualBits, actual + lane * 4, 4);
+                    if (!lanesOut.empty()) lanesOut += ",";
+                    lanesOut += FormatString("0x%08X", actualBits);
+                    std::string whyLane;
+                    if (!CompareLoadLane(*fi, i, c, actualBits, whyLane))
+                    {
+                        if (mismatches == 0) firstMismatch = whyLane;
+                        ++mismatches;
+                    }
+                }
+            }
+            log.kv(p + "_actual_lanes", lanesOut);
+            log.kv(p + "_mismatches", static_cast<unsigned long long>(mismatches));
+            if (mismatches == 0)
+            {
+                cls = "OK_CORRECT";
+                why = "typed load values match";
+            }
+            else
+            {
+                cls = "OK_INCORRECT";
+                why = FormatString("%u lane(s) differ; first: %s", mismatches, firstMismatch.c_str());
+            }
+            return true;
+        };
+
+        // ---- Stage 1: original (known-not-to-work on K6000) pair -----------
+        MarkStep(log, "before_pso");
+        ComPtr<ID3D12PipelineState> beforePso;
+        hr = CreateComputePso(dev, rs.Get(), origBlob->data, origBlob->size, beforePso);
+        log.kvHr("before_hr_pso", hr);
+        DrainDebugMessages(log, ctx, "before_pso");
+        std::string beforeClass;
+        std::string beforeWhy;
+        std::string beforeLanes;
+        if (FAILED(hr))
+        {
+            if (IsDeviceRemovedHr(hr))
+            {
+                beforeClass = "DEVICE_REMOVED";
+                beforeWhy = "PSO creation failed: " + HexHr(hr);
+            }
+            else
+            {
+                beforeClass = "REJECT_PSO";
+                beforeWhy = "PSO creation failed: " + HexHr(hr);
+            }
+        }
+        else
+        {
+            dispatchStage("before", beforePso.Get(), heapBefore, beforeClass, beforeWhy, beforeLanes);
+        }
+        log.kv("before_classification", beforeClass);
+        log.kv("before_detail", beforeWhy);
+        if (beforeClass == "DEVICE_REMOVED" || beforeClass == "TIMEOUT" || beforeClass == "HARNESS_ERROR")
+        {
+            log.kvBool("patch_verified", false);
+            log.kvBool("patch_demonstrated", false);
+            log.set(beforeClass, VerdictFromExpectation(true, beforeClass),
+                FormatString("format=%s before=%s after=NOT_RUN %s",
+                    fi->name, beforeClass.c_str(), beforeWhy.c_str()));
+            return FinishCase(log);
+        }
+
+        // ---- Patch step ----------------------------------------------------
+        MarkStep(log, "patch");
+        HoistPatchInput pin;
+        pin.format = fi;
+        pin.originalShader = origBlob;
+        pin.sourceViewDesc = sourceViewDesc;
+        pin.logicalElementCount = elements;
+        const HoistPatchResult patch = HoistPatchR32(pin);
+        if (!patch.ok)
+        {
+            if (patch.unsupported)
+            {
+                log.set("SKIPPED_HOIST_UNSUPPORTED_FORMAT", "SKIP", patch.err);
+                return FinishCase(log);
+            }
+            log.harness("hoist patch failed: " + patch.err);
+            return FinishCase(log);
+        }
+        if (!patch.patchNeeded && fi->components != 1)
+        {
+            log.harness("hoist patch unexpectedly reported identity for vector format");
+            return FinishCase(log);
+        }
+        if (patch.patchedFormat != expectedAfterFormat)
+        {
+            log.harness("hoist patch selected unexpected output format");
+            return FinishCase(log);
+        }
+
+        const char* afterFormatName = HoistR32Name(patch.patchedFormat);
+        log.kvBool("patch_needed", patch.patchNeeded);
+        log.kv("patched_blob", patch.patchedBlob != nullptr ? patch.patchedBlob->name : "");
+        log.kv("patched_blob_size", static_cast<unsigned long long>(patch.shaderSize));
+        log.kvBool("original_sfi0_present", patch.originalSfi0Present);
+        log.kvHex("original_sfi0_flags", patch.originalSfi0Flags);
+        log.kvBool("original_checksum_valid", patch.originalChecksumValid);
+        log.kvBool("patched_sfi0_present", patch.patchedSfi0Present);
+        log.kvHex("patched_sfi0_flags", patch.patchedSfi0Flags);
+        log.kvBool("patched_checksum_valid", patch.patchedChecksumValid);
+        log.kv("view_format_before", fi->name);
+        log.kv("view_format_after", afterFormatName);
+        log.kv("view_num_elements_before", static_cast<unsigned long long>(sourceViewDesc.Buffer.NumElements));
+        log.kv("view_num_elements_after", static_cast<unsigned long long>(patch.patchedNumElements));
+        log.kv("view_first_element_before", static_cast<unsigned long long>(sourceViewDesc.Buffer.FirstElement));
+        log.kv("view_first_element_after", static_cast<unsigned long long>(patch.patchedFirstElement));
+        log.kv("view_byte_span_before", static_cast<unsigned long long>(patch.bytesSpanBefore));
+        log.kv("view_byte_span_after", static_cast<unsigned long long>(patch.bytesSpanAfter));
+        log.kvBool("view_byte_span_equal", patch.bytesSpanBefore == patch.bytesSpanAfter);
+        log.kv("patch_summary", patch.summary);
+
+        // ---- Stage 2: patched (lowered) view + shader ----------------------
+        MarkStep(log, "views_after");
+        CreateBufferUavFromDesc(dev, heapAfter, 0, srcBuf.Get(), patch.patchedViewDesc);
+        CreateBufferUav(dev, heapAfter, 1, dstBuf.Get(), DXGI_FORMAT_R32_UINT, elements * 4);
+        DrainDebugMessages(log, ctx, "views_after");
+
+        MarkStep(log, "after_pso");
+        ComPtr<ID3D12PipelineState> afterPso;
+        hr = CreateComputePso(dev, rs.Get(), patch.shaderData, patch.shaderSize, afterPso);
+        log.kvHr("after_hr_pso", hr);
+        const unsigned afterPsoErrors = DrainDebugMessages(log, ctx, "after_pso");
+        log.kvBool("after_pso_debug_errors_clean", afterPsoErrors == 0);
+
+        std::string afterClass;
+        std::string afterWhy;
+        std::string afterLanes;
+        if (FAILED(hr))
+        {
+            if (IsDeviceRemovedHr(hr))
+            {
+                afterClass = "DEVICE_REMOVED";
+                afterWhy = "PSO creation failed: " + HexHr(hr);
+            }
+            else
+            {
+                afterClass = "REJECT_PSO";
+                afterWhy = "PSO creation failed: " + HexHr(hr);
+            }
+        }
+        else
+        {
+            dispatchStage("after", afterPso.Get(), heapAfter, afterClass, afterWhy, afterLanes);
+        }
+        log.kv("after_classification", afterClass);
+        log.kv("after_detail", afterWhy);
+
+        const bool beforeOk = beforeClass == "OK_CORRECT";
+        const bool afterOk = afterClass == "OK_CORRECT";
+        const bool verified = afterOk && afterPsoErrors == 0;
+        const bool demonstrated = !beforeOk && verified;
+        log.kvBool("patch_verified", verified);
+        log.kvBool("patch_demonstrated", demonstrated);
+        log.kvBool("lanes_identical", !beforeLanes.empty() && beforeLanes == afterLanes);
+
+        std::string detail = FormatString("format=%s before=%s after=%s view=%s[%u]->%s[%u]",
+            fi->name, beforeClass.c_str(), afterClass.c_str(),
+            fi->name, elements, afterFormatName, patch.patchedNumElements);
+        if (afterOk)
+        {
+            detail += " typed load values match";
+        }
+        else if (!afterWhy.empty())
+        {
+            detail += " " + afterWhy;
+        }
+        log.set(afterClass, VerdictFromExpectation(true, afterClass), detail);
+        return FinishCase(log);
+    }
+
+    // ------------------------------------------------------------------
     // UAV slot count case
     // ------------------------------------------------------------------
 
@@ -3953,6 +4628,7 @@ namespace
             "  --formats <set|optional|all>\n"
             "  --sfi0-mode <mode>   sfi0_strip patch mode: baseline|strip|strip_rehash|\n"
             "                       zero_rehash|drop_rehash|bad_hash (default strip)\n"
+            "  --case hoist_patch   R32 hoist-patch POC (--param <format>)\n"
             "  --observe | --verify\n"
             "  --retry-crashed\n"
             "  --help\n");
@@ -4150,6 +4826,7 @@ namespace
         if (EqualsNoCase(c, L"typed_store")) return CaseTyped(true, api, opts, log);
         if (EqualsNoCase(c, L"typed_load")) return CaseTyped(false, api, opts, log);
         if (EqualsNoCase(c, L"sfi0_strip")) return CaseSfi0Strip(api, opts, log);
+        if (EqualsNoCase(c, L"hoist_patch")) return CaseHoistPatch(api, opts, log);
         if (EqualsNoCase(c, L"uav_slots")) return CaseUavSlots(api, opts, log);
         if (EqualsNoCase(c, L"unbounded_uav_range")) return CaseUnboundedRange(api, opts, log);
         if (EqualsNoCase(c, L"tiled_tier_check")) return CaseTiledTierCheck(api, opts, log, 0);

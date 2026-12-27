@@ -51,6 +51,7 @@ results under `build/caps_results/` (see "Crash resilience").
 | `requires_flag_check` | multi-component typed-load fxc blobs carry `D3D_SHADER_REQUIRES_TYPED_UAV_LOAD_ADDITIONAL_FORMATS`; scalar `f1/u1/i1` (baseline R32_* only) are expected clear, recorded for reference |
 | `tiled_tier_check` | report-only; functional Tier-2 probe deferred |
 | `sfi0_strip` | opt-in SFI0 container-patch experiment (probe-only); see `tests/caps_probe_sfi0_design.md` and `tests/caps_probe_sfi0_findings.md` |
+| `hoist_patch` | opt-in R32 hoist-patch POC: original vector PSO/view vs scalar-R32 lowered shader + R32 view remap; `after=OK_CORRECT` expected; scalar R32 identity controls; see `tests/caps_probe_hoist_design.md` and `tests/caps_probe_hoist_findings.md` |
 
 ## Files
 
@@ -63,6 +64,8 @@ results under `build/caps_results/` (see "Crash resilience").
   needs no shader compiler at runtime.
 - `tests/caps_probe_sfi0_design.md` - SFI0-strip experiment design (`--sfi0-strip`).
 - `tests/caps_probe_sfi0_findings.md` - SFI0-strip experiment findings.
+- `tests/caps_probe_hoist_design.md` - R32 hoist-patch POC design (`--hoist-patch`).
+- `tests/caps_probe_hoist_findings.md` - R32 hoist-patch POC findings.
 
 ## Case notes
 

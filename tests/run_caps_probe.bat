@@ -16,6 +16,7 @@ rem   --typed-32         focused 32-bit typed UAV format matrix only
 rem   --sfi0-strip       SFI0-strip experiment matrix only (sfi0_strip case)
 rem   --sfi0-mode <m>    with --sfi0-strip: restrict to one patch mode
 rem   --sfi0-all-modes   with --sfi0-strip: also schedule zero_rehash, drop_rehash, bad_hash
+rem   --hoist-patch      R32 hoist-patch POC matrix only (hoist_patch case)
 rem   --gpu-validation   enable GPU-based validation (requires debug layer)
 rem   --results <dir>    results root (default <bin-dir>\..\..\caps_results)
 rem   --verify           exit non-zero on CONTRADICTS_REPORT / TDR as well
@@ -42,6 +43,7 @@ set "TYPED_32=0"
 set "SFI0_STRIP=0"
 set "SFI0_ALL_MODES=0"
 set "SFI0_MODE_FILTER="
+set "HOIST_PATCH=0"
 set "GPU_VALIDATION=0"
 set "VERIFY=0"
 set "RETRY_CRASHED=0"
@@ -126,6 +128,11 @@ if /I "%ARG%"=="--sfi0-mode" (
     shift
     goto :parse_args
 )
+if /I "%ARG%"=="--hoist-patch" (
+    set "HOIST_PATCH=1"
+    shift
+    goto :parse_args
+)
 if /I "%ARG%"=="--gpu-validation" (
     set "GPU_VALIDATION=1"
     shift
@@ -204,6 +211,7 @@ if "%ALL_FORMATS%"=="1" echo Formats: set + optional (all)
 if "%TYPED_32%"=="1" echo Formats: 32-bit typed UAV focus
 if "%SFI0_STRIP%"=="1" echo Formats: SFI0-strip experiment
 if defined SFI0_MODE_FILTER echo SFI0:    mode %SFI0_MODE_FILTER% only
+if "%HOIST_PATCH%"=="1" echo Formats: R32 hoist-patch POC
 if "%VERIFY%"=="1" echo Mode:    verify
 
 rem -- Report an in-flight case from a previous run that never finished. -------
@@ -229,8 +237,10 @@ call :run_case "requires_flag_check" "" "off" "requires_flag_check"
 call :read_debug_available
 
 if /I "%FILTER_CASE%"=="sfi0_strip" set "SFI0_STRIP=1"
+if /I "%FILTER_CASE%"=="hoist_patch" set "HOIST_PATCH=1"
 if "%TYPED_32%"=="1" goto :typed_32_matrix
 if "%SFI0_STRIP%"=="1" goto :sfi0_matrix
+if "%HOIST_PATCH%"=="1" goto :hoist_matrix
 
 rem -- Controls + SM 6.0 -----------------------------------------------------
 call :both "sm60_wave_pso" ""
@@ -345,6 +355,20 @@ if defined SFI0_MODE_FILTER if /I not "%~2"=="%SFI0_MODE_FILTER%" exit /b 0
 call :run_case "sfi0_strip" "%~1" "off" "sfi0_strip_%~1_%~2_debug_off" "--sfi0-mode %~2"
 call :run_case "sfi0_strip" "%~1" "on" "sfi0_strip_%~1_%~2_debug_on" "--sfi0-mode %~2"
 exit /b 0
+
+rem -- R32 hoist-patch POC matrix --------------------------------------------
+rem Scalar R32 identity controls + six 32-bit typed vector formats.
+:hoist_matrix
+call :both "hoist_patch" "R32_FLOAT"
+call :both "hoist_patch" "R32_UINT"
+call :both "hoist_patch" "R32_SINT"
+call :both "hoist_patch" "R32G32_FLOAT"
+call :both "hoist_patch" "R32G32_UINT"
+call :both "hoist_patch" "R32G32_SINT"
+call :both "hoist_patch" "R32G32B32A32_FLOAT"
+call :both "hoist_patch" "R32G32B32A32_UINT"
+call :both "hoist_patch" "R32G32B32A32_SINT"
+goto :summary
 
 :summary
 echo.

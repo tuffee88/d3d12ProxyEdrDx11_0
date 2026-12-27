@@ -92,14 +92,21 @@ parsing and byte-level merge logic are tested without a GPU.
 Profiles (each has its own results directory/ledger under
 `build/caps_overlay_results/<profile>/`):
 
-1. `unconfigured`: control, must match E1 system results.
+1. `unconfigured`: control, no overlay keys; CheckFeatureSupport-based results
+   must match E1 system results. (The proxy's pre-existing auto feature-level
+   resolution still makes `D3D12CreateDevice` capability probes succeed at any
+   requested level, so the probe-derived max is 12_2 while CheckFeatureSupport
+   reports the real 11_0; `OverrideFeatureLevel` bounds the probe max so the two
+   agree. See E2 findings.)
 2. `fl12_label`: `OverrideFeatureLevel=12_0` only (no typed UAV spoof).
 3. `fl12_typed_set`: `OverrideFeatureLevel=12_0`, `OverrideTypedUavLoad=1`,
    `OverrideTypedUavLoadFormats=set`, `OverrideTiledResourcesTier=2`,
-   `OverrideMinPrecision=16bit`; full set matrix plus explicit optional sweep.
+   `OverrideMinPrecision=16bit`; full set matrix plus explicit optional sweep
+   (`--all-formats`).
 4. `fl12_typed_32`: `OverrideFeatureLevel=12_0`, `OverrideTypedUavLoad=1`,
    `OverrideTypedUavLoadFormats=R32_FLOAT,R32_UINT,R32_SINT,R32G32_FLOAT,R32G32_UINT,R32G32_SINT,R32G32B32A32_FLOAT,R32G32B32A32_UINT,R32G32B32A32_SINT`,
-   `OverrideTiledResourcesTier=2`; focused 32-bit typed UAV format matrix.
+   `OverrideTiledResourcesTier=2`; focused 32-bit typed UAV format matrix
+   (`--all-formats --typed-32`, because `R32G32_*` are in the optional format group).
 
 Expected interpretation: with a truthful card (Intel positive control) the spoofed
 caps match reality -> PASS. On K6000, spoofed additional-format bits make the probe

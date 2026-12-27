@@ -396,7 +396,7 @@ exit /b 0
 set "MP_NAME=%~1"
 set "MP_EXTRA="
 if /I "%MP_NAME%"=="fl12_typed_set" set "MP_EXTRA=--all-formats"
-if /I "%MP_NAME%"=="fl12_typed_32" set "MP_EXTRA=--typed-32"
+if /I "%MP_NAME%"=="fl12_typed_32" set "MP_EXTRA=--all-formats --typed-32"
 call "%PROBE_DRIVER%" "%BIN_DIR%" --d3d12 proxy --proxy-dir "%FIXTURE_ROOT%\real\%MP_NAME%" --results "%RESULTS_ROOT%\%MP_NAME%" %ADAPTER_ARGS% %MP_EXTRA%
 set "MP_RC=%ERRORLEVEL%"
 if "%MP_RC%"=="0" (

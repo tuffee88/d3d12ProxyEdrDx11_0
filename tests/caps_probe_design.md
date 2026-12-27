@@ -1,0 +1,112 @@
+# caps_probe — E1 capability hoist probes (design)
+
+`caps_probe.exe` is a self-contained hardware probe used by the capability hoist
+investigation (making a D3D12 feature level 11_0 card report 11_1 / 12_0 via minimal
+call patching). E1 runs against the real system `d3d12.dll` (or, via `--d3d12 proxy`,
+against the proxy); E2 (overlay verification through the proxy) builds on these cases later.
+
+`run_caps_probe.bat` drives the case list, one process per case, and records durable
+results under `build/caps_results/` (see "Crash resilience").
+
+## Principles
+
+- **Generic across cards.** No case depends on a specific GPU. Expectations are predicates
+  over the capabilities the card itself reports (`caps_baseline.txt`); a card is judged
+  against its own report. A mismatch yields `CONTRADICTS_REPORT` (the interesting finding),
+  a broken harness yields `HARNESS_ERROR`.
+- **Adapter selection.** `--adapter auto` (default): skip software adapters (WARP / basic
+  render driver), keep adapters that accept `D3D12CreateDevice(..., ppDevice = nullptr)` at
+  >= 11_0, and pick the one with the LOWEST reported maximum feature level (so a dual-GPU
+  host picks its 11_0 card; a single-card host picks that card). Override with
+  `--adapter <index|substring>`, `--vendor 0x....`, `--device 0x....`; `--list-adapters`.
+  Running the same suite on a higher-level adapter (e.g. an iGPU reporting 12_1) is a
+  positive control.
+- **Observation vs verification.** Cases record an observed `classification`
+  (`OK_CORRECT`, `OK_INCORRECT`, `REJECT_ARGS`, `REJECT_SIG`, `REJECT_PSO`,
+  `DEVICE_REMOVED`, `TIMEOUT`, `SKIPPED_*`, `HARNESS_ERROR`) and an expectation `verdict`
+  (`PASS`, `CONTRADICTS_REPORT`, `TDR`, `SKIP`, `HARNESS_ERROR`). Default is observe;
+  `run_caps_probe.bat --verify` fails the run on `CONTRADICTS_REPORT` / `HARNESS_ERROR`.
+  Exit codes: 0 = probe completed, 1 = harness error, 2 = skipped.
+- **Debug layer is a dimension.** Every execution case is run with `--debug off` and
+  `--debug on`. Debug on enables the debug layer through `D3D12GetDebugInterface` +
+  `EnableDebugLayer` before device creation; `ID3D12InfoQueue` messages are drained into
+  the result file after each step. `--gpu-validation` is opt-in only.
+- **Tiny workloads, explicit timeouts.** One dispatch of <= 64 threads per case, fence wait
+  with `--timeout-ms` (default 5000), device-removed reason recorded.
+
+## Expectation table
+
+| Case | Expectation |
+|---|---|
+| `level_above_max_rejected` | request above reported max fails; request at reported max succeeds |
+| `sm60_wave_pso` / `sm60_wave_dispatch` | if HighestShaderModel >= 6.0 and WaveOps: PSO accepted + correct; else rejection expected |
+| `sm60_int64_dispatch` | if SM >= 6.0 and Int64ShaderOps: accepted + correct; else rejection expected |
+| `typed_load` set format | `TypedUAVLoadAdditionalFormats` true -> `OK_CORRECT`; false -> observe (correct = conservative cap finding, reject = expected, incorrect = anomaly) |
+| `typed_load` optional format | per-format `FORMAT_SUPPORT2_UAV_TYPED_LOAD` decides the same way; format must support buffers (`FORMAT_SUPPORT1_BUFFER`), else `SKIPPED_BUFFER_UNSUPPORTED` |
+| `typed_load` baseline format (R32_FLOAT/UINT/SINT) | always `OK_CORRECT` |
+| `typed_store` | always `OK_CORRECT` (typed UAV stores are legal at 11_0) |
+| `uav_slots N` | limit = f(ResourceBindingTier, reported FL): Tier1+FL11_0 => 8; Tier1+>=11_1 => 64; Tier2 => 64; Tier3 => 64 boundary (65 allowed). N <= limit -> `OK_CORRECT`; N > limit on Tier <= 2 -> rejection expected. `limit` / `limit+1` resolve from baseline. |
+| `unbounded_uav_range` | Tier 3 -> `OK_CORRECT`; Tier <= 2 -> rejection expected |
+| `minprec_min16_shader` | always `OK_CORRECT` (min precision may be promoted to fp32) |
+| `requires_flag_check` | typed-load fxc blobs carry `D3D_SHADER_REQUIRES_TYPED_UAV_LOAD_ADDITIONAL_FORMATS` |
+| `tiled_tier_check` | report-only; functional Tier-2 probe deferred |
+
+## Files
+
+- `tests/caps_probe.cpp` — probe executable (no `d3d12.lib` import; resolves exports with
+  `GetProcAddress`).
+- `tests/run_caps_probe.bat` — crash-agnostic driver and ledger reader.
+- `tests/shaders/*.hlsl`, `tests/shaders/build_shaders.bat` — HLSL sources and blob
+  regeneration (fxc + dxc, dev-time only).
+- `tests/generated/shaders_generated.h` — checked-in precompiled shader blobs; the probe
+  needs no shader compiler at runtime.
+
+## Case notes
+
+- Typed tests use typed **buffers**: the CPU encoder produces expected raw bytes for the
+  store test (readback compared byte-for-byte) and pre-fills the source buffer for the load
+  test. This keeps one encoder function for both directions and avoids a decoder.
+  `CreateUnorderedAccessView` returns `void`, so view "rejection" is only observable through
+  debug-layer messages or later steps (PSO creation / dispatch).
+- MakeElem values (element `i`, component `c`): float family (float/unorm/snorm)
+  `0.25f * ((i + c) % 5)`; uint family `i*3 + c*7 + 1`; int family `i*3 - 20 + c*5`.
+  Float values are exactly representable in every float format under test; normalized
+  comparisons use tolerance `1/max`.
+- Optional formats include packed texture-format exotica (B5G6R5 etc.) that may not support
+  typed buffers; those are reported as `SKIPPED_BUFFER_UNSUPPORTED` (a texture-path probe
+  for them is deferred).
+- `sm60_wave_dispatch`: numthreads(32,1,1), `WaveActiveSum(lane + 1)` = 528,
+  `WaveReadLaneAt(lane * 3 + 1, 31 - lane)`.
+- `sm60_int64_dispatch`: unsigned 64-bit mul/add/shift, low/high uints written out.
+- `minprec_min16_shader`: fxc `cs_5_0` with `min16float`, `a = tid*0.5+1`, outputs `a*a`.
+
+## Crash resilience
+
+A GPU driver bug can escalate from TDR to a bugcheck. The test setup assumes the machine
+may disappear at any moment:
+
+- Durable results root (default `build/caps_results/`, override `--results <dir>`):
+  - `ledger.txt`: one `RESULT|<key>|<verdict>|<classification>|<detail>` line per completed
+    case, appended and flushed (`FlushFileBuffers`).
+  - `in_progress.txt`: `RUN <key>` flushed before risky steps and `DONE <key>` after; the
+    last unmatched `RUN` identifies the case that killed the machine.
+  - `cases/<key>.txt`: full key=value result (parameters, HRESULTs, debug layer messages).
+  - `caps_baseline.txt`: machine-readable capabilities of the selected adapter.
+- `run_caps_probe.bat` is stateless: it skips keys already in the ledger (`--resume` is the
+  default when the ledger exists), reports an unmatched `RUN` as `[CRASHED]` and records it
+  so it is not retried (unless `--retry-crashed`), and never depends on console output.
+- After an unexpected reboot: check `HKLM\SYSTEM\CurrentControlSet\Control\CrashControl`
+  (`CrashDumpEnabled`, `AutoReboot`), then
+  `Get-WinEvent -FilterHashtable @{LogName='System'; Id=1001,41,4101}` and
+  `C:\Windows\LiveKernelReports`. Consider raising `TdrDelay` to 10 s (keep `TdrLevel`
+  default) to avoid spurious `0x116` from shader compile time.
+
+## Usage
+
+```bat
+tests\run_caps_probe.bat build\bin\Release --list-adapters
+tests\run_caps_probe.bat build\bin\Release --adapter auto
+tests\run_caps_probe.bat build\bin\Release --adapter Intel --verify
+tests\run_caps_probe.bat build\bin\Release --all-formats
+tests\run_caps_probe.bat build\bin\Release --retry-crashed --verify
+```

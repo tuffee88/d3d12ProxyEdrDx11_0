@@ -51,6 +51,27 @@ target_compile_definitions(caps_probe PRIVATE
 
 target_compile_options(caps_probe PRIVATE /W3 /permissive-)
 
+# Standalone visual demo summarizing the typed-UAV-load investigations:
+# canonical VS/PS triangle with three modes (original vector typed load,
+# SFI0 strip+rehash wrong lowering, hoisted scalar-R32 patch). Unlike the
+# probe it is a normal Win32 graphics application, but it resolves the three
+# flat D3D12 exports from System32 d3d12.dll so it can also be launched from
+# build\bin\Release (where the proxy/test d3d12.dll lives) without loading the
+# proxy; see tests/triangle_demo.cpp and tests/triangle_demo_design.md.
+add_executable(triangle_demo
+    triangle_demo.cpp
+)
+
+target_compile_definitions(triangle_demo PRIVATE
+    UNICODE
+    _UNICODE
+    WIN32
+)
+
+target_compile_options(triangle_demo PRIVATE /W3 /permissive-)
+
+target_link_libraries(triangle_demo PRIVATE dxgi user32)
+
 # E2 capability overlay tests. Loads a fixture-local proxy d3d12.dll from
 # --proxy-dir; does NOT link d3d12.lib. Runs against the mock fake device
 # (MOCK_RETURN_DEVICE=1) or a native d3d12_original.dll in the fixture.

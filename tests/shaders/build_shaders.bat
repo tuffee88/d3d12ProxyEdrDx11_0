@@ -77,6 +77,9 @@ call :fxc g_sh_hoist_fl12_r16_i cs_5_0 hoist_fl12_r16_i.h typed_load_fl12.hlsl /
 call :fxc g_sh_hoist_fl12_r8_unorm cs_5_0 hoist_fl12_r8_unorm.h typed_load_fl12.hlsl /D "K_R8_UNORM=1"
 call :fxc g_sh_hoist_fl12_r8_u cs_5_0 hoist_fl12_r8_u.h typed_load_fl12.hlsl /D "K_R8_UINT=1"
 call :fxc g_sh_hoist_fl12_r8_i cs_5_0 hoist_fl12_r8_i.h typed_load_fl12.hlsl /D "K_R8_SINT=1"
+call :fxc g_sh_tri_orig_vs vs_5_0 tri_orig_vs.h triangle.hlsl /D "K_VECTOR=1"
+call :fxc g_sh_tri_hoist_vs vs_5_0 tri_hoist_vs.h triangle.hlsl /D "K_HOIST=1"
+call :fxc g_sh_tri_ps ps_5_0 tri_ps.h triangle.hlsl /D "K_PS=1"
 call :fxc g_sh_minprec cs_5_0 minprec.h minprec.hlsl
 call :fxc g_sh_unbounded cs_5_1 unbounded.h unbounded.hlsl /enable_unbounded_descriptor_tables
 call :fxc g_sh_uav_slots_8 cs_5_0 uav_slots_8.h uav_slots.hlsl /D "UINPUTS=7"

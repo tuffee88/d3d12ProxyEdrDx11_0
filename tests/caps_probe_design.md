@@ -69,6 +69,8 @@ results under `build/caps_results/` (see "Crash resilience").
 - `tests/caps_probe_hoist_findings.md` - R32 hoist-patch POC findings.
 - `tests/caps_probe_hoist_fl12_design.md` - FL 12_0 mandatory sub-32-bit hoist POC design (`--hoist-patch-fl12`).
 - `tests/caps_probe_hoist_fl12_findings.md` - FL 12_0 mandatory sub-32-bit hoist POC findings.
+- `tests/triangle_demo_design.md`, `tests/triangle_demo_findings.md` - standalone canonical VS/PS triangle demo (modes original / SFI0 strip+rehash / hoisted scalar R32) that visualizes the three findings; not part of the probe matrix.
+- `tests/triangle_demo.cpp`, `tests/dxbc_strip.h`, `tests/shaders/triangle.hlsl`, `tests/run_triangle_demo.bat` - triangle demo sources and headless evidence driver.
 
 ## Case notes
 

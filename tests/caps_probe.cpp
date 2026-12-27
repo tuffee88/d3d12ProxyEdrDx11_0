@@ -1256,6 +1256,46 @@ namespace
         return nullptr;
     }
 
+    // FL 12_0 mandatory sub-32-bit formats: lowered to raw R32_UINT loads plus
+    // shader-side unpack/decode. Names match the g_sh_hoist_fl12_* blobs.
+    const ShaderBlob kHoistFl12Blobs[] =
+    {
+        { "fl12_r16g16b16a16_f", g_sh_hoist_fl12_r16g16b16a16_f, sizeof(g_sh_hoist_fl12_r16g16b16a16_f) },
+        { "fl12_r16g16b16a16_u", g_sh_hoist_fl12_r16g16b16a16_u, sizeof(g_sh_hoist_fl12_r16g16b16a16_u) },
+        { "fl12_r16g16b16a16_i", g_sh_hoist_fl12_r16g16b16a16_i, sizeof(g_sh_hoist_fl12_r16g16b16a16_i) },
+        { "fl12_r8g8b8a8_unorm", g_sh_hoist_fl12_r8g8b8a8_unorm, sizeof(g_sh_hoist_fl12_r8g8b8a8_unorm) },
+        { "fl12_r8g8b8a8_u", g_sh_hoist_fl12_r8g8b8a8_u, sizeof(g_sh_hoist_fl12_r8g8b8a8_u) },
+        { "fl12_r8g8b8a8_i", g_sh_hoist_fl12_r8g8b8a8_i, sizeof(g_sh_hoist_fl12_r8g8b8a8_i) },
+        { "fl12_r16_f", g_sh_hoist_fl12_r16_f, sizeof(g_sh_hoist_fl12_r16_f) },
+        { "fl12_r16_u", g_sh_hoist_fl12_r16_u, sizeof(g_sh_hoist_fl12_r16_u) },
+        { "fl12_r16_i", g_sh_hoist_fl12_r16_i, sizeof(g_sh_hoist_fl12_r16_i) },
+        { "fl12_r8_unorm", g_sh_hoist_fl12_r8_unorm, sizeof(g_sh_hoist_fl12_r8_unorm) },
+        { "fl12_r8_u", g_sh_hoist_fl12_r8_u, sizeof(g_sh_hoist_fl12_r8_u) },
+        { "fl12_r8_i", g_sh_hoist_fl12_r8_i, sizeof(g_sh_hoist_fl12_r8_i) },
+    };
+
+    const ShaderBlob* FindHoistFl12Blob(DXGI_FORMAT format)
+    {
+        const ShaderBlob* match = nullptr;
+        switch (format)
+        {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: match = &kHoistFl12Blobs[0]; break;
+        case DXGI_FORMAT_R16G16B16A16_UINT: match = &kHoistFl12Blobs[1]; break;
+        case DXGI_FORMAT_R16G16B16A16_SINT: match = &kHoistFl12Blobs[2]; break;
+        case DXGI_FORMAT_R8G8B8A8_UNORM: match = &kHoistFl12Blobs[3]; break;
+        case DXGI_FORMAT_R8G8B8A8_UINT: match = &kHoistFl12Blobs[4]; break;
+        case DXGI_FORMAT_R8G8B8A8_SINT: match = &kHoistFl12Blobs[5]; break;
+        case DXGI_FORMAT_R16_FLOAT: match = &kHoistFl12Blobs[6]; break;
+        case DXGI_FORMAT_R16_UINT: match = &kHoistFl12Blobs[7]; break;
+        case DXGI_FORMAT_R16_SINT: match = &kHoistFl12Blobs[8]; break;
+        case DXGI_FORMAT_R8_UNORM: match = &kHoistFl12Blobs[9]; break;
+        case DXGI_FORMAT_R8_UINT: match = &kHoistFl12Blobs[10]; break;
+        case DXGI_FORMAT_R8_SINT: match = &kHoistFl12Blobs[11]; break;
+        default: return nullptr;
+        }
+        return match;
+    }
+
     const ShaderBlob* SelectTypedBlob(const ShaderBlob* blobs, size_t count, const FormatInfo& fi)
     {
         char fam = 'f';
@@ -1939,6 +1979,122 @@ namespace
         r.patchedChecksumValid = loweredChecksumValid;
         r.summary = FormatString("view %s[%u] -> %s[%u] shader %s -> %s",
             fi.name, vd.Buffer.NumElements, HoistR32Name(newFormat), r.patchedNumElements,
+            in.originalShader->name, lowered->name);
+        r.ok = true;
+        return r;
+    }
+
+    bool IsHoistFl12SupportedFormat(const FormatInfo& fi)
+    {
+        return FindHoistFl12Blob(fi.format) != nullptr;
+    }
+
+    // FL 12_0 mandatory sub-32-bit POC patcher: remaps the source view to a raw
+    // R32_UINT view over the same byte span and selects the precompiled shader
+    // that unpacks/decodes the 16/8-bit components in-shader.
+    HoistPatchResult HoistPatchFl12(const HoistPatchInput& in)
+    {
+        HoistPatchResult r;
+        if (in.format == nullptr || in.originalShader == nullptr)
+        {
+            r.err = "missing patch input";
+            return r;
+        }
+        const FormatInfo& fi = *in.format;
+        const ShaderBlob* lowered = FindHoistFl12Blob(fi.format);
+        if (lowered == nullptr)
+        {
+            r.unsupported = true;
+            r.err = std::string("format is not an FL 12_0 mandatory sub-32-bit format: ") + fi.name;
+            return r;
+        }
+
+        std::string err;
+        if (!ReadDxbcSfi0Info(in.originalShader->data, in.originalShader->size,
+                r.originalSfi0Present, r.originalSfi0Flags, r.originalChecksumValid, err))
+        {
+            r.err = "original blob: " + err;
+            return r;
+        }
+
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC& vd = in.sourceViewDesc;
+        if (vd.ViewDimension != D3D12_UAV_DIMENSION_BUFFER || vd.Buffer.NumElements == 0 ||
+            (in.logicalElementCount != 0 && in.logicalElementCount != vd.Buffer.NumElements))
+        {
+            r.err = "unsupported source view descriptor for FL12 hoist patch";
+            return r;
+        }
+        if (vd.Format != fi.format)
+        {
+            r.err = "source view format does not match selected format";
+            return r;
+        }
+
+        bool loweredSfi0Present = false;
+        UINT32 loweredSfi0Flags = 0;
+        bool loweredChecksumValid = false;
+        if (!ReadDxbcSfi0Info(lowered->data, lowered->size, loweredSfi0Present, loweredSfi0Flags,
+                loweredChecksumValid, err))
+        {
+            r.err = "lowered blob: " + err;
+            return r;
+        }
+        if (!loweredChecksumValid)
+        {
+            r.err = std::string("lowered blob ") + lowered->name + " has invalid DXBC checksum";
+            return r;
+        }
+        if (loweredSfi0Present && (loweredSfi0Flags & 0x800u) != 0)
+        {
+            r.err = std::string("lowered blob ") + lowered->name + " still sets SFI0 0x800";
+            return r;
+        }
+
+        const UINT64 oldBytes = static_cast<UINT64>(vd.Buffer.NumElements) * fi.bytes;
+        const UINT64 oldFirstBytes = vd.Buffer.FirstElement * fi.bytes;
+        if ((oldBytes % 4u) != 0 || oldBytes == 0)
+        {
+            r.err = FormatString("source byte span %llu is not a nonzero multiple of 4",
+                static_cast<unsigned long long>(oldBytes));
+            return r;
+        }
+        if ((oldFirstBytes % 4u) != 0)
+        {
+            r.err = FormatString("source byte offset %llu is not 4-byte aligned for R32_UINT",
+                static_cast<unsigned long long>(oldFirstBytes));
+            return r;
+        }
+        const UINT64 newNum64 = oldBytes / 4u;
+        if (newNum64 > 0xFFFFFFFFull)
+        {
+            r.err = "remapped R32_UINT NumElements exceeds UINT range";
+            return r;
+        }
+
+        r.patchNeeded = true;
+        r.shaderData = lowered->data;
+        r.shaderSize = lowered->size;
+        r.patchedBlob = lowered;
+        r.patchedFormat = DXGI_FORMAT_R32_UINT;
+        r.patchedNumElements = static_cast<UINT>(newNum64);
+        r.patchedFirstElement = oldFirstBytes / 4u;
+        r.patchedViewDesc = vd;
+        r.patchedViewDesc.Format = DXGI_FORMAT_R32_UINT;
+        r.patchedViewDesc.Buffer.FirstElement = r.patchedFirstElement;
+        r.patchedViewDesc.Buffer.NumElements = r.patchedNumElements;
+        r.patchedViewDesc.Buffer.StructureByteStride = 0;
+        r.bytesSpanBefore = oldBytes;
+        r.bytesSpanAfter = newNum64 * 4u;
+        if (r.bytesSpanAfter != r.bytesSpanBefore)
+        {
+            r.err = "patched R32_UINT byte span differs from original";
+            return r;
+        }
+        r.patchedSfi0Present = loweredSfi0Present;
+        r.patchedSfi0Flags = loweredSfi0Flags;
+        r.patchedChecksumValid = loweredChecksumValid;
+        r.summary = FormatString("view %s[%u] -> R32_UINT[%u] shader %s -> %s",
+            fi.name, vd.Buffer.NumElements, r.patchedNumElements,
             in.originalShader->name, lowered->name);
         r.ok = true;
         return r;
@@ -3719,26 +3875,38 @@ namespace
     }
 
     // ------------------------------------------------------------------
-    // R32 hoist-patch POC (opt-in, self-contained, probe-only)
+    // Hoist-patch POC shared runner (opt-in, self-contained, probe-only)
     // ------------------------------------------------------------------
     //
-    // Runs the original typed-load PSO + vector view ("before"), applies the
-    // R32 hoist patch (scalar R32 view remap + precompiled lowered shader) and
-    // runs the patched pair ("after") on the same source data. See
-    // tests/caps_probe_hoist_design.md. One process per (format, debug).
-    int CaseHoistPatch(const D3D12Api& api, const Options& opts, ResultLog& log)
+    // Runs the original typed-load PSO + source view ("before"), applies the
+    // hoist patch (view remap + precompiled lowered shader) and runs the
+    // patched pair ("after") on the same source data. See
+    // tests/caps_probe_hoist_design.md and tests/caps_probe_hoist_fl12_design.md.
+    // One process per (format, debug).
+    typedef HoistPatchResult (*HoistPatchFn)(const HoistPatchInput&);
+
+    int RunHoistPatchCase(const D3D12Api& api, const Options& opts, ResultLog& log,
+                          const wchar_t* defaultFormat, const char* skipUnsupportedClass,
+                          DXGI_FORMAT (*expectedFormatFn)(const FormatInfo&),
+                          HoistPatchFn patchFn)
     {
-        const std::wstring formatName = opts.param.empty() ? std::wstring(L"R32G32_FLOAT") : opts.param;
+        const std::wstring formatName = opts.param.empty() ? std::wstring(defaultFormat) : opts.param;
         const FormatInfo* fi = FindFormat(formatName);
         if (fi == nullptr)
         {
             log.harness("unknown format: " + WideToUtf8(formatName.c_str()));
             return FinishCase(log);
         }
-        if (!IsHoistSupportedFormat(*fi))
+        if (expectedFormatFn == nullptr)
         {
-            log.set("SKIPPED_HOIST_UNSUPPORTED_FORMAT", "SKIP",
-                std::string("format is not scalar R32 or a 32-bit typed vector format: ") + fi->name);
+            log.harness("no expected post-patch format mapping");
+            return FinishCase(log);
+        }
+        const DXGI_FORMAT expectedAfterFormat = expectedFormatFn(*fi);
+        if (expectedAfterFormat == DXGI_FORMAT_UNKNOWN)
+        {
+            log.set(skipUnsupportedClass, "SKIP",
+                std::string("format is not covered by this hoist patch: ") + fi->name);
             return FinishCase(log);
         }
 
@@ -3772,7 +3940,6 @@ namespace
 
         const UINT elements = 16;
         const UINT kBufSize = 256;
-        const DXGI_FORMAT expectedAfterFormat = HoistR32FormatForFamily(fi->family);
 
         D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = {};
         fs.Format = fi->format;
@@ -4049,12 +4216,12 @@ namespace
         pin.originalShader = origBlob;
         pin.sourceViewDesc = sourceViewDesc;
         pin.logicalElementCount = elements;
-        const HoistPatchResult patch = HoistPatchR32(pin);
+        const HoistPatchResult patch = patchFn(pin);
         if (!patch.ok)
         {
             if (patch.unsupported)
             {
-                log.set("SKIPPED_HOIST_UNSUPPORTED_FORMAT", "SKIP", patch.err);
+                log.set(skipUnsupportedClass, "SKIP", patch.err);
                 return FinishCase(log);
             }
             log.harness("hoist patch failed: " + patch.err);
@@ -4149,6 +4316,30 @@ namespace
         }
         log.set(afterClass, VerdictFromExpectation(true, afterClass), detail);
         return FinishCase(log);
+    }
+
+    // R32 hoist-patch POC: scalar R32 identity controls + six 32-bit vector formats.
+    int CaseHoistPatch(const D3D12Api& api, const Options& opts, ResultLog& log)
+    {
+        return RunHoistPatchCase(api, opts, log, L"R32G32_FLOAT",
+            "SKIPPED_HOIST_UNSUPPORTED_FORMAT",
+            [](const FormatInfo& f) -> DXGI_FORMAT
+            {
+                return IsHoistSupportedFormat(f) ? HoistR32FormatForFamily(f.family) : DXGI_FORMAT_UNKNOWN;
+            },
+            HoistPatchR32);
+    }
+
+    // FL 12_0 mandatory sub-32-bit hoist POC: 12 non-R32 formats.
+    int CaseHoistPatchFl12(const D3D12Api& api, const Options& opts, ResultLog& log)
+    {
+        return RunHoistPatchCase(api, opts, log, L"R16G16B16A16_FLOAT",
+            "SKIPPED_HOIST_FL12_UNSUPPORTED_FORMAT",
+            [](const FormatInfo& f) -> DXGI_FORMAT
+            {
+                return IsHoistFl12SupportedFormat(f) ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_UNKNOWN;
+            },
+            HoistPatchFl12);
     }
 
     // ------------------------------------------------------------------
@@ -4629,6 +4820,7 @@ namespace
             "  --sfi0-mode <mode>   sfi0_strip patch mode: baseline|strip|strip_rehash|\n"
             "                       zero_rehash|drop_rehash|bad_hash (default strip)\n"
             "  --case hoist_patch   R32 hoist-patch POC (--param <format>)\n"
+            "  --case hoist_patch_fl12  FL 12_0 mandatory sub-32-bit hoist POC\n"
             "  --observe | --verify\n"
             "  --retry-crashed\n"
             "  --help\n");
@@ -4827,6 +5019,7 @@ namespace
         if (EqualsNoCase(c, L"typed_load")) return CaseTyped(false, api, opts, log);
         if (EqualsNoCase(c, L"sfi0_strip")) return CaseSfi0Strip(api, opts, log);
         if (EqualsNoCase(c, L"hoist_patch")) return CaseHoistPatch(api, opts, log);
+        if (EqualsNoCase(c, L"hoist_patch_fl12")) return CaseHoistPatchFl12(api, opts, log);
         if (EqualsNoCase(c, L"uav_slots")) return CaseUavSlots(api, opts, log);
         if (EqualsNoCase(c, L"unbounded_uav_range")) return CaseUnboundedRange(api, opts, log);
         if (EqualsNoCase(c, L"tiled_tier_check")) return CaseTiledTierCheck(api, opts, log, 0);

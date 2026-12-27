@@ -52,6 +52,7 @@ results under `build/caps_results/` (see "Crash resilience").
 | `tiled_tier_check` | report-only; functional Tier-2 probe deferred |
 | `sfi0_strip` | opt-in SFI0 container-patch experiment (probe-only); see `tests/caps_probe_sfi0_design.md` and `tests/caps_probe_sfi0_findings.md` |
 | `hoist_patch` | opt-in R32 hoist-patch POC: original vector PSO/view vs scalar-R32 lowered shader + R32 view remap; `after=OK_CORRECT` expected; scalar R32 identity controls; see `tests/caps_probe_hoist_design.md` and `tests/caps_probe_hoist_findings.md` |
+| `hoist_patch_fl12` | opt-in FL 12_0 mandatory sub-32-bit hoist POC (12 `R16*`/`R8*` formats): raw `R32_UINT` view remap + in-shader unpack/decode; `after=OK_CORRECT` expected; see `tests/caps_probe_hoist_fl12_design.md` and `tests/caps_probe_hoist_fl12_findings.md` |
 
 ## Files
 
@@ -66,6 +67,8 @@ results under `build/caps_results/` (see "Crash resilience").
 - `tests/caps_probe_sfi0_findings.md` - SFI0-strip experiment findings.
 - `tests/caps_probe_hoist_design.md` - R32 hoist-patch POC design (`--hoist-patch`).
 - `tests/caps_probe_hoist_findings.md` - R32 hoist-patch POC findings.
+- `tests/caps_probe_hoist_fl12_design.md` - FL 12_0 mandatory sub-32-bit hoist POC design (`--hoist-patch-fl12`).
+- `tests/caps_probe_hoist_fl12_findings.md` - FL 12_0 mandatory sub-32-bit hoist POC findings.
 
 ## Case notes
 

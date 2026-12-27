@@ -17,6 +17,7 @@ rem   --sfi0-strip       SFI0-strip experiment matrix only (sfi0_strip case)
 rem   --sfi0-mode <m>    with --sfi0-strip: restrict to one patch mode
 rem   --sfi0-all-modes   with --sfi0-strip: also schedule zero_rehash, drop_rehash, bad_hash
 rem   --hoist-patch      R32 hoist-patch POC matrix only (hoist_patch case)
+rem   --hoist-patch-fl12  FL 12_0 mandatory sub-32-bit hoist POC matrix
 rem   --gpu-validation   enable GPU-based validation (requires debug layer)
 rem   --results <dir>    results root (default <bin-dir>\..\..\caps_results)
 rem   --verify           exit non-zero on CONTRADICTS_REPORT / TDR as well
@@ -44,6 +45,7 @@ set "SFI0_STRIP=0"
 set "SFI0_ALL_MODES=0"
 set "SFI0_MODE_FILTER="
 set "HOIST_PATCH=0"
+set "HOIST_PATCH_FL12=0"
 set "GPU_VALIDATION=0"
 set "VERIFY=0"
 set "RETRY_CRASHED=0"
@@ -133,6 +135,11 @@ if /I "%ARG%"=="--hoist-patch" (
     shift
     goto :parse_args
 )
+if /I "%ARG%"=="--hoist-patch-fl12" (
+    set "HOIST_PATCH_FL12=1"
+    shift
+    goto :parse_args
+)
 if /I "%ARG%"=="--gpu-validation" (
     set "GPU_VALIDATION=1"
     shift
@@ -212,6 +219,7 @@ if "%TYPED_32%"=="1" echo Formats: 32-bit typed UAV focus
 if "%SFI0_STRIP%"=="1" echo Formats: SFI0-strip experiment
 if defined SFI0_MODE_FILTER echo SFI0:    mode %SFI0_MODE_FILTER% only
 if "%HOIST_PATCH%"=="1" echo Formats: R32 hoist-patch POC
+if "%HOIST_PATCH_FL12%"=="1" echo Formats: FL 12_0 sub-32-bit hoist-patch POC
 if "%VERIFY%"=="1" echo Mode:    verify
 
 rem -- Report an in-flight case from a previous run that never finished. -------
@@ -238,9 +246,11 @@ call :read_debug_available
 
 if /I "%FILTER_CASE%"=="sfi0_strip" set "SFI0_STRIP=1"
 if /I "%FILTER_CASE%"=="hoist_patch" set "HOIST_PATCH=1"
+if /I "%FILTER_CASE%"=="hoist_patch_fl12" set "HOIST_PATCH_FL12=1"
 if "%TYPED_32%"=="1" goto :typed_32_matrix
 if "%SFI0_STRIP%"=="1" goto :sfi0_matrix
 if "%HOIST_PATCH%"=="1" goto :hoist_matrix
+if "%HOIST_PATCH_FL12%"=="1" goto :hoist_fl12_matrix
 
 rem -- Controls + SM 6.0 -----------------------------------------------------
 call :both "sm60_wave_pso" ""
@@ -368,6 +378,24 @@ call :both "hoist_patch" "R32G32_SINT"
 call :both "hoist_patch" "R32G32B32A32_FLOAT"
 call :both "hoist_patch" "R32G32B32A32_UINT"
 call :both "hoist_patch" "R32G32B32A32_SINT"
+goto :summary
+
+rem -- FL 12_0 mandatory sub-32-bit hoist-patch POC matrix -------------------
+rem All mandatory non-R32 typed-UAV-load formats (the 15-format set minus the
+rem three R32G32B32A32 formats already covered by hoist_patch).
+:hoist_fl12_matrix
+call :both "hoist_patch_fl12" "R16G16B16A16_FLOAT"
+call :both "hoist_patch_fl12" "R16G16B16A16_UINT"
+call :both "hoist_patch_fl12" "R16G16B16A16_SINT"
+call :both "hoist_patch_fl12" "R8G8B8A8_UNORM"
+call :both "hoist_patch_fl12" "R8G8B8A8_UINT"
+call :both "hoist_patch_fl12" "R8G8B8A8_SINT"
+call :both "hoist_patch_fl12" "R16_FLOAT"
+call :both "hoist_patch_fl12" "R16_UINT"
+call :both "hoist_patch_fl12" "R16_SINT"
+call :both "hoist_patch_fl12" "R8_UNORM"
+call :both "hoist_patch_fl12" "R8_UINT"
+call :both "hoist_patch_fl12" "R8_SINT"
 goto :summary
 
 :summary

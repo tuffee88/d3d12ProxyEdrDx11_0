@@ -1,4 +1,3 @@
-
 /*Dumpbin /exports d3d12.dll:
 104    0 00004910 D3D12CoreCreateLayeredDevice
 105    1 000048D0 D3D12CoreGetLayeredDeviceSize
@@ -30,6 +29,9 @@
 #include <stdio.h>
 #include <d3d12.h>
 #include <d3dcommon.h>
+#include <dxgi.h>
+
+#include "dllAuxCfg.h"
 
 extern void enablePixRuntimeAttach(void);
 
@@ -38,7 +40,7 @@ typedef HRESULT(__cdecl* D3D12CreateDeviceFnc)(IUnknown*, D3D_FEATURE_LEVEL, REF
 
 /*Global stuff...*/
 HMODULE hL = 0;
-D3D12CreateDeviceFnc D3D12CreateDeviceOrg;
+D3D12CreateDeviceFnc D3D12CreateDeviceOrg = nullptr;
 
 /*Functions that are just forwarded...at least for now -> See dllAuxFwd.cpp for details*/
 FARPROC D3D12CoreCreateLayeredDeviceOrg;
@@ -64,7 +66,111 @@ FARPROC D3D12SerializeVersionedRootSignatureOrg;
 FARPROC GetBehaviorValueOrg; 
 FARPROC SetAppCompatStringPointerOrg; 
 
+namespace
+{
+    /*All standard feature levels that are valid for D3D12, highest first.*/
+    const D3D_FEATURE_LEVEL kFeatureLevelLadder[] =
+    {
+        D3D_FEATURE_LEVEL_12_2,
+        D3D_FEATURE_LEVEL_12_1,
+        D3D_FEATURE_LEVEL_12_0,
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+    };
 
+    const wchar_t* HResultName(HRESULT hr)
+    {
+        switch (hr)
+        {
+        case S_OK: return L"S_OK";
+        case S_FALSE: return L"S_FALSE";
+        case E_INVALIDARG: return L"E_INVALIDARG";
+        case E_FAIL: return L"E_FAIL";
+        case E_OUTOFMEMORY: return L"E_OUTOFMEMORY";
+        case E_NOINTERFACE: return L"E_NOINTERFACE";
+        case DXGI_ERROR_UNSUPPORTED: return L"DXGI_ERROR_UNSUPPORTED";
+        case DXGI_ERROR_DEVICE_REMOVED: return L"DXGI_ERROR_DEVICE_REMOVED";
+        case DXGI_ERROR_DEVICE_RESET: return L"DXGI_ERROR_DEVICE_RESET";
+        case DXGI_ERROR_DEVICE_HUNG: return L"DXGI_ERROR_DEVICE_HUNG";
+        case DXGI_ERROR_NOT_CURRENTLY_AVAILABLE: return L"DXGI_ERROR_NOT_CURRENTLY_AVAILABLE";
+        default: return L"";
+        }
+    }
+
+    void LogHResult(const wchar_t* level, const wchar_t* prefix, HRESULT hr)
+    {
+        const wchar_t* name = HResultName(hr);
+        if (name[0] != L'\0')
+        {
+            ProxyLog(level, L"%s: 0x%08lX (%s)", prefix, static_cast<unsigned long>(hr), name);
+        }
+        else
+        {
+            ProxyLog(level, L"%s: 0x%08lX", prefix, static_cast<unsigned long>(hr));
+        }
+    }
+
+    /*
+     * Resolve the feature level using the official D3D12 capability probe:
+     * D3D12CreateDevice(..., ppDevice = nullptr) creates no device and returns
+     * S_FALSE when the feature level is supported (or a failure HRESULT otherwise).
+     * Candidates never exceed the level requested by the game and descend down to 11_0.
+     */
+    D3D_FEATURE_LEVEL ResolveAutoFeatureLevel(
+        IUnknown* pAdapter,
+        D3D_FEATURE_LEVEL requestedLevel,
+        REFIID riid,
+        bool* outCapabilityConfirmed)
+    {
+        bool haveCandidate = false;
+        D3D_FEATURE_LEVEL selectedLevel = D3D_FEATURE_LEVEL_11_0;
+        bool confirmed = false;
+
+        for (const D3D_FEATURE_LEVEL level : kFeatureLevelLadder)
+        {
+            if (level > requestedLevel)
+            {
+                continue;
+            }
+
+            haveCandidate = true;
+            const HRESULT hrProbe = D3D12CreateDeviceOrg(pAdapter, level, riid, nullptr);
+            const wchar_t* levelName = ProxyFeatureLevelName(level);
+
+            wchar_t prefix[128] = {};
+            _snwprintf_s(prefix, _countof(prefix), _TRUNCATE, L"Feature level probe %s", levelName);
+
+            if (SUCCEEDED(hrProbe))
+            {
+                LogHResult(L"INFO", prefix, hrProbe);
+                ProxyLog(L"INFO", L"Feature level probe %s -> supported", levelName);
+                selectedLevel = level;
+                confirmed = true;
+                break;
+            }
+
+            LogHResult(L"INFO", prefix, hrProbe);
+            ProxyLog(L"INFO", L"Feature level probe %s -> not supported", levelName);
+        }
+
+        if (!haveCandidate)
+        {
+            /*Requested level below 11_0: pass through as-is so the original call reports the error.*/
+            selectedLevel = requestedLevel;
+        }
+        else if (!confirmed)
+        {
+            ProxyLog(L"WARN", L"No feature level capability probe succeeded; attempting creation at 11_0 and returning the original result");
+            selectedLevel = D3D_FEATURE_LEVEL_11_0;
+        }
+
+        if (outCapabilityConfirmed != nullptr)
+        {
+            *outCapabilityConfirmed = confirmed;
+        }
+        return selectedLevel;
+    }
+}
 
 /*Main Entry point*/
 BOOL APIENTRY DllMain( HMODULE hModule,
@@ -75,29 +181,53 @@ BOOL APIENTRY DllMain( HMODULE hModule,
     switch (ul_reason_for_call)
     {
     case DLL_PROCESS_ATTACH:
-        OutputDebugString(L"Proxy Dll process attach\n");
+    {
+        ProxyConfigInit(hModule);
+        ProxyLog(L"INFO", L"Proxy DLL process attach (module=0x%p)", hModule);
 
-        /*Load original function dll: Try application directory first - fall back and try to load the system32 d3d12.dll if unsuccessfull*/
-        hL = LoadLibraryW(L".\\d3d12_original.dll"); 
+        /*Load original function dll: Try d3d12_original.dll next to this proxy DLL first - fall back to the system32 d3d12.dll if unsuccessful*/
+        const std::wstring originalDllPath = ProxyGetConfig().moduleDir + L"\\d3d12_original.dll";
+        hL = LoadLibraryW(originalDllPath.c_str());
         if (hL != NULL)
         {
-            OutputDebugString(L"D3D12CreateDevice - Loaded d3d12_original.dll\n");
+            wchar_t loadedModulePath[MAX_PATH] = {};
+            GetModuleFileNameW(hL, loadedModulePath, _countof(loadedModulePath));
+            ProxyLog(L"INFO", L"D3D12CreateDevice - Loaded '%s' (module=0x%p)", loadedModulePath, hL);
         }
         else 
         {
-            hL = LoadLibraryEx(L".\\d3d12.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            OutputDebugString(L"D3D12CreateDevice - Couldn't load d3d12_original.dll attempt to load system d3d12.dll instead\n");
+            const DWORD originalLoadError = GetLastError();
+
+            wchar_t systemDirectory[MAX_PATH] = {};
+            const UINT systemDirectoryLength = GetSystemDirectoryW(systemDirectory, _countof(systemDirectory));
+            std::wstring systemDllPath = systemDirectoryLength > 0 && systemDirectoryLength < _countof(systemDirectory)
+                ? std::wstring(systemDirectory) + L"\\d3d12.dll"
+                : std::wstring(L"d3d12.dll");
+
+            hL = LoadLibraryExW(systemDllPath.c_str(), NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            ProxyLog(
+                L"INFO",
+                L"D3D12CreateDevice - Couldn't load '%s' (GetLastError=%lu), attempting '%s' instead",
+                originalDllPath.c_str(),
+                originalLoadError,
+                systemDllPath.c_str());
+            if (hL != NULL)
+            {
+                wchar_t loadedModulePath[MAX_PATH] = {};
+                GetModuleFileNameW(hL, loadedModulePath, _countof(loadedModulePath));
+                ProxyLog(L"INFO", L"D3D12CreateDevice - Loaded '%s' (module=0x%p)", loadedModulePath, hL);
+            }
         }
 
-        /*Provide feedback*/
-        wchar_t fB[100];
-        swprintf(fB, 100, L"D3D12CreateDevice - LoadLibrary Result: %llx\n", (unsigned long long)hL);
-        OutputDebugString(fB);            
-
-        if (hL == NULL)return FALSE; /*Exit on Error*/
+        if (hL == NULL)
+        {
+            ProxyLog(L"ERROR", L"D3D12CreateDevice - Failed to load an original d3d12 DLL (GetLastError=%lu); proxy disabled", GetLastError());
+            ProxyConfigShutdown();
+            return FALSE; /*Exit on Error*/
+        }
 
         /*Attempt to insert Pix runtime if avilable - see https://devblogs.microsoft.com/pix/taking-a-capture/ for extended debugging purposes, have a look at dllAuxDbg.cpp for details*/
-        OutputDebugString(L"D3D12CreateDevice - DEBUG: Checking Pix support\n");
+        ProxyLog(L"INFO", L"D3D12CreateDevice - DEBUG: Checking Pix support");
         enablePixRuntimeAttach();       
 
         /*Get function addrs from original dll*/
@@ -125,15 +255,30 @@ BOOL APIENTRY DllMain( HMODULE hModule,
         D3D12SerializeVersionedRootSignatureOrg = GetProcAddress(hL, "D3D12SerializeVersionedRootSignature");
         GetBehaviorValueOrg = GetProcAddress(hL, "GetBehaviorValue");
         SetAppCompatStringPointerOrg = GetProcAddress(hL, "SetAppCompatStringPointer");
+
+        if (D3D12CreateDeviceOrg == nullptr)
+        {
+            ProxyLog(L"ERROR", L"D3D12CreateDevice - Export not found in original DLL; proxy cannot intercept device creation");
+        }
+        else
+        {
+            ProxyLog(L"INFO", L"D3D12CreateDevice - Resolved original exports");
+        }
                 
         break;
+    }
     case DLL_THREAD_ATTACH:
         break;
     case DLL_THREAD_DETACH:
         break;
     case DLL_PROCESS_DETACH:
-        OutputDebugString(L"Proxy Dll process detach\n");
-        FreeLibrary(hL);
+        ProxyLog(L"INFO", L"Proxy DLL process detach");
+        if (hL != NULL)
+        {
+            FreeLibrary(hL);
+            hL = NULL;
+        }
+        ProxyConfigShutdown();
         break;
     }
     return TRUE;
@@ -146,40 +291,78 @@ HRESULT Proxy_D3D12CreateDevice(
     REFIID            riid,
     void** ppDevice)
 {
+    const ProxyConfig& config = ProxyGetConfig();
 
-    HRESULT hD = 0;
-    wchar_t debugBuffer[100];
-    D3D_FEATURE_LEVEL ModifiedFeatureLevel = D3D_FEATURE_LEVEL_11_0;
-
-    OutputDebugString(L"D3D12CreateDevice - Proxy function called!\n");
-
-    /*Check function addr from original dll and call D3D12CreateDevice with modified MinimumFeatureLevel parameter*/
-    if(D3D12CreateDeviceOrg != NULL) OutputDebugString(L"D3D12CreateDevice - Original function address available");
-    else { OutputDebugString(L"D3D12CreateDevice - Original function address unavailable, quitting!"); return S_FALSE; }
-
-    hD = D3D12CreateDeviceOrg(
+    ProxyLog(
+        L"INFO",
+        L"D3D12CreateDevice requested=%s pAdapter=0x%p ppDevice=0x%p",
+        ProxyFeatureLevelName(MinimumFeatureLevel),
         pAdapter,
-        ModifiedFeatureLevel,
+        ppDevice);
+
+    /*Check function addr from original dll and call D3D12CreateDevice with the resolved feature level*/
+    if (D3D12CreateDeviceOrg == nullptr)
+    {
+        ProxyLog(L"ERROR", L"D3D12CreateDevice - Original function address unavailable, quitting!");
+        return S_FALSE;
+    }
+
+    D3D_FEATURE_LEVEL resolvedLevel = MinimumFeatureLevel;
+
+    if (config.featureLevelMode == FeatureLevelSelection::Pinned)
+    {
+        resolvedLevel = config.pinnedFeatureLevel;
+        ProxyLog(
+            L"INFO",
+            L"Feature level mode: pinned; resolved=%s (skipping capability probe)",
+            ProxyFeatureLevelName(resolvedLevel));
+    }
+    else
+    {
+        ProxyLog(L"INFO", L"Feature level mode: auto; resolving via capability probes");
+        bool capabilityConfirmed = false;
+        resolvedLevel = ResolveAutoFeatureLevel(pAdapter, MinimumFeatureLevel, riid, &capabilityConfirmed);
+
+        if (capabilityConfirmed)
+        {
+            ProxyLog(L"INFO", L"Feature level resolved: %s (capability probe succeeded)", ProxyFeatureLevelName(resolvedLevel));
+        }
+        else
+        {
+            ProxyLog(L"WARN", L"Feature level resolved: %s (no capability probe succeeded)", ProxyFeatureLevelName(resolvedLevel));
+        }
+    }
+
+    const HRESULT hD = D3D12CreateDeviceOrg(
+        pAdapter,
+        resolvedLevel,
         riid,
         ppDevice);
-    
-    /*Feedback via DebugString*/
-    swprintf(debugBuffer,100, L"D3D12CreateDevice - CallResult: %llx\n", (unsigned long long)hD);
-    OutputDebugString(debugBuffer);
 
-    /*Extract some additonal useful information from the return code*/
-    if(hD == S_OK) swprintf(debugBuffer, 100, L"D3D12CreateDevice - CallResult indicates SUCCESS (S_OK)\n");
-    if(hD == S_FALSE) swprintf(debugBuffer, 100, L"D3D12CreateDevice - CallResult indicates FAILURE (S_FALSE)\n");
-    OutputDebugString(debugBuffer);
+    wchar_t createPrefix[128] = {};
+    _snwprintf_s(
+        createPrefix,
+        _countof(createPrefix),
+        _TRUNCATE,
+        L"D3D12CreateDevice create %s",
+        ProxyFeatureLevelName(resolvedLevel));
+    LogHResult(SUCCEEDED(hD) ? L"INFO" : L"ERROR", createPrefix, hD);
+    LogHResult(SUCCEEDED(hD) ? L"INFO" : L"ERROR", L"D3D12CreateDevice result", hD);
 
-    if (hD >= 0x887A0000)
+    /*Extract some additional useful information from the return code*/
+    if (hD == S_OK)
     {
-        swprintf(debugBuffer, 100, L"Possible DXGI_ERROR code, check MSDN for more information on: %llx\n", (unsigned long long)hD);    
-        OutputDebugString(debugBuffer);
+        ProxyLog(L"INFO", L"D3D12CreateDevice - CallResult indicates SUCCESS (S_OK)");
+    }
+    if (hD == S_FALSE)
+    {
+        ProxyLog(L"INFO", L"D3D12CreateDevice - CallResult S_FALSE (capability probe succeeded, no device created)");
+    }
+
+    if (static_cast<unsigned long>(hD) >= 0x887A0000UL)
+    {
+        ProxyLog(L"WARN", L"Possible DXGI_ERROR code, check MSDN for more information on: 0x%08lX", static_cast<unsigned long>(hD));
     }
 
     return hD;
 }
-
-
-

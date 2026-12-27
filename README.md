@@ -13,13 +13,15 @@ So this is it:
 This project tries to do the following in order to *maybe* get Elden Ring working for your old non-supported D3D_FEATURE_LEVEL_11_0/ 11_1 GPUs:
 - provide a "fake" d3d12.dll that will be loaded instead of the real d3d12.dll by Elden Ring 
 - the "fake" d3d12.dll just forwards all but one function call to the original d3d12.dll (renamed to d3d12_original.dll)
-- the "fake" d3d12.dll provides a different implementation of the failing function call D3D12CreateDevice, which just calls the original D3D12CreateDevice function with the same parameters but D3D_FEATURE_LEVEL set to 11_0 instead of 12_0
+- the "fake" d3d12.dll provides a different implementation of the failing function call D3D12CreateDevice, which resolves a supported feature level and then calls the original D3D12CreateDevice function with the same parameters but that level instead of the unsupported one requested by the game
+  - `FeatureLevel=auto` (default): uses the official D3D12 capability probe (`D3D12CreateDevice(..., ppDevice = nullptr)`, which creates no device) to find the highest supported feature level between the game's requested level and 11_0
+  - `FeatureLevel=11_0` (or `11_1`, `12_0`, `12_1`, `12_2`): pins a specific level and skips the capability probe
   - This *usually* leads to successfull D3D12 init and - getting ingame on various GPUs
 
 
 # How to try this out ?
 
-1. Build this project with Visual Studio 2019 using the x64 target **OR** just grab the dll file from the Github release here:
+1. Build this project with Visual Studio 2022 (v143 toolset, x64 target) using the included solution or CMake (see [Building](#building)) **OR** just grab the dll file from the Github release here:
 
    https://github.com/tuffee88/d3d12ProxyEdrDx11_0/releases
 
@@ -40,10 +42,69 @@ If d3d12_original.dll is not present in the game folder the system d3d12.dll (fr
 
 6. Try to launch Elden Ring, now you should get past the white screen :-) 
 
+# Configuration
+
+The proxy reads an optional INI file named `d3d12_proxy.ini` located next to the proxy `d3d12.dll` (usually the game folder). If the file or individual keys are missing, defaults are used. See the included `d3d12_proxy.ini` for a ready-to-copy example:
+
+```ini
+[Proxy]
+; auto = probe the highest supported level from the game's requested level down to 11_0
+; or pin one of: 11_0, 11_1, 12_0, 12_1, 12_2
+FeatureLevel=auto
+; 1 = write d3d12_proxy.log next to the DLL, 0 = disable file logging (OutputDebugString still works)
+LogEnabled=1
+; relative paths are resolved against the DLL directory
+LogFile=d3d12_proxy.log
+```
+
+- `FeatureLevel=auto` reproduces the old behaviour on 11_0 GPUs but gives better results if your hardware supports a higher level.
+- Pin a level (for example `FeatureLevel=11_0`) to skip capability probing entirely and always request exactly that level.
+
+# Logging
+
+The proxy writes a timestamped log to `d3d12_proxy.log` in the DLL directory (truncated on each launch) and mirrors all lines to `OutputDebugString`. The log includes the loaded config, which original DLL was loaded, every capability probe, the resolved feature level and the final `D3D12CreateDevice` result. If the log file cannot be opened, the proxy keeps working and only uses `OutputDebugString`.
+
+Set the environment variable `D3D12_PROXY_DISABLE_PIX=1` to skip loading the optional PIX runtime (useful for tests or if PIX conflicts with other overlays).
+
+# Building
+
+## Visual Studio 2022
+
+Open `d3d12ProxyTst.sln` in Visual Studio 2022 and build the `Release|x64` configuration (or run `msbuild d3d12ProxyTst.sln /p:Configuration=Release /p:Platform=x64`).
+
+## CMake
+
+```bat
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
+```
+
+The proxy DLL is written to `build\bin\Release\d3d12.dll`.
+
+# Tests
+
+The repository contains a self-contained test harness that verifies configuration loading, feature level probing/pinning and file logging without requiring a real GPU. It uses a mock `d3d12_original.dll` that simulates adapter capabilities and records every call.
+
+After building with CMake (tests are built by default), run:
+
+```bat
+tests\run_tests.bat build\bin\Release
+```
+
+The batch file creates isolated fixture folders under `%TEMP%`, runs each scenario, prints `[PASS]`/`[FAIL]` per case and exits with a non-zero code if any scenario fails. Set `KEEP_TEST_FILES=1` to keep the fixture folders (including logs and mock traces) for inspection.
+
+To run the same harness against the real system `d3d12.dll` instead of the mock (requires a DX12-capable adapter), pass `--native`:
+
+```bat
+tests\run_tests.bat build\bin\Release --native
+```
+
+In native mode the system32 `d3d12.dll` is copied into each fixture as `d3d12_original.dll` (together with `d3d12core.dll` if present) and real devices are created and released. Mock trace checks are skipped, while HRESULT and proxy log checks still apply.
+
 # Hints
 1. The WSOD is just a symptom and apparently has different causes - only try this if you exhausted all other possible causes any your GPU is the likely culprit
 2. You'll need to disable EasyAnti-Cheat & Online-Play won't work, see instructions above
-3. If you're having problems or are just interested how this works I suggest to use DebugView (https://docs.microsoft.com/en-us/sysinternals/downloads/debugview) and watch the eventlog while launching Elden Ring, you should see some debug messages from the proxy dll like this:
+3. If you're having problems or are just interested how this works have a look at `d3d12_proxy.log` next to the proxy DLL or use DebugView (https://docs.microsoft.com/en-us/sysinternals/downloads/debugview) and watch the eventlog while launching Elden Ring, you should see debug messages from the proxy dll like this:
 
    D3D12CreateDevice - LoadLibrary Result: xxxx
    

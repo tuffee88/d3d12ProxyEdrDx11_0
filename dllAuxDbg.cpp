@@ -2,6 +2,8 @@
 #include <strsafe.h>
 #include <string>
 
+#include "dllAuxCfg.h"
+
 
 /*Slightly modified sample code for PIX Capture support from: https://devblogs.microsoft.com/pix/taking-a-capture/ */
 
@@ -56,21 +58,29 @@ std::wstring GetLatestWinPixGpuCapturerPath(bool* status)
 /* Helper function to be called by from main file to enable Pix runtime attachement support*/
 void enablePixRuntimeAttach()
 {
+    wchar_t disableValue[16] = {};
+    const DWORD disableLength = GetEnvironmentVariableW(L"D3D12_PROXY_DISABLE_PIX", disableValue, _countof(disableValue));
+    if (disableLength > 0 && _wcsicmp(disableValue, L"0") != 0)
+    {
+        ProxyLog(L"INFO", L"D3D12CreateDevice - DEBUG: PIX runtime attach disabled via D3D12_PROXY_DISABLE_PIX");
+        return;
+    }
+
     if (GetModuleHandle(L"WinPixGpuCapturer.dll") == 0)
     {
         bool WinPixSearchResult = false;
-        OutputDebugString(L"D3D12CreateDevice - DEBUG: Attempt to load Pix support!\n");
+        ProxyLog(L"INFO", L"D3D12CreateDevice - DEBUG: Attempt to load Pix support!");
 
         std::wstring WinPixPath = GetLatestWinPixGpuCapturerPath(&WinPixSearchResult);
 
         if (WinPixSearchResult)
         {
-            OutputDebugString(L"D3D12CreateDevice - DEBUG: Loading Pix WinPixGpuCapturer.dll\n");
+            ProxyLog(L"INFO", L"D3D12CreateDevice - DEBUG: Loading Pix WinPixGpuCapturer.dll");
             LoadLibrary(WinPixPath.c_str());
         }
         else
         {
-            OutputDebugString(L"D3D12CreateDevice - DEBUG: Pix WinPixGpuCapturer.dll not found, no extended Pix support available\n");
+            ProxyLog(L"INFO", L"D3D12CreateDevice - DEBUG: Pix WinPixGpuCapturer.dll not found, no extended Pix support available");
         }
     }
 }

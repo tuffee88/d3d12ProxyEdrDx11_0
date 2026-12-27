@@ -50,6 +50,7 @@ results under `build/caps_results/` (see "Crash resilience").
 | `minprec_min16_shader` | always `OK_CORRECT` (min precision may be promoted to fp32) |
 | `requires_flag_check` | multi-component typed-load fxc blobs carry `D3D_SHADER_REQUIRES_TYPED_UAV_LOAD_ADDITIONAL_FORMATS`; scalar `f1/u1/i1` (baseline R32_* only) are expected clear, recorded for reference |
 | `tiled_tier_check` | report-only; functional Tier-2 probe deferred |
+| `sfi0_strip` | opt-in SFI0 container-patch experiment (probe-only); see `tests/caps_probe_sfi0_design.md` and `tests/caps_probe_sfi0_findings.md` |
 
 ## Files
 
@@ -60,6 +61,8 @@ results under `build/caps_results/` (see "Crash resilience").
   regeneration (fxc + dxc, dev-time only).
 - `tests/generated/shaders_generated.h` — checked-in precompiled shader blobs; the probe
   needs no shader compiler at runtime.
+- `tests/caps_probe_sfi0_design.md` - SFI0-strip experiment design (`--sfi0-strip`).
+- `tests/caps_probe_sfi0_findings.md` - SFI0-strip experiment findings.
 
 ## Case notes
 

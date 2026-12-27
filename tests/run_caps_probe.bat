@@ -13,6 +13,9 @@ rem   --d3d12 <mode>     system (default) | proxy (fixture-local d3d12.dll)
 rem   --proxy-dir <dir>  with --d3d12 proxy: directory containing the proxy d3d12.dll
 rem   --all-formats      also schedule the individually-optional typed UAV formats
 rem   --typed-32         focused 32-bit typed UAV format matrix only
+rem   --sfi0-strip       SFI0-strip experiment matrix only (sfi0_strip case)
+rem   --sfi0-mode <m>    with --sfi0-strip: restrict to one patch mode
+rem   --sfi0-all-modes   with --sfi0-strip: also schedule zero_rehash, drop_rehash, bad_hash
 rem   --gpu-validation   enable GPU-based validation (requires debug layer)
 rem   --results <dir>    results root (default <bin-dir>\..\..\caps_results)
 rem   --verify           exit non-zero on CONTRADICTS_REPORT / TDR as well
@@ -36,6 +39,9 @@ set "ADAPTER_ARGS=--adapter auto"
 set "RESULTS_DIR="
 set "ALL_FORMATS=0"
 set "TYPED_32=0"
+set "SFI0_STRIP=0"
+set "SFI0_ALL_MODES=0"
+set "SFI0_MODE_FILTER="
 set "GPU_VALIDATION=0"
 set "VERIFY=0"
 set "RETRY_CRASHED=0"
@@ -101,6 +107,22 @@ if /I "%ARG%"=="--all-formats" (
 )
 if /I "%ARG%"=="--typed-32" (
     set "TYPED_32=1"
+    shift
+    goto :parse_args
+)
+if /I "%ARG%"=="--sfi0-strip" (
+    set "SFI0_STRIP=1"
+    shift
+    goto :parse_args
+)
+if /I "%ARG%"=="--sfi0-all-modes" (
+    set "SFI0_ALL_MODES=1"
+    shift
+    goto :parse_args
+)
+if /I "%ARG%"=="--sfi0-mode" (
+    set "SFI0_MODE_FILTER=%~2"
+    shift
     shift
     goto :parse_args
 )
@@ -180,6 +202,8 @@ echo Results: "%RESULTS_DIR%"
 echo Adapter: %ADAPTER_ARGS%
 if "%ALL_FORMATS%"=="1" echo Formats: set + optional (all)
 if "%TYPED_32%"=="1" echo Formats: 32-bit typed UAV focus
+if "%SFI0_STRIP%"=="1" echo Formats: SFI0-strip experiment
+if defined SFI0_MODE_FILTER echo SFI0:    mode %SFI0_MODE_FILTER% only
 if "%VERIFY%"=="1" echo Mode:    verify
 
 rem -- Report an in-flight case from a previous run that never finished. -------
@@ -204,7 +228,9 @@ call :run_case "debug_available" "" "off" "debug_available"
 call :run_case "requires_flag_check" "" "off" "requires_flag_check"
 call :read_debug_available
 
+if /I "%FILTER_CASE%"=="sfi0_strip" set "SFI0_STRIP=1"
 if "%TYPED_32%"=="1" goto :typed_32_matrix
+if "%SFI0_STRIP%"=="1" goto :sfi0_matrix
 
 rem -- Controls + SM 6.0 -----------------------------------------------------
 call :both "sm60_wave_pso" ""
@@ -284,6 +310,42 @@ call :both "typed_load" "R32G32B32A32_UINT"
 call :both "typed_load" "R32G32B32A32_SINT"
 goto :summary
 
+rem -- SFI0-strip experiment matrix -------------------------------------------
+rem One process per (format, mode, debug) variant. Default modes baseline,
+rem strip, strip_rehash; --sfi0-all-modes adds zero_rehash/drop_rehash/bad_hash.
+:sfi0_matrix
+call :sfi0_format "R32G32_FLOAT"
+call :sfi0_format "R32G32_UINT"
+call :sfi0_format "R32G32_SINT"
+call :sfi0_format "R32G32B32A32_FLOAT"
+call :sfi0_format "R32G32B32A32_UINT"
+call :sfi0_format "R32G32B32A32_SINT"
+call :sfi0_format "R16G16B16A16_FLOAT"
+call :sfi0_format "R16G16B16A16_UINT"
+call :sfi0_format "R16G16B16A16_SINT"
+call :sfi0_format "R8G8B8A8_UNORM"
+call :sfi0_format "R8G8B8A8_UINT"
+call :sfi0_format "R8G8B8A8_SINT"
+goto :summary
+
+:sfi0_format
+call :sfi0_one "%~1" "baseline"
+call :sfi0_one "%~1" "strip"
+call :sfi0_one "%~1" "strip_rehash"
+if "%SFI0_ALL_MODES%"=="1" (
+    call :sfi0_one "%~1" "zero_rehash"
+    call :sfi0_one "%~1" "drop_rehash"
+    call :sfi0_one "%~1" "bad_hash"
+)
+exit /b 0
+
+:sfi0_one
+rem %1=format %2=mode
+if defined SFI0_MODE_FILTER if /I not "%~2"=="%SFI0_MODE_FILTER%" exit /b 0
+call :run_case "sfi0_strip" "%~1" "off" "sfi0_strip_%~1_%~2_debug_off" "--sfi0-mode %~2"
+call :run_case "sfi0_strip" "%~1" "on" "sfi0_strip_%~1_%~2_debug_on" "--sfi0-mode %~2"
+exit /b 0
+
 :summary
 echo.
 echo Passed: %PASS_COUNT%  Contradicts: %CONTRA_COUNT%  TDR: %TDR_COUNT%  Skipped: %SKIP_COUNT%  Harness: %HARNESS_COUNT%  Crashed: %CRASHED_COUNT%
@@ -308,12 +370,13 @@ call :run_case "%~1" "%~2" "on" "%BOTH_KEY%_debug_on"
 exit /b 0
 
 rem -- Run one case -----------------------------------------------------------
-rem %1=case %2=param %3=debug(off|on) %4=key
+rem %1=case %2=param %3=debug(off|on) %4=key [%5=extra probe args]
 :run_case
 set "CASE_NAME=%~1"
 set "CASE_PARAM=%~2"
 set "CASE_DEBUG=%~3"
 set "KEY=%~4"
+set "CASE_EXTRA=%~5"
 if defined FILTER_CASE if /I not "%CASE_NAME%"=="%FILTER_CASE%" exit /b 0
 if defined FILTER_PARAM if /I not "%CASE_PARAM%"=="%FILTER_PARAM%" exit /b 0
 
@@ -332,7 +395,7 @@ if "%KEY_STATE%"=="1" (
     exit /b 0
 )
 
-set "PROBE_ARGS=--case "%CASE_NAME%" --key "%KEY%" --results "%RESULTS_DIR%" --debug %CASE_DEBUG% %PROBE_D3D12% %ADAPTER_ARGS% %PROBE_EXTRA%"
+set "PROBE_ARGS=--case "%CASE_NAME%" --key "%KEY%" --results "%RESULTS_DIR%" --debug %CASE_DEBUG% %PROBE_D3D12% %ADAPTER_ARGS% %PROBE_EXTRA% %CASE_EXTRA%"
 if not "%CASE_PARAM%"=="" set "PROBE_ARGS=%PROBE_ARGS% --param "%CASE_PARAM%""
 set "CONSOLE_FILE=%CONSOLE_DIR%\%KEY%.out"
 "%PROBE_EXE%" %PROBE_ARGS% > "%CONSOLE_FILE%" 2>&1

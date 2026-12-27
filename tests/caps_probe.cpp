@@ -110,6 +110,19 @@ namespace
         return FormatString("0x%llX", value);
     }
 
+    std::string HexBytes(const BYTE* data, size_t count)
+    {
+        static const char kDigits[] = "0123456789abcdef";
+        std::string out;
+        out.reserve(count * 2);
+        for (size_t i = 0; i < count; ++i)
+        {
+            out += kDigits[(data[i] >> 4) & 0xF];
+            out += kDigits[data[i] & 0xF];
+        }
+        return out;
+    }
+
     std::string SanitizeLine(const std::string& text)
     {
         std::string out = text;
@@ -219,7 +232,15 @@ namespace
         bool verify = false;
         bool retryCrashed = false;
         UINT timeoutMs = 5000;
+        std::wstring sfi0Mode = L"strip";
     };
+
+    bool IsKnownSfi0Mode(const std::wstring& mode)
+    {
+        return EqualsNoCase(mode, L"baseline") || EqualsNoCase(mode, L"strip") ||
+               EqualsNoCase(mode, L"strip_rehash") || EqualsNoCase(mode, L"zero_rehash") ||
+               EqualsNoCase(mode, L"drop_rehash") || EqualsNoCase(mode, L"bad_hash");
+    }
 
     // ------------------------------------------------------------------
     // Dynamic D3D12 / DXGI API
@@ -1252,6 +1273,443 @@ namespace
     }
 
     // ------------------------------------------------------------------
+    // DXBC container helpers (SFI0-strip experiment)
+    // ------------------------------------------------------------------
+
+    struct DxbcChunk
+    {
+        char fourcc[5];
+        UINT offset; // offset of the 8-byte chunk header (FourCC + size)
+        UINT size;   // payload size, excluding the 8-byte header
+    };
+
+    bool ParseDxbcChunks(const BYTE* data, size_t size, std::vector<DxbcChunk>& chunks, std::string& err)
+    {
+        chunks.clear();
+        if (size < 32)
+        {
+            err = "blob smaller than DXBC header";
+            return false;
+        }
+        if (memcmp(data, "DXBC", 4) != 0)
+        {
+            err = "missing DXBC magic";
+            return false;
+        }
+        UINT total = 0;
+        UINT count = 0;
+        memcpy(&total, data + 24, 4);
+        memcpy(&count, data + 28, 4);
+        if (total < 32 || total > size)
+        {
+            err = FormatString("DXBC total size %u inconsistent with blob size %zu", total, size);
+            return false;
+        }
+        if (count > 64 || 32u + 4u * count > total)
+        {
+            err = FormatString("DXBC chunk count %u invalid for total size %u", count, total);
+            return false;
+        }
+        for (UINT i = 0; i < count; ++i)
+        {
+            UINT off = 0;
+            memcpy(&off, data + 32 + 4 * i, 4);
+            if (off < 32 + 4 * count || off + 8 > total)
+            {
+                err = FormatString("DXBC chunk %u offset 0x%X out of range", i, off);
+                return false;
+            }
+            UINT sz = 0;
+            memcpy(&sz, data + off + 4, 4);
+            if (static_cast<UINT64>(off) + 8 + sz > total)
+            {
+                err = FormatString("DXBC chunk %u (offset 0x%X) size %u out of range", i, off, sz);
+                return false;
+            }
+            DxbcChunk c = {};
+            memcpy(c.fourcc, data + off, 4);
+            c.fourcc[4] = '\0';
+            c.offset = off;
+            c.size = sz;
+            chunks.push_back(c);
+        }
+        return true;
+    }
+
+    // Minimal streaming MD5 (RFC 1321) used for the DXBC container checksum.
+    struct Md5
+    {
+        UINT32 state[4];
+        UINT64 byteCount;
+        BYTE buffer[64];
+        UINT buffered;
+
+        static UINT32 RotateLeft(UINT32 x, UINT32 n)
+        {
+            return (x << n) | (x >> (32 - n));
+        }
+
+        void Init()
+        {
+            state[0] = 0x67452301u;
+            state[1] = 0xEFCDAB89u;
+            state[2] = 0x98BADCFEu;
+            state[3] = 0x10325476u;
+            byteCount = 0;
+            buffered = 0;
+        }
+
+        void Transform(const BYTE block[64])
+        {
+            static const UINT32 k[64] =
+            {
+                0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu,
+                0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
+                0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
+                0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
+                0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
+                0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+                0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
+                0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
+                0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
+                0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+                0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u,
+                0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+                0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u,
+                0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+                0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+                0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u
+            };
+            static const UINT32 s[64] =
+            {
+                7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+                5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+                4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+                6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+            };
+            UINT32 m[16];
+            for (int i = 0; i < 16; ++i)
+            {
+                memcpy(&m[i], block + 4 * i, 4);
+            }
+            UINT32 a = state[0], b = state[1], c = state[2], d = state[3];
+            for (UINT i = 0; i < 64; ++i)
+            {
+                UINT32 f = 0;
+                UINT g = 0;
+                if (i < 16)
+                {
+                    f = (b & c) | (~b & d);
+                    g = i;
+                }
+                else if (i < 32)
+                {
+                    f = (d & b) | (~d & c);
+                    g = (5 * i + 1) & 15;
+                }
+                else if (i < 48)
+                {
+                    f = b ^ c ^ d;
+                    g = (3 * i + 5) & 15;
+                }
+                else
+                {
+                    f = c ^ (b | ~d);
+                    g = (7 * i) & 15;
+                }
+                const UINT32 tmp = d;
+                d = c;
+                c = b;
+                b = b + RotateLeft(a + f + k[i] + m[g], s[i]);
+                a = tmp;
+            }
+            state[0] += a;
+            state[1] += b;
+            state[2] += c;
+            state[3] += d;
+        }
+
+        void Update(const void* data, size_t len)
+        {
+            const BYTE* p = static_cast<const BYTE*>(data);
+            byteCount += len;
+            if (buffered > 0)
+            {
+                const size_t take = (64 - buffered) < len ? (64 - buffered) : len;
+                memcpy(buffer + buffered, p, take);
+                buffered += static_cast<UINT>(take);
+                p += take;
+                len -= take;
+                if (buffered == 64)
+                {
+                    Transform(buffer);
+                    buffered = 0;
+                }
+            }
+            while (len >= 64)
+            {
+                Transform(p);
+                p += 64;
+                len -= 64;
+            }
+            if (len > 0)
+            {
+                memcpy(buffer, p, len);
+                buffered = static_cast<UINT>(len);
+            }
+        }
+
+        // The DXBC checksum supplies its own quirky padding to a block boundary,
+        // so this serializes the chaining state without adding MD5's padding.
+        void DigestState(BYTE out[16]) const
+        {
+            for (int i = 0; i < 4; ++i)
+            {
+                out[4 * i + 0] = static_cast<BYTE>(state[i] & 0xFF);
+                out[4 * i + 1] = static_cast<BYTE>((state[i] >> 8) & 0xFF);
+                out[4 * i + 2] = static_cast<BYTE>((state[i] >> 16) & 0xFF);
+                out[4 * i + 3] = static_cast<BYTE>((state[i] >> 24) & 0xFF);
+            }
+        }
+    };
+
+    // DXBC container checksum (same quirky MD5 padding as vkd3d_compute_dxbc_checksum):
+    // hash bytes [20, size) with num_bits = length*8 and num_bits2 = (num_bits >> 2) | 1.
+    void DxbcChecksum(const BYTE* dxbc, size_t size, BYTE out[16])
+    {
+        const size_t payloadOffset = 20;
+        if (size <= payloadOffset)
+        {
+            memset(out, 0, 16);
+            return;
+        }
+        const size_t length = size - payloadOffset;
+        const UINT32 numBits = static_cast<UINT32>(length * 8);
+        const UINT32 numBits2 = (numBits >> 2) | 1u;
+        const size_t leftover = length % 64;
+
+        Md5 md5;
+        md5.Init();
+        md5.Update(dxbc + payloadOffset, length - leftover);
+        const BYTE* rest = dxbc + payloadOffset + length - leftover;
+        if (leftover >= 56)
+        {
+            md5.Update(rest, leftover);
+            BYTE block[64] = {};
+            block[0] = 0x80;
+            md5.Update(block, 64 - leftover);
+            memset(block, 0, sizeof(block));
+            memcpy(block, &numBits, 4);
+            memcpy(block + 60, &numBits2, 4);
+            md5.Update(block, 64);
+        }
+        else
+        {
+            md5.Update(&numBits, 4);
+            if (leftover > 0)
+            {
+                md5.Update(rest, leftover);
+            }
+            const size_t paddingBytes = 64 - leftover - 4;
+            BYTE block[64] = {};
+            block[0] = 0x80;
+            memcpy(block + paddingBytes - 4, &numBits2, 4);
+            md5.Update(block, paddingBytes);
+        }
+        md5.DigestState(out);
+    }
+
+    // Rebuilds the DXBC container without one chunk and recomputes the checksum.
+    bool AssembleDxbcWithoutChunk(const BYTE* data, size_t size, const std::vector<DxbcChunk>& chunks,
+                                  const char* dropFourcc, std::vector<BYTE>& out, std::string& err)
+    {
+        std::vector<const DxbcChunk*> kept;
+        for (const DxbcChunk& c : chunks)
+        {
+            if (_stricmp(c.fourcc, dropFourcc) != 0)
+            {
+                kept.push_back(&c);
+            }
+        }
+        if (kept.empty())
+        {
+            err = "no chunks remain after dropping chunk";
+            return false;
+        }
+        const UINT count = static_cast<UINT>(kept.size());
+        const UINT headerSize = 32u + 4u * count;
+        UINT total = headerSize;
+        std::vector<UINT> offsets;
+        offsets.reserve(count);
+        for (const DxbcChunk* c : kept)
+        {
+            offsets.push_back(total);
+            total += 8u + ((c->size + 3u) & ~3u);
+        }
+        out.assign(total, 0);
+        memcpy(out.data(), "DXBC", 4);
+        memcpy(out.data() + 20, data + 20, 4); // version
+        memcpy(out.data() + 24, &total, 4);
+        memcpy(out.data() + 28, &count, 4);
+        for (UINT i = 0; i < count; ++i)
+        {
+            memcpy(out.data() + 32 + 4 * i, &offsets[i], 4);
+        }
+        for (UINT i = 0; i < count; ++i)
+        {
+            const DxbcChunk* c = kept[i];
+            memcpy(out.data() + offsets[i], data + c->offset, 8 + c->size);
+        }
+        BYTE checksum[16] = {};
+        DxbcChecksum(out.data(), out.size(), checksum);
+        memcpy(out.data() + 4, checksum, 16);
+        return true;
+    }
+
+    struct Sfi0Patch
+    {
+        bool skip = false;
+        std::string skipClass;
+        std::string skipDetail;
+        bool ok = false;
+        std::string err;
+        std::vector<BYTE> bytes;
+        bool sfi0Present = false;
+        UINT sfi0Offset = 0;
+        UINT sfi0Size = 0;
+        UINT flagsOffset = 0;
+        UINT32 origFlags = 0;
+        UINT32 patchedFlags = 0;
+        bool checksumRecomputed = false;
+        bool patchedChecksumValid = false;
+        bool origChecksumValid = false;
+        bool sfi0Dropped = false;
+        std::string origChecksum;
+        std::string patchedChecksum;
+        long long patchByteOffset = -1;
+        long long patchByteCount = 0;
+    };
+
+    Sfi0Patch PrepareSfi0Blob(const BYTE* data, size_t size, const std::string& mode)
+    {
+        Sfi0Patch r;
+        std::vector<DxbcChunk> chunks;
+        std::string err;
+        if (!ParseDxbcChunks(data, size, chunks, err))
+        {
+            r.err = err;
+            return r;
+        }
+
+        r.origChecksum = HexBytes(data + 4, 16);
+        BYTE calcOrig[16] = {};
+        DxbcChecksum(data, size, calcOrig);
+        r.origChecksumValid = memcmp(calcOrig, data + 4, 16) == 0;
+
+        const DxbcChunk* sfi0 = nullptr;
+        for (const DxbcChunk& c : chunks)
+        {
+            if (strcmp(c.fourcc, "SFI0") == 0)
+            {
+                sfi0 = &c;
+                break;
+            }
+        }
+        if (sfi0 == nullptr)
+        {
+            r.skip = true;
+            r.skipClass = "SKIPPED_SFI0_ABSENT";
+            r.skipDetail = "shader blob has no SFI0 chunk";
+            return r;
+        }
+        if (sfi0->size < 8)
+        {
+            r.err = FormatString("SFI0 chunk payload too small: %u", sfi0->size);
+            return r;
+        }
+
+        r.sfi0Present = true;
+        r.sfi0Offset = sfi0->offset;
+        r.sfi0Size = sfi0->size;
+        r.flagsOffset = sfi0->offset + 8;
+        memcpy(&r.origFlags, data + r.flagsOffset, 4);
+        r.patchedFlags = r.origFlags;
+        r.bytes.assign(data, data + size);
+
+        const bool bit800Set = (r.origFlags & 0x800u) != 0;
+        if ((mode == "strip" || mode == "strip_rehash") && !bit800Set)
+        {
+            r.skip = true;
+            r.skipClass = "SKIPPED_SFI0_BIT_ABSENT";
+            r.skipDetail = FormatString("SFI0 flags=%s do not carry 0x800",
+                HexU64(r.origFlags).c_str());
+            return r;
+        }
+
+        if (mode == "baseline")
+        {
+            // unmodified control
+        }
+        else if (mode == "bad_hash")
+        {
+            r.bytes[4] ^= 0xFF;
+            r.patchByteOffset = 4;
+            r.patchByteCount = 1;
+        }
+        else if (mode == "strip" || mode == "strip_rehash")
+        {
+            r.patchedFlags = r.origFlags & ~0x800u;
+            memcpy(r.bytes.data() + r.flagsOffset, &r.patchedFlags, 4);
+            r.patchByteOffset = r.flagsOffset;
+            r.patchByteCount = 4;
+            if (mode == "strip_rehash")
+            {
+                r.checksumRecomputed = true;
+            }
+        }
+        else if (mode == "zero_rehash")
+        {
+            r.patchedFlags = 0;
+            memcpy(r.bytes.data() + r.flagsOffset, &r.patchedFlags, 4);
+            r.patchByteOffset = r.flagsOffset;
+            r.patchByteCount = 4;
+            r.checksumRecomputed = true;
+        }
+        else if (mode == "drop_rehash")
+        {
+            std::vector<BYTE> rebuilt;
+            if (!AssembleDxbcWithoutChunk(data, size, chunks, "SFI0", rebuilt, err))
+            {
+                r.err = err;
+                return r;
+            }
+            r.bytes.swap(rebuilt);
+            r.patchedFlags = 0;
+            r.sfi0Dropped = true;
+            r.checksumRecomputed = true;
+        }
+        else
+        {
+            r.err = "unknown sfi0 mode: " + mode;
+            return r;
+        }
+
+        if (r.checksumRecomputed)
+        {
+            BYTE checksum[16] = {};
+            DxbcChecksum(r.bytes.data(), r.bytes.size(), checksum);
+            memcpy(r.bytes.data() + 4, checksum, 16);
+        }
+
+        BYTE calcPatched[16] = {};
+        DxbcChecksum(r.bytes.data(), r.bytes.size(), calcPatched);
+        r.patchedChecksumValid = memcmp(calcPatched, r.bytes.data() + 4, 16) == 0;
+        r.patchedChecksum = HexBytes(r.bytes.data() + 4, 16);
+        r.ok = true;
+        return r;
+    }
+
+    // ------------------------------------------------------------------
     // Device + debug layer context
     // ------------------------------------------------------------------
 
@@ -1736,6 +2194,25 @@ namespace
         if (classification == "OK_INCORRECT")
         {
             return "CONTRADICTS_REPORT";
+        }
+        return "PASS";
+    }
+
+    // Exploratory experiment: every completed observation is PASS; only TDR,
+    // harness failure and declared skips are reported as such.
+    std::string VerdictFromExperiment(const std::string& classification)
+    {
+        if (classification == "DEVICE_REMOVED" || classification == "TIMEOUT")
+        {
+            return "TDR";
+        }
+        if (classification == "HARNESS_ERROR")
+        {
+            return "HARNESS_ERROR";
+        }
+        if (classification.rfind("SKIPPED_", 0) == 0)
+        {
+            return "SKIP";
         }
         return "PASS";
     }
@@ -2727,6 +3204,279 @@ namespace
     }
 
     // ------------------------------------------------------------------
+    // SFI0-strip experiment (opt-in, self-contained, probe-only)
+    // ------------------------------------------------------------------
+    //
+    // Copies the typed-load shader blob and applies an SFI0 container patch
+    // (see tests/caps_probe_sfi0_design.md), then runs the same typed-load
+    // dispatch. One process per (format, mode, debug) variant. No proxy change.
+    int CaseSfi0Strip(const D3D12Api& api, const Options& opts, ResultLog& log)
+    {
+        const std::string mode = WideToUtf8(opts.sfi0Mode.c_str());
+        log.kv("sfi0_mode", mode);
+
+        const std::wstring formatName = opts.param.empty() ? std::wstring(L"R32G32_FLOAT") : opts.param;
+        const FormatInfo* fi = FindFormat(formatName);
+        if (fi == nullptr)
+        {
+            log.harness("unknown format: " + WideToUtf8(formatName.c_str()));
+            return FinishCase(log);
+        }
+
+        const ShaderBlob* blob = SelectTypedBlob(kTypedLoadBlobs, _countof(kTypedLoadBlobs), *fi);
+        if (blob == nullptr)
+        {
+            log.harness(std::string("no typed-load shader blob for format ") + fi->name);
+            return FinishCase(log);
+        }
+        log.kv("format_name", fi->name);
+        log.kv("format_group", fi->group == 0 ? "baseline" : (fi->group == 1 ? "set" : "optional"));
+        log.kv("shader_blob", blob->name);
+        log.kv("shader_blob_size", static_cast<unsigned long long>(blob->size));
+
+        const Sfi0Patch patch = PrepareSfi0Blob(blob->data, blob->size, mode);
+        log.kvBool("sfi0_present", patch.sfi0Present);
+        log.kv("orig_checksum", patch.origChecksum);
+        log.kvBool("orig_checksum_valid", patch.origChecksumValid);
+        if (patch.skip)
+        {
+            log.set(patch.skipClass, "SKIP", patch.skipDetail);
+            return FinishCase(log);
+        }
+        if (!patch.ok)
+        {
+            log.harness("SFI0 patch failed: " + patch.err);
+            return FinishCase(log);
+        }
+        log.kv("sfi0_offset", static_cast<unsigned long long>(patch.sfi0Offset));
+        log.kv("sfi0_size", static_cast<unsigned long long>(patch.sfi0Size));
+        log.kv("patch_byte_offset", patch.patchByteOffset);
+        log.kv("patch_byte_count", patch.patchByteCount);
+        log.kvHex("orig_sfi0_flags", static_cast<unsigned long long>(patch.origFlags));
+        log.kvHex("patched_sfi0_flags", static_cast<unsigned long long>(patch.patchedFlags));
+        log.kvBool("sfi0_dropped", patch.sfi0Dropped);
+        log.kv("patched_blob_size", static_cast<unsigned long long>(patch.bytes.size()));
+        log.kv("patched_checksum", patch.patchedChecksum);
+        log.kvBool("checksum_recomputed", patch.checksumRecomputed);
+        log.kvBool("patched_checksum_valid", patch.patchedChecksumValid);
+
+        auto finalize = [&](const std::string& cls, const std::string& why) -> int
+        {
+            log.set(cls, VerdictFromExperiment(cls),
+                FormatString("mode=%s format=%s %s", mode.c_str(), fi->name, why.c_str()));
+            return FinishCase(log);
+        };
+
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        ID3D12Device* dev = ctx.device.Get();
+
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = {};
+        fs.Format = fi->format;
+        const HRESULT hrFs = dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs));
+        log.kvHr("hr_format_support", hrFs);
+        log.kvHex("format_support1", static_cast<unsigned long long>(fs.Support1));
+        log.kvHex("format_support2", static_cast<unsigned long long>(fs.Support2));
+        if (FAILED(hrFs))
+        {
+            log.harness("CheckFeatureSupport(FORMAT_SUPPORT) failed: " + HexHr(hrFs));
+            return FinishCase(log);
+        }
+        if ((fs.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) == 0)
+        {
+            log.set("SKIPPED_BUFFER_UNSUPPORTED", "SKIP",
+                std::string("format has no buffer support: ") + fi->name);
+            return FinishCase(log);
+        }
+
+        const UINT elemSize = fi->bytes;
+        const UINT elements = 16;
+        const UINT kBufSize = 256;
+
+        D3D12_DESCRIPTOR_RANGE range = {};
+        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        range.NumDescriptors = 2;
+        range.BaseShaderRegister = 0;
+        range.RegisterSpace = 0;
+        range.OffsetInDescriptorsFromTableStart = 0;
+        D3D12_ROOT_PARAMETER param = {};
+        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        param.DescriptorTable.NumDescriptorRanges = 1;
+        param.DescriptorTable.pDescriptorRanges = &range;
+        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
+        rsDesc.NumParameters = 1;
+        rsDesc.pParameters = &param;
+        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        MarkStep(log, "root_signature");
+        ComPtr<ID3D12RootSignature> rs;
+        std::string serErr;
+        HRESULT hr = CreateRootSignature(api, dev, rsDesc, rs, serErr);
+        log.kvHr("hr_root_signature", hr);
+        if (!serErr.empty()) log.kv("root_signature_error", serErr);
+        if (FAILED(hr))
+        {
+            return finalize(IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG",
+                "root signature failed: " + HexHr(hr));
+        }
+
+        MarkStep(log, "resources");
+        ComPtr<ID3D12Resource> upload;
+        ComPtr<ID3D12Resource> srcBuf;
+        ComPtr<ID3D12Resource> dstBuf;
+        ComPtr<ID3D12Resource> readback;
+        DescriptorHeap heap;
+
+        BYTE sourceBytes[kBufSize] = {};
+        for (UINT i = 0; i < elements; ++i)
+        {
+            EncodeElem(*fi, i, sourceBytes + i * elemSize);
+        }
+        hr = CreateDefaultUavBuffer(dev, kBufSize, dstBuf);
+        if (SUCCEEDED(hr)) hr = CreateReadbackBuffer(dev, kBufSize, readback);
+        if (SUCCEEDED(hr)) hr = CreateUploadBuffer(dev, sourceBytes, kBufSize, upload);
+        if (SUCCEEDED(hr)) hr = CreateDefaultUavBuffer(dev, kBufSize, srcBuf);
+        if (SUCCEEDED(hr)) hr = CreateUavDescriptorHeap(dev, range.NumDescriptors, heap);
+        if (FAILED(hr))
+        {
+            log.harness("resource/heap creation failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        MarkStep(log, "views");
+        CreateBufferUav(dev, heap, 0, srcBuf.Get(), fi->format, elements);
+        CreateBufferUav(dev, heap, 1, dstBuf.Get(), DXGI_FORMAT_R32_UINT, elements * 4);
+        DrainDebugMessages(log, ctx, "views");
+
+        MarkStep(log, "pso");
+        ComPtr<ID3D12PipelineState> pso;
+        hr = CreateComputePso(dev, rs.Get(), patch.bytes.data(), patch.bytes.size(), pso);
+        log.kvHr("hr_pso", hr);
+        DrainDebugMessages(log, ctx, "pso");
+        if (FAILED(hr))
+        {
+            return finalize(IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO",
+                "PSO creation failed: " + HexHr(hr));
+        }
+
+        MarkStep(log, "dispatch");
+        Gpu gpu;
+        hr = CreateGpu(dev, gpu, err);
+        if (FAILED(hr))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        hr = gpu.allocator->Reset();
+        if (SUCCEEDED(hr)) hr = gpu.list->Reset(gpu.allocator.Get(), nullptr);
+        if (SUCCEEDED(hr))
+        {
+            Barrier(gpu.list.Get(), srcBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            gpu.list->CopyBufferRegion(srcBuf.Get(), 0, upload.Get(), 0, kBufSize);
+            Barrier(gpu.list.Get(), srcBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        if (SUCCEEDED(hr))
+        {
+            Barrier(gpu.list.Get(), dstBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            gpu.list->SetComputeRootSignature(rs.Get());
+            gpu.list->SetPipelineState(pso.Get());
+            ID3D12DescriptorHeap* heaps[] = { heap.heap.Get() };
+            gpu.list->SetDescriptorHeaps(1, heaps);
+            gpu.list->SetComputeRootDescriptorTable(0, GpuHandleAt(heap, 0));
+            gpu.list->Dispatch(1, 1, 1);
+            Barrier(gpu.list.Get(), dstBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            gpu.list->CopyBufferRegion(readback.Get(), 0, dstBuf.Get(), 0, kBufSize);
+        }
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            log.kvHr("hr_record", hr);
+            DrainDebugMessages(log, ctx, "dispatch");
+            if (IsDeviceRemovedHr(hr))
+            {
+                return finalize("DEVICE_REMOVED", "record failed, device removed: " + HexHr(hr));
+            }
+            log.harness("command recording failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        const ExecResult exec = ExecuteAndWait(dev, gpu, opts.timeoutMs);
+        log.kv("exec_status", ExecStatusName(exec.status));
+        log.kvHr("hr_exec", exec.hr);
+        log.kvHr("removed_reason", exec.removedReason);
+        DrainDebugMessages(log, ctx, "dispatch");
+        DestroyGpu(gpu);
+
+        if (exec.status == ExecResult::Timeout)
+        {
+            return finalize("TIMEOUT", FormatString("fence wait timed out after %u ms", opts.timeoutMs));
+        }
+        if (exec.status == ExecResult::DeviceRemoved)
+        {
+            return finalize("DEVICE_REMOVED", "device removed: " + HexHr(exec.removedReason));
+        }
+        if (exec.status == ExecResult::Error)
+        {
+            log.harness("execution failed: " + HexHr(exec.hr));
+            return FinishCase(log);
+        }
+
+        BYTE actual[kBufSize] = {};
+        if (!ReadBackBytes(readback.Get(), kBufSize, actual))
+        {
+            log.harness("readback map failed");
+            return FinishCase(log);
+        }
+
+        UINT mismatches = 0;
+        std::string firstMismatch;
+        std::string actualLanes;
+        for (UINT i = 0; i < elements; ++i)
+        {
+            for (UINT c = 0; c < fi->components; ++c)
+            {
+                const UINT lane = i * 4 + c;
+                UINT32 actualBits = 0;
+                memcpy(&actualBits, actual + lane * 4, 4);
+                if (!actualLanes.empty())
+                {
+                    actualLanes += ",";
+                }
+                actualLanes += FormatString("0x%08X", actualBits);
+                std::string why;
+                if (!CompareLoadLane(*fi, i, c, actualBits, why))
+                {
+                    if (mismatches == 0)
+                    {
+                        firstMismatch = why;
+                    }
+                    ++mismatches;
+                }
+            }
+        }
+        log.kv("actual_lanes", actualLanes);
+        log.kv("mismatches", static_cast<unsigned long long>(mismatches));
+        if (mismatches == 0)
+        {
+            return finalize("OK_CORRECT", "typed load values match");
+        }
+        return finalize("OK_INCORRECT", FormatString("%u lane(s) differ; first: %s", mismatches, firstMismatch.c_str()));
+    }
+
+    // ------------------------------------------------------------------
     // UAV slot count case
     // ------------------------------------------------------------------
 
@@ -3201,6 +3951,8 @@ namespace
             "  --timeout-ms <N>     fence wait timeout in ms (default 5000)\n"
             "  --all-formats        allow optional typed-UAV formats\n"
             "  --formats <set|optional|all>\n"
+            "  --sfi0-mode <mode>   sfi0_strip patch mode: baseline|strip|strip_rehash|\n"
+            "                       zero_rehash|drop_rehash|bad_hash (default strip)\n"
             "  --observe | --verify\n"
             "  --retry-crashed\n"
             "  --help\n");
@@ -3291,6 +4043,16 @@ namespace
                 opts.formatsMode = v;
                 if (EqualsNoCase(v, L"all")) opts.allFormats = true;
             }
+            else if (EqualsNoCase(arg, L"--sfi0-mode"))
+            {
+                std::wstring v;
+                if (!nextValue(v) || !IsKnownSfi0Mode(v))
+                {
+                    printf("invalid --sfi0-mode (expected baseline|strip|strip_rehash|zero_rehash|drop_rehash|bad_hash)\n");
+                    return 1;
+                }
+                opts.sfi0Mode = v;
+            }
             else if (EqualsNoCase(arg, L"--observe")) { opts.verify = false; }
             else if (EqualsNoCase(arg, L"--verify")) { opts.verify = true; }
             else if (EqualsNoCase(arg, L"--retry-crashed")) { opts.retryCrashed = true; }
@@ -3358,6 +4120,10 @@ namespace
             {
                 key += L"_" + opts.param;
             }
+            if (EqualsNoCase(opts.caseName, L"sfi0_strip"))
+            {
+                key += L"_" + opts.sfi0Mode;
+            }
             if (hasDebugDimension)
             {
                 key += opts.debug ? L"_debug_on" : L"_debug_off";
@@ -3383,6 +4149,7 @@ namespace
         if (EqualsNoCase(c, L"minprec_min16_shader")) return CaseMinPrec(api, opts, log);
         if (EqualsNoCase(c, L"typed_store")) return CaseTyped(true, api, opts, log);
         if (EqualsNoCase(c, L"typed_load")) return CaseTyped(false, api, opts, log);
+        if (EqualsNoCase(c, L"sfi0_strip")) return CaseSfi0Strip(api, opts, log);
         if (EqualsNoCase(c, L"uav_slots")) return CaseUavSlots(api, opts, log);
         if (EqualsNoCase(c, L"unbounded_uav_range")) return CaseUnboundedRange(api, opts, log);
         if (EqualsNoCase(c, L"tiled_tier_check")) return CaseTiledTierCheck(api, opts, log, 0);

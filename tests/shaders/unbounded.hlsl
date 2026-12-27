@@ -2,8 +2,9 @@
  * Unbounded UAV descriptor range probe (binding tier 3 feature).
  * Compile with fxc (/T cs_5_1 /E main /enable_unbounded_descriptor_tables).
  *
- * outb at u0; unbounded input array at u1. Reads uavs[0] and uavs[1],
- * sums them and writes to outb[i]. Input k, thread i holds (k * 1000 + i).
+ * outb at u0 (root UAV); unbounded input array at u1 (descriptor table, binding tier 3
+ * feature). Reads uavs[0] and uavs[1], sums them and writes to outb[i]. Input k,
+ * thread i holds (k * 1000 + i).
  */
 
 RWBuffer<uint> outb : register(u0);

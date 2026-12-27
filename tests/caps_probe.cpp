@@ -211,6 +211,7 @@ namespace
         bool haveDevice = false;
         bool listAdapters = false;
         bool useProxy = false;
+        std::wstring proxyDir;
         bool debug = false;
         bool gpuValidation = false;
         bool allFormats = false;
@@ -246,7 +247,8 @@ namespace
         std::wstring path;
         if (opts.useProxy)
         {
-            path = ExeDirectory() + L"\\d3d12.dll";
+            const std::wstring dir = opts.proxyDir.empty() ? ExeDirectory() : opts.proxyDir;
+            path = dir + L"\\d3d12.dll";
         }
         else
         {
@@ -3193,6 +3195,7 @@ namespace
             "  --device <0x....>    filter by adapter device id\n"
             "  --list-adapters      print adapters and exit\n"
             "  --d3d12 <system|proxy>  d3d12 module to load (default system)\n"
+            "  --proxy-dir <dir>    with --d3d12 proxy: directory containing proxy d3d12.dll\n"
             "  --debug <off|on>     D3D12 debug layer (default off)\n"
             "  --gpu-validation     enable GPU-based validation (requires --debug on)\n"
             "  --timeout-ms <N>     fence wait timeout in ms (default 5000)\n"
@@ -3247,6 +3250,14 @@ namespace
                     return 1;
                 }
                 opts.useProxy = EqualsNoCase(v, L"proxy");
+            }
+            else if (EqualsNoCase(arg, L"--proxy-dir"))
+            {
+                if (!nextValue(opts.proxyDir) || opts.proxyDir.empty())
+                {
+                    printf("missing value for --proxy-dir\n");
+                    return 1;
+                }
             }
             else if (EqualsNoCase(arg, L"--debug"))
             {

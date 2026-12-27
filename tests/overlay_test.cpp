@@ -1,0 +1,826 @@
+/*
+ * overlay_test.exe - E2 capability overlay tests for the d3d12 proxy.
+ *
+ * Loads a fixture-local proxy d3d12.dll (--proxy-dir) and tests either the mock
+ * fake device (pure logic, MOCK_RETURN_DEVICE=1) or a real adapter (native
+ * d3d12_original.dll in the fixture). Deliberately does not link d3d12.lib.
+ *
+ * Exit codes: 0 = all checks passed, 1 = a check failed, 2 = harness error.
+ */
+
+#include <Windows.h>
+#include <d3d12.h>
+#include <d3d12sdklayers.h>
+#include <d3d12shader.h>
+#include <d3dcommon.h>
+#include <wrl/client.h>
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#include <string>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+namespace
+{
+    const UINT kFormatSupport2TypedLoad = 0x40;
+    const UINT kFormatSupport2TypedStore = 0x80;
+    const size_t kCheckFeatureSupportSlot = 13;
+
+    struct TestContext
+    {
+        HMODULE proxyModule = nullptr;
+        std::wstring proxyDir;
+        bool debug = false;
+        std::wstring testName;
+        int failures = 0;
+    };
+
+    void Print(const wchar_t* fmt, ...)
+    {
+        wchar_t buffer[2048] = {};
+        va_list args;
+        va_start(args, fmt);
+        _vsnwprintf_s(buffer, _countof(buffer), _TRUNCATE, fmt, args);
+        va_end(args);
+        fputws(buffer, stdout);
+    }
+
+    void PrintUtf8(const char* text)
+    {
+        printf("%s", text != nullptr ? text : "");
+    }
+
+    void Check(TestContext& ctx, bool condition, const wchar_t* description)
+    {
+        if (condition)
+        {
+            Print(L"  [ok]   %s\n", description);
+        }
+        else
+        {
+            Print(L"  [FAIL] %s\n", description);
+            ++ctx.failures;
+        }
+    }
+
+    void CheckHr(TestContext& ctx, HRESULT actual, HRESULT expected, const wchar_t* description)
+    {
+        if (actual == expected)
+        {
+            Print(L"  [ok]   %s (0x%08lX)\n", description, static_cast<unsigned long>(actual));
+        }
+        else
+        {
+            Print(L"  [FAIL] %s: expected 0x%08lX got 0x%08lX\n", description,
+                static_cast<unsigned long>(expected), static_cast<unsigned long>(actual));
+            ++ctx.failures;
+        }
+    }
+
+    bool EqualsNoCase(const std::wstring& a, const wchar_t* b)
+    {
+        return _wcsicmp(a.c_str(), b) == 0;
+    }
+
+    std::wstring ExeDirectory()
+    {
+        wchar_t path[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, path, _countof(path));
+        std::wstring s(path);
+        const size_t pos = s.find_last_of(L"\\/");
+        return pos == std::wstring::npos ? std::wstring(L".") : s.substr(0, pos);
+    }
+
+    bool ReadAllBytes(const std::wstring& path, std::string& out)
+    {
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+        {
+            return false;
+        }
+        LARGE_INTEGER size = {};
+        GetFileSizeEx(file, &size);
+        out.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        const BOOL ok = size.QuadPart == 0 || ReadFile(file, &out[0], static_cast<DWORD>(out.size()), &read, nullptr);
+        CloseHandle(file);
+        return ok && read == out.size();
+    }
+
+    bool LogContains(const TestContext& ctx, const char* needle)
+    {
+        std::string log;
+        if (!ReadAllBytes(ctx.proxyDir + L"\\d3d12_proxy.log", log))
+        {
+            return false;
+        }
+        return log.find(needle) != std::string::npos;
+    }
+
+    struct Api
+    {
+        HMODULE module = nullptr;
+        HRESULT(WINAPI* createDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**) = nullptr;
+        HRESULT(WINAPI* getDebugInterface)(REFIID, void**) = nullptr;
+    };
+
+    bool LoadProxy(TestContext& ctx, Api& api)
+    {
+        const std::wstring path = ctx.proxyDir + L"\\d3d12.dll";
+        api.module = LoadLibraryW(path.c_str());
+        if (api.module == nullptr)
+        {
+            Print(L"harness: could not load %s (GetLastError=%lu)\n", path.c_str(), GetLastError());
+            return false;
+        }
+        ctx.proxyModule = api.module;
+        api.createDevice = reinterpret_cast<HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**)>(
+            GetProcAddress(api.module, "D3D12CreateDevice"));
+        api.getDebugInterface = reinterpret_cast<HRESULT(WINAPI*)(REFIID, void**)>(
+            GetProcAddress(api.module, "D3D12GetDebugInterface"));
+        if (api.createDevice == nullptr)
+        {
+            Print(L"harness: D3D12CreateDevice missing from proxy\n");
+            return false;
+        }
+        return true;
+    }
+
+    HRESULT EnableDebugIfRequested(const TestContext& ctx, const Api& api)
+    {
+        if (!ctx.debug)
+        {
+            return S_OK;
+        }
+        if (api.getDebugInterface == nullptr)
+        {
+            return E_NOINTERFACE;
+        }
+        ComPtr<ID3D12Debug> debugController;
+        HRESULT hr = api.getDebugInterface(__uuidof(ID3D12Debug), reinterpret_cast<void**>(debugController.GetAddressOf()));
+        if (FAILED(hr) || debugController == nullptr)
+        {
+            return hr;
+        }
+        debugController->EnableDebugLayer();
+        return S_OK;
+    }
+
+    HRESULT CreateDevice(const TestContext& ctx, const Api& api, D3D_FEATURE_LEVEL level,
+        ComPtr<ID3D12Device>& device)
+    {
+        const HRESULT debugHr = EnableDebugIfRequested(ctx, api);
+        if (FAILED(debugHr))
+        {
+            return debugHr;
+        }
+        return api.createDevice(nullptr, level, __uuidof(ID3D12Device),
+            reinterpret_cast<void**>(device.GetAddressOf()));
+    }
+
+    bool IsSlotInProxyModule(const TestContext& ctx, ID3D12Device* device)
+    {
+        void** vtable = *reinterpret_cast<void***>(device);
+        if (vtable == nullptr)
+        {
+            return false;
+        }
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(vtable[kCheckFeatureSupportSlot]),
+                &module))
+        {
+            return false;
+        }
+        return module == ctx.proxyModule;
+    }
+
+    LONG RefCount(IUnknown* object)
+    {
+        object->AddRef();
+        return static_cast<LONG>(object->Release());
+    }
+
+    bool DebugLayerActive(ID3D12Device* device)
+    {
+        ComPtr<ID3D12InfoQueue> infoQueue;
+        return SUCCEEDED(device->QueryInterface(__uuidof(ID3D12InfoQueue),
+            reinterpret_cast<void**>(infoQueue.GetAddressOf()))) && infoQueue != nullptr;
+    }
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS QueryOptions(ID3D12Device* device, HRESULT* outHr = nullptr)
+    {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
+        const HRESULT hr = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options));
+        if (outHr != nullptr)
+        {
+            *outHr = hr;
+        }
+        return options;
+    }
+
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT QueryFormat(ID3D12Device* device, DXGI_FORMAT format, HRESULT* outHr = nullptr)
+    {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = {};
+        fs.Format = format;
+        const HRESULT hr = device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs));
+        if (outHr != nullptr)
+        {
+            *outHr = hr;
+        }
+        return fs;
+    }
+
+    D3D_FEATURE_LEVEL QueryMaxLevel(ID3D12Device* device, const std::vector<D3D_FEATURE_LEVEL>& requested,
+        HRESULT* outHr = nullptr)
+    {
+        D3D12_FEATURE_DATA_FEATURE_LEVELS levels = {};
+        levels.NumFeatureLevels = static_cast<UINT>(requested.size());
+        levels.pFeatureLevelsRequested = requested.data();
+        const HRESULT hr = device->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS, &levels, sizeof(levels));
+        if (outHr != nullptr)
+        {
+            *outHr = hr;
+        }
+        return levels.MaxSupportedFeatureLevel;
+    }
+
+    const std::vector<D3D_FEATURE_LEVEL> kLevelLadder =
+    {
+        D3D_FEATURE_LEVEL_12_2,
+        D3D_FEATURE_LEVEL_12_1,
+        D3D_FEATURE_LEVEL_12_0,
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+    };
+
+    bool CheckFakeBaselineOptions(TestContext& ctx, const D3D12_FEATURE_DATA_D3D12_OPTIONS& o, const wchar_t* label)
+    {
+        bool ok = true;
+        auto expect = [&](bool cond, const wchar_t* field)
+        {
+            if (!cond)
+            {
+                Print(L"  [FAIL] %s: %s\n", label, field);
+                ++ctx.failures;
+                ok = false;
+            }
+        };
+        expect(o.DoublePrecisionFloatShaderOps == TRUE, L"DoublePrecisionFloatShaderOps unchanged");
+        expect(o.OutputMergerLogicOp == TRUE, L"OutputMergerLogicOp unchanged");
+        expect(o.ResourceBindingTier == D3D12_RESOURCE_BINDING_TIER_2, L"ResourceBindingTier unchanged");
+        expect(o.PSSpecifiedStencilRefSupported == FALSE, L"PSSpecifiedStencilRefSupported unchanged");
+        expect(o.ROVsSupported == FALSE, L"ROVsSupported unchanged");
+        expect(o.ConservativeRasterizationTier == D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED,
+            L"ConservativeRasterizationTier unchanged");
+        expect(o.MaxGPUVirtualAddressBitsPerResource == 40, L"MaxGPUVirtualAddressBitsPerResource unchanged");
+        expect(o.StandardSwizzle64KBSupported == FALSE, L"StandardSwizzle64KBSupported unchanged");
+        expect(o.CrossNodeSharingTier == D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED, L"CrossNodeSharingTier unchanged");
+        expect(o.CrossAdapterRowMajorTextureSupported == FALSE, L"CrossAdapterRowMajorTextureSupported unchanged");
+        expect(o.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation == FALSE,
+            L"VPAndRTArrayIndex unchanged");
+        expect(o.ResourceHeapTier == D3D12_RESOURCE_HEAP_TIER_1, L"ResourceHeapTier unchanged");
+        if (ok)
+        {
+            Print(L"  [ok]   %s: unrelated OPTIONS fields unchanged\n", label);
+        }
+        return ok;
+    }
+
+    /*--------------------------------------------------------------- pure logic*/
+
+    int TestTransparent(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"fake device created");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, !IsSlotInProxyModule(ctx, device.Get()), L"CheckFeatureSupport vtable slot is not hooked");
+        Check(ctx, !LogContains(ctx, "Caps overlay: CheckFeatureSupport hook installed"),
+            L"proxy log has no hook-installed line");
+
+        HRESULT hr = S_OK;
+        const D3D12_FEATURE_DATA_D3D12_OPTIONS options = QueryOptions(device.Get(), &hr);
+        CheckHr(ctx, hr, S_OK, L"OPTIONS query succeeds");
+        CheckFakeBaselineOptions(ctx, options, L"transparent");
+        Check(ctx, options.MinPrecisionSupport == D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT,
+            L"MinPrecisionSupport passthrough (16bit)");
+        Check(ctx, options.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_1,
+            L"TiledResourcesTier passthrough (1)");
+        Check(ctx, options.TypedUAVLoadAdditionalFormats == FALSE,
+            L"TypedUAVLoadAdditionalFormats passthrough (false)");
+
+        Check(ctx, QueryMaxLevel(device.Get(), kLevelLadder, &hr) == D3D_FEATURE_LEVEL_11_0 && hr == S_OK,
+            L"FEATURE_LEVELS passthrough (11_0)");
+
+        const D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = QueryFormat(device.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT, &hr);
+        Check(ctx, hr == S_OK && fs.Support1 == D3D12_FORMAT_SUPPORT1_BUFFER,
+            L"FORMAT_SUPPORT Support1 passthrough");
+        Check(ctx, fs.Support2 == D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE,
+            L"FORMAT_SUPPORT Support2 passthrough (store only)");
+
+        unsigned char unknownBuffer[8];
+        memset(unknownBuffer, 0xCC, sizeof(unknownBuffer));
+        hr = device->CheckFeatureSupport(static_cast<D3D12_FEATURE>(9999), unknownBuffer, sizeof(unknownBuffer));
+        bool untouched = true;
+        for (unsigned char b : unknownBuffer)
+        {
+            untouched = untouched && b == 0xCC;
+        }
+        CheckHr(ctx, hr, E_NOTIMPL, L"unknown feature passthrough HRESULT");
+        Check(ctx, untouched, L"unknown feature leaves buffer untouched");
+
+        unsigned char smallBuffer[sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS) + 8];
+        memset(smallBuffer, 0x5A, sizeof(smallBuffer));
+        hr = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, smallBuffer, 4);
+        bool smallUntouched = true;
+        for (unsigned char b : smallBuffer)
+        {
+            smallUntouched = smallUntouched && b == 0x5A;
+        }
+        CheckHr(ctx, hr, E_INVALIDARG, L"short DataSize passthrough HRESULT");
+        Check(ctx, smallUntouched, L"short DataSize leaves bytes untouched");
+        hr = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, nullptr, sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS));
+        CheckHr(ctx, hr, E_INVALIDARG, L"null data passthrough HRESULT");
+
+        ComPtr<ID3D12Device> qiDevice;
+        const LONG beforeQi = RefCount(device.Get());
+        hr = device->QueryInterface(__uuidof(ID3D12Device), reinterpret_cast<void**>(qiDevice.GetAddressOf()));
+        Check(ctx, SUCCEEDED(hr) && qiDevice.Get() == device.Get(), L"QI ID3D12Device returns same pointer");
+        if (qiDevice != nullptr)
+        {
+            qiDevice.Reset();
+            Check(ctx, RefCount(device.Get()) == beforeQi, L"QI/release refcount balanced");
+        }
+        return 0;
+    }
+
+    int TestMergeOptions(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"fake device created");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, IsSlotInProxyModule(ctx, device.Get()), L"CheckFeatureSupport vtable slot hooked");
+
+        HRESULT hr = S_OK;
+        const D3D12_FEATURE_DATA_D3D12_OPTIONS o = QueryOptions(device.Get(), &hr);
+        CheckHr(ctx, hr, S_OK, L"OPTIONS query succeeds");
+        CheckFakeBaselineOptions(ctx, o, L"merge");
+        Check(ctx, o.TypedUAVLoadAdditionalFormats == TRUE, L"TypedUAVLoadAdditionalFormats overridden true");
+        Check(ctx, o.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_2, L"TiledResourcesTier overridden 2");
+        Check(ctx, o.MinPrecisionSupport == D3D12_SHADER_MIN_PRECISION_SUPPORT_10_BIT,
+            L"MinPrecisionSupport overridden 10bit");
+
+        Check(ctx, QueryMaxLevel(device.Get(), kLevelLadder, &hr) == D3D_FEATURE_LEVEL_12_0 && hr == S_OK,
+            L"FEATURE_LEVELS reports 12_0");
+        const std::vector<D3D_FEATURE_LEVEL> lower = { D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        Check(ctx, QueryMaxLevel(device.Get(), lower, &hr) == D3D_FEATURE_LEVEL_11_1 && hr == S_OK,
+            L"FEATURE_LEVELS clamps to highest requested <= override");
+
+        struct FormatExpect { DXGI_FORMAT format; bool expectLoad; };
+        const FormatExpect formatExpects[] =
+        {
+            { DXGI_FORMAT_R32G32B32A32_FLOAT, true },
+            { DXGI_FORMAT_R16G16B16A16_UINT, true },
+            { DXGI_FORMAT_R8G8B8A8_UNORM, true },
+            { DXGI_FORMAT_R16_FLOAT, true },
+            { DXGI_FORMAT_R8_SINT, true },
+            { DXGI_FORMAT_R32G32_FLOAT, false },
+            { DXGI_FORMAT_R32_FLOAT, false },
+        };
+        for (const FormatExpect& fe : formatExpects)
+        {
+            const D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = QueryFormat(device.Get(), fe.format, &hr);
+            const bool hasLoad = (fs.Support2 & kFormatSupport2TypedLoad) != 0;
+            Check(ctx, hr == S_OK && (fs.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) != 0 && hasLoad == fe.expectLoad,
+                fe.expectLoad ? L"set format gains UAV_TYPED_LOAD" : L"format outside default set unchanged");
+        }
+
+        unsigned char smallOptions[sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS) + 8];
+        memset(smallOptions, 0x6B, sizeof(smallOptions));
+        hr = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, smallOptions, 4);
+        bool smallOptionsUntouched = true;
+        for (unsigned char b : smallOptions)
+        {
+            smallOptionsUntouched = smallOptionsUntouched && b == 0x6B;
+        }
+        CheckHr(ctx, hr, E_INVALIDARG, L"short OPTIONS DataSize not overridden");
+        Check(ctx, smallOptionsUntouched, L"short OPTIONS buffer untouched");
+
+        unsigned char smallFormat[sizeof(D3D12_FEATURE_DATA_FORMAT_SUPPORT) + 8];
+        memset(smallFormat, 0x7C, sizeof(smallFormat));
+        reinterpret_cast<D3D12_FEATURE_DATA_FORMAT_SUPPORT*>(smallFormat)->Format = DXGI_FORMAT_R16_FLOAT;
+        hr = device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, smallFormat, 4);
+        bool smallFormatUntouched =
+            reinterpret_cast<D3D12_FEATURE_DATA_FORMAT_SUPPORT*>(smallFormat)->Format == DXGI_FORMAT_R16_FLOAT;
+        for (size_t i = sizeof(DXGI_FORMAT); i < sizeof(smallFormat); ++i)
+        {
+            smallFormatUntouched = smallFormatUntouched && smallFormat[i] == 0x7C;
+        }
+        CheckHr(ctx, hr, E_INVALIDARG, L"short FORMAT_SUPPORT DataSize not overridden");
+        Check(ctx, smallFormatUntouched, L"short FORMAT_SUPPORT buffer untouched");
+
+        unsigned char unknown[8];
+        memset(unknown, 0xA5, sizeof(unknown));
+        hr = device->CheckFeatureSupport(static_cast<D3D12_FEATURE>(9999), unknown, sizeof(unknown));
+        bool unknownUntouched = true;
+        for (unsigned char b : unknown)
+        {
+            unknownUntouched = unknownUntouched && b == 0xA5;
+        }
+        CheckHr(ctx, hr, E_NOTIMPL, L"unknown feature passthrough with override active");
+        Check(ctx, unknownUntouched, L"unknown feature buffer untouched with override active");
+
+        Check(ctx, LogContains(ctx, "[caps_trace] CheckFeatureSupport(FEATURE_LEVELS"), L"caps_trace logs FEATURE_LEVELS");
+        Check(ctx, LogContains(ctx, "[caps_trace] CheckFeatureSupport(D3D12_OPTIONS"), L"caps_trace logs D3D12_OPTIONS");
+        Check(ctx, LogContains(ctx, "[caps_trace] CheckFeatureSupport(FORMAT_SUPPORT"), L"caps_trace logs FORMAT_SUPPORT");
+        Check(ctx, LogContains(ctx, "[caps_trace] CheckFeatureSupport(feature=9999(UNKNOWN))"),
+            L"caps_trace logs unknown feature");
+        Check(ctx, LogContains(ctx, "support2_before=0x80"), L"caps_trace logs before/after Support2");
+        Check(ctx, LogContains(ctx, "applied=1"), L"caps_trace reports applied override");
+        return 0;
+    }
+
+    int TestFormatsList(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"fake device created");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        HRESULT hr = S_OK;
+        const D3D12_FEATURE_DATA_D3D12_OPTIONS o = QueryOptions(device.Get(), &hr);
+        Check(ctx, hr == S_OK && o.TypedUAVLoadAdditionalFormats == TRUE, L"master typed UAV flag true");
+        CheckFakeBaselineOptions(ctx, o, L"formats");
+
+        struct Case { DXGI_FORMAT format; bool expectBuffer; bool expectLoad; const wchar_t* label; };
+        const Case cases[] =
+        {
+            { DXGI_FORMAT_R32G32_FLOAT, true, true, L"explicit R32G32_FLOAT listed" },
+            { DXGI_FORMAT_R32G32B32A32_FLOAT, true, true, L"listed with DXGI_FORMAT_ prefix" },
+            { DXGI_FORMAT_R16_FLOAT, true, true, L"explicit R16_FLOAT listed" },
+            { DXGI_FORMAT_R32G32_UINT, true, true, L"numeric format token 17 listed" },
+            { DXGI_FORMAT_R8G8B8A8_UNORM, true, false, L"unlisted set format not coupled (explicit list replaces set)" },
+            { DXGI_FORMAT_R32G32B32A32_UINT, true, false, L"unlisted set format stays plain" },
+            { DXGI_FORMAT_A8_UNORM, false, false, L"listed no-buffer format not spoofed" },
+        };
+        for (const Case& c : cases)
+        {
+            const D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = QueryFormat(device.Get(), c.format, &hr);
+            const bool hasBuffer = (fs.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) != 0;
+            const bool hasLoad = (fs.Support2 & kFormatSupport2TypedLoad) != 0;
+            Check(ctx, hr == S_OK && hasBuffer == c.expectBuffer && hasLoad == c.expectLoad, c.label);
+        }
+        return 0;
+    }
+
+    int TestFeatureLevel(TestContext& ctx, const Api& api)
+    {
+        HRESULT hr = api.createDevice(nullptr, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), nullptr);
+        CheckHr(ctx, hr, S_FALSE, L"capability probe at override max (12_0) succeeds (S_FALSE)");
+        hr = api.createDevice(nullptr, D3D_FEATURE_LEVEL_12_1, __uuidof(ID3D12Device), nullptr);
+        CheckHr(ctx, hr, DXGI_ERROR_UNSUPPORTED, L"capability probe above override (12_1) rejected");
+
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_12_0, device), S_OK, L"create at override max accepted");
+        if (device != nullptr)
+        {
+            hr = api.createDevice(nullptr, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), nullptr);
+            CheckHr(ctx, hr, S_FALSE, L"probe at max");
+            Check(ctx, QueryMaxLevel(device.Get(), kLevelLadder) == D3D_FEATURE_LEVEL_12_0,
+                L"CheckFeatureSupport(FEATURE_LEVELS) reports override max");
+        }
+        ComPtr<ID3D12Device> above;
+        hr = CreateDevice(ctx, api, D3D_FEATURE_LEVEL_12_1, above);
+        CheckHr(ctx, hr, DXGI_ERROR_UNSUPPORTED, L"create above override rejected");
+        Check(ctx, above == nullptr, L"above-override create returns null device");
+        return 0;
+    }
+
+    int TestConfigWarnings(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"fake device created");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, LogContains(ctx, "Proxy caps config:"), L"config summary logged");
+        Check(ctx, LogContains(ctx, "Invalid OverrideFeatureLevel"), L"warn invalid feature level");
+        Check(ctx, LogContains(ctx, "Invalid OverrideTypedUavLoad"), L"warn invalid typed UAV flag");
+        Check(ctx, LogContains(ctx, "Invalid OverrideTiledResourcesTier"), L"warn invalid tiled tier");
+        Check(ctx, LogContains(ctx, "Invalid OverrideMinPrecision"), L"warn invalid min precision");
+        Check(ctx, LogContains(ctx, "Invalid CapsTrace"), L"warn invalid CapsTrace");
+        Check(ctx, LogContains(ctx, "OverrideTypedUavLoadFormats is set but OverrideTypedUavLoad is not 1"),
+            L"warn inconsistent formats-without-master");
+
+        HRESULT hr = S_OK;
+        const D3D12_FEATURE_DATA_D3D12_OPTIONS o = QueryOptions(device.Get(), &hr);
+        CheckFakeBaselineOptions(ctx, o, L"bad config");
+        Check(ctx, o.TypedUAVLoadAdditionalFormats == FALSE, L"bad master value ignored (false passthrough)");
+        Check(ctx, o.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_1, L"bad tiled value ignored");
+        Check(ctx, o.MinPrecisionSupport == D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT, L"bad minprec ignored");
+        Check(ctx, QueryMaxLevel(device.Get(), kLevelLadder, &hr) == D3D_FEATURE_LEVEL_11_0,
+            L"bad feature level ignored");
+
+        const D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = QueryFormat(device.Get(), DXGI_FORMAT_R16_FLOAT, &hr);
+        Check(ctx, hr == S_OK && (fs.Support2 & kFormatSupport2TypedLoad) != 0,
+            L"valid format list entry still applied despite warning");
+        Check(ctx, !LogContains(ctx, "[caps_trace]"), L"invalid CapsTrace value leaves tracing disabled");
+        return 0;
+    }
+
+    /*------------------------------------------------------------------ real GPU*/
+
+    int TestRealTransparent(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"real device created via proxy");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, !IsSlotInProxyModule(ctx, device.Get()), L"unconfigured proxy leaves vtable slot unhooked");
+        Check(ctx, !LogContains(ctx, "Caps overlay: CheckFeatureSupport hook installed"),
+            L"unconfigured proxy logs no hook installation");
+        HRESULT hr = S_OK;
+        const D3D12_FEATURE_DATA_D3D12_OPTIONS o = QueryOptions(device.Get(), &hr);
+        CheckHr(ctx, hr, S_OK, L"OPTIONS query succeeds through proxy");
+        Print(L"  [info] reported: typed_uav=%d tiled=%u minprec=%u\n",
+            o.TypedUAVLoadAdditionalFormats ? 1 : 0,
+            static_cast<unsigned>(o.TiledResourcesTier),
+            static_cast<unsigned>(o.MinPrecisionSupport));
+        Check(ctx, QueryMaxLevel(device.Get(), kLevelLadder, &hr) != static_cast<D3D_FEATURE_LEVEL>(0) && hr == S_OK,
+            L"FEATURE_LEVELS query succeeds through proxy");
+
+        ComPtr<ID3D12Device> qi;
+        const LONG beforeQi = RefCount(device.Get());
+        hr = device->QueryInterface(__uuidof(ID3D12Device), reinterpret_cast<void**>(qi.GetAddressOf()));
+        Check(ctx, SUCCEEDED(hr) && qi.Get() == device.Get(), L"QI returns same device pointer");
+        if (qi != nullptr)
+        {
+            qi.Reset();
+            Check(ctx, RefCount(device.Get()) == beforeQi, L"refcount balanced across QI/release");
+        }
+        Check(ctx, DebugLayerActive(device.Get()) == ctx.debug,
+            ctx.debug ? L"debug layer active (as requested)" : L"debug layer off (as requested)");
+        return 0;
+    }
+
+    bool CheckChildGetDevice(TestContext& ctx, IUnknown* child, ID3D12Device* device, const wchar_t* label)
+    {
+        const LONG before = RefCount(device);
+        IUnknown* got = nullptr;
+        /* All device children expose ID3D12DeviceChild::GetDevice. */
+        ComPtr<ID3D12DeviceChild> deviceChild;
+        if (FAILED(child->QueryInterface(__uuidof(ID3D12DeviceChild),
+                reinterpret_cast<void**>(deviceChild.GetAddressOf()))) || deviceChild == nullptr)
+        {
+            Print(L"  [FAIL] %s: QI ID3D12DeviceChild failed\n", label);
+            ++ctx.failures;
+            return false;
+        }
+        deviceChild->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&got));
+        const LONG after = RefCount(device);
+        const LONG delta = after - before;
+        bool ok = got == static_cast<IUnknown*>(device);
+        if (!ok)
+        {
+            Print(L"  [FAIL] %s: GetDevice returned %p, expected %p\n", label, got, device);
+            ++ctx.failures;
+        }
+        if (delta == 1 && got != nullptr)
+        {
+            static_cast<IUnknown*>(got)->Release();
+        }
+        else if (delta == 0)
+        {
+            /*Non-AddRef GetDevice would be unusual; do not release borrowed pointer.*/
+        }
+        else
+        {
+            Print(L"  [FAIL] %s: GetDevice refcount delta %ld (expected 1)\n", label, delta);
+            ++ctx.failures;
+            ok = false;
+        }
+        if (delta == 1)
+        {
+            const LONG finalCount = RefCount(device);
+            if (finalCount != before)
+            {
+                Print(L"  [FAIL] %s: refcount after GetDevice release %ld, expected %ld\n", label, finalCount, before);
+                ++ctx.failures;
+                ok = false;
+            }
+        }
+        if (ok && delta == 1)
+        {
+            Print(L"  [ok]   %s: GetDevice returns same device, +1 ref balanced\n", label);
+        }
+        return ok;
+    }
+
+    int TestRealCom(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"real device created via proxy");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, IsSlotInProxyModule(ctx, device.Get()), L"CheckFeatureSupport vtable slot hooked");
+        Check(ctx, DebugLayerActive(device.Get()) == ctx.debug,
+            ctx.debug ? L"debug layer active (as requested)" : L"debug layer off (as requested)");
+
+        const LONG initialCount = RefCount(device.Get());
+        ComPtr<ID3D12Device> qi;
+        HRESULT hr = device->QueryInterface(__uuidof(ID3D12Device), reinterpret_cast<void**>(qi.GetAddressOf()));
+        Check(ctx, SUCCEEDED(hr) && qi.Get() == device.Get(), L"QI ID3D12Device identity preserved");
+        qi.Reset();
+        Check(ctx, RefCount(device.Get()) == initialCount, L"QI/release does not leak device");
+
+        D3D12_COMMAND_QUEUE_DESC queueDesc = {};
+        queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        queueDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        queueDesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+        queueDesc.NodeMask = 0;
+        ComPtr<ID3D12CommandQueue> queue;
+        hr = device->CreateCommandQueue(&queueDesc, __uuidof(ID3D12CommandQueue),
+            reinterpret_cast<void**>(queue.GetAddressOf()));
+        CheckHr(ctx, hr, S_OK, L"CreateCommandQueue through proxy");
+        if (queue == nullptr)
+        {
+            return 0;
+        }
+
+        ComPtr<ID3D12CommandAllocator> allocator;
+        hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+            reinterpret_cast<void**>(allocator.GetAddressOf()));
+        CheckHr(ctx, hr, S_OK, L"CreateCommandAllocator through proxy");
+
+        ComPtr<ID3D12GraphicsCommandList> commandList;
+        if (allocator != nullptr)
+        {
+            hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+                __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(commandList.GetAddressOf()));
+            CheckHr(ctx, hr, S_OK, L"CreateCommandList through proxy");
+            if (SUCCEEDED(hr) && commandList != nullptr)
+            {
+                commandList->Close();
+            }
+        }
+
+        CheckChildGetDevice(ctx, queue.Get(), device.Get(), L"command queue GetDevice");
+        if (allocator != nullptr)
+        {
+            CheckChildGetDevice(ctx, allocator.Get(), device.Get(), L"command allocator GetDevice");
+        }
+        if (commandList != nullptr)
+        {
+            CheckChildGetDevice(ctx, commandList.Get(), device.Get(), L"command list GetDevice");
+        }
+
+        commandList.Reset();
+        allocator.Reset();
+        queue.Reset();
+        const LONG finalCount = RefCount(device.Get());
+        Check(ctx, finalCount == initialCount,
+            L"device refcount returns to initial after children released (no leak vector)");
+        if (finalCount != initialCount)
+        {
+            Print(L"  [info] initial refcount=%ld final=%ld\n", initialCount, finalCount);
+        }
+        return 0;
+    }
+
+    int TestRealOverrides(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"real device created via proxy");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, IsSlotInProxyModule(ctx, device.Get()), L"CheckFeatureSupport vtable slot hooked");
+        Check(ctx, DebugLayerActive(device.Get()) == ctx.debug,
+            ctx.debug ? L"debug layer active (as requested)" : L"debug layer off (as requested)");
+
+        HRESULT hr = S_OK;
+        Check(ctx, QueryMaxLevel(device.Get(), kLevelLadder, &hr) == D3D_FEATURE_LEVEL_12_0 && hr == S_OK,
+            L"FEATURE_LEVELS reports override 12_0");
+
+        const D3D12_FEATURE_DATA_D3D12_OPTIONS o = QueryOptions(device.Get(), &hr);
+        CheckHr(ctx, hr, S_OK, L"OPTIONS query succeeds");
+        Check(ctx, o.TypedUAVLoadAdditionalFormats == TRUE, L"TypedUAVLoadAdditionalFormats overridden true");
+        Check(ctx, o.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_2, L"TiledResourcesTier overridden 2");
+        Check(ctx, o.MinPrecisionSupport == D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT,
+            L"MinPrecisionSupport overridden 16bit");
+
+        const DXGI_FORMAT setFormats[] =
+        {
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_UINT,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R16_FLOAT,
+            DXGI_FORMAT_R8_SINT,
+        };
+        for (const DXGI_FORMAT format : setFormats)
+        {
+            const D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = QueryFormat(device.Get(), format, &hr);
+            Check(ctx, hr == S_OK &&
+                    (fs.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) != 0 &&
+                    (fs.Support2 & kFormatSupport2TypedLoad) != 0,
+                L"set format reports UAV_TYPED_LOAD under override");
+        }
+
+        hr = api.createDevice(nullptr, D3D_FEATURE_LEVEL_12_1, __uuidof(ID3D12Device), nullptr);
+        CheckHr(ctx, hr, DXGI_ERROR_UNSUPPORTED, L"capability probe above override rejected");
+        hr = api.createDevice(nullptr, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), nullptr);
+        CheckHr(ctx, hr, S_FALSE, L"capability probe at override max accepted");
+        return 0;
+    }
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    TestContext ctx;
+    ctx.proxyDir = ExeDirectory();
+    for (int i = 1; i < argc; ++i)
+    {
+        const std::wstring arg = argv[i];
+        if (_wcsicmp(arg.c_str(), L"--proxy-dir") == 0 && i + 1 < argc)
+        {
+            ctx.proxyDir = argv[++i];
+        }
+        else if (_wcsicmp(arg.c_str(), L"--test") == 0 && i + 1 < argc)
+        {
+            ctx.testName = argv[++i];
+        }
+        else if (_wcsicmp(arg.c_str(), L"--debug") == 0 && i + 1 < argc)
+        {
+            const std::wstring v = argv[++i];
+            ctx.debug = EqualsNoCase(v, L"on");
+        }
+        else
+        {
+            fwprintf(stderr, L"usage: overlay_test --proxy-dir <dir> --test <name> [--debug off|on]\n");
+            return 2;
+        }
+    }
+    if (ctx.testName.empty())
+    {
+        fwprintf(stderr, L"--test is required\n");
+        return 2;
+    }
+
+    Api api;
+    if (!LoadProxy(ctx, api))
+    {
+        return 2;
+    }
+
+    Print(L"overlay_test: test=%s debug=%s proxy=%s\n", ctx.testName.c_str(),
+        ctx.debug ? L"on" : L"off", ctx.proxyDir.c_str());
+
+    int result = 0;
+    if (ctx.testName == L"transparent" || ctx.testName == L"data_size_unknown") result = TestTransparent(ctx, api);
+    else if (ctx.testName == L"merge_options" || ctx.testName == L"caps_trace") result = TestMergeOptions(ctx, api);
+    else if (ctx.testName == L"formats_list") result = TestFormatsList(ctx, api);
+    else if (ctx.testName == L"feature_level") result = TestFeatureLevel(ctx, api);
+    else if (ctx.testName == L"config_warnings") result = TestConfigWarnings(ctx, api);
+    else if (ctx.testName == L"real_transparent") result = TestRealTransparent(ctx, api);
+    else if (ctx.testName == L"real_com" || ctx.testName == L"real_getdevice") result = TestRealCom(ctx, api);
+    else if (ctx.testName == L"real_overrides") result = TestRealOverrides(ctx, api);
+    else
+    {
+        fwprintf(stderr, L"unknown test: %s\n", ctx.testName.c_str());
+        return 2;
+    }
+
+    if (result == 2)
+    {
+        Print(L"HARNESS_ERROR\n");
+        return 2;
+    }
+    if (ctx.failures != 0)
+    {
+        Print(L"FAILED: %d check(s) failed\n", ctx.failures);
+        return 1;
+    }
+    Print(L"PASSED\n");
+    return 0;
+}

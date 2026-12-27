@@ -10,7 +10,9 @@ rem   --device <0x....>  adapter device id filter
 rem   --case <name>      run only this case (e.g. --case typed_load)
 rem   --param <value>    with --case, run only this parameter (e.g. --param R16_FLOAT)
 rem   --d3d12 <mode>     system (default) | proxy (fixture-local d3d12.dll)
+rem   --proxy-dir <dir>  with --d3d12 proxy: directory containing the proxy d3d12.dll
 rem   --all-formats      also schedule the individually-optional typed UAV formats
+rem   --typed-32         focused 32-bit typed UAV format matrix only
 rem   --gpu-validation   enable GPU-based validation (requires debug layer)
 rem   --results <dir>    results root (default <bin-dir>\..\..\caps_results)
 rem   --verify           exit non-zero on CONTRADICTS_REPORT / TDR as well
@@ -29,9 +31,11 @@ set "D3D12_PROXY_DISABLE_PIX=1"
 set "SCRIPT_DIR=%~dp0"
 set "BIN_DIR="
 set "D3D12_MODE=system"
+set "PROXY_DIR_ARG="
 set "ADAPTER_ARGS=--adapter auto"
 set "RESULTS_DIR="
 set "ALL_FORMATS=0"
+set "TYPED_32=0"
 set "GPU_VALIDATION=0"
 set "VERIFY=0"
 set "RETRY_CRASHED=0"
@@ -84,8 +88,19 @@ if /I "%ARG%"=="--d3d12" (
     shift
     goto :parse_args
 )
+if /I "%ARG%"=="--proxy-dir" (
+    set "PROXY_DIR_ARG=--proxy-dir "%~2""
+    shift
+    shift
+    goto :parse_args
+)
 if /I "%ARG%"=="--all-formats" (
     set "ALL_FORMATS=1"
+    shift
+    goto :parse_args
+)
+if /I "%ARG%"=="--typed-32" (
+    set "TYPED_32=1"
     shift
     goto :parse_args
 )
@@ -128,7 +143,7 @@ if not exist "%PROBE_EXE%" (
 )
 
 if "%DO_LIST%"=="1" (
-    "%PROBE_EXE%" --list-adapters %ADAPTER_ARGS%
+    "%PROBE_EXE%" --list-adapters --d3d12 %D3D12_MODE% %PROXY_DIR_ARG% %ADAPTER_ARGS%
     exit /b %ERRORLEVEL%
 )
 
@@ -149,7 +164,7 @@ if not exist "%RESULTS_DIR%\" (
 set "PROBE_EXTRA="
 if "%GPU_VALIDATION%"=="1" set "PROBE_EXTRA=%PROBE_EXTRA% --gpu-validation"
 if "%ALL_FORMATS%"=="1" set "PROBE_EXTRA=%PROBE_EXTRA% --all-formats"
-set "PROBE_D3D12=--d3d12 %D3D12_MODE%"
+set "PROBE_D3D12=--d3d12 %D3D12_MODE% %PROXY_DIR_ARG%"
 
 set /a PASS_COUNT=0
 set /a CONTRA_COUNT=0
@@ -164,6 +179,7 @@ echo Probe:   "%PROBE_EXE%"
 echo Results: "%RESULTS_DIR%"
 echo Adapter: %ADAPTER_ARGS%
 if "%ALL_FORMATS%"=="1" echo Formats: set + optional (all)
+if "%TYPED_32%"=="1" echo Formats: 32-bit typed UAV focus
 if "%VERIFY%"=="1" echo Mode:    verify
 
 rem -- Report an in-flight case from a previous run that never finished. -------
@@ -187,6 +203,8 @@ call :run_case "level_above_max_rejected" "" "off" "level_above_max_rejected"
 call :run_case "debug_available" "" "off" "debug_available"
 call :run_case "requires_flag_check" "" "off" "requires_flag_check"
 call :read_debug_available
+
+if "%TYPED_32%"=="1" goto :typed_32_matrix
 
 rem -- Controls + SM 6.0 -----------------------------------------------------
 call :both "sm60_wave_pso" ""
@@ -251,7 +269,22 @@ call :both "unbounded_uav_range" ""
 
 rem -- Report-only ------------------------------------------------------------
 call :run_case "tiled_tier_check" "" "off" "tiled_tier_check_debug_off"
+goto :summary
 
+rem -- Focused 32-bit typed UAV format matrix (--typed-32) --------------------
+:typed_32_matrix
+call :both "typed_load" "R32_FLOAT"
+call :both "typed_load" "R32_UINT"
+call :both "typed_load" "R32_SINT"
+call :both "typed_load" "R32G32_FLOAT"
+call :both "typed_load" "R32G32_UINT"
+call :both "typed_load" "R32G32_SINT"
+call :both "typed_load" "R32G32B32A32_FLOAT"
+call :both "typed_load" "R32G32B32A32_UINT"
+call :both "typed_load" "R32G32B32A32_SINT"
+goto :summary
+
+:summary
 echo.
 echo Passed: %PASS_COUNT%  Contradicts: %CONTRA_COUNT%  TDR: %TDR_COUNT%  Skipped: %SKIP_COUNT%  Harness: %HARNESS_COUNT%  Crashed: %CRASHED_COUNT%
 echo Ledger: "%LEDGER%"

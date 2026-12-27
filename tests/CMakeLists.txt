@@ -50,3 +50,18 @@ target_compile_definitions(caps_probe PRIVATE
 )
 
 target_compile_options(caps_probe PRIVATE /W3 /permissive-)
+
+# E2 capability overlay tests. Loads a fixture-local proxy d3d12.dll from
+# --proxy-dir; does NOT link d3d12.lib. Runs against the mock fake device
+# (MOCK_RETURN_DEVICE=1) or a native d3d12_original.dll in the fixture.
+add_executable(overlay_test
+    overlay_test.cpp
+)
+
+target_compile_definitions(overlay_test PRIVATE
+    UNICODE
+    _UNICODE
+    WIN32
+)
+
+target_compile_options(overlay_test PRIVATE /W3 /permissive-)

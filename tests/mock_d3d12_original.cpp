@@ -83,6 +83,198 @@ namespace
         return ParseLevel(buffer, D3D_FEATURE_LEVEL_11_0);
     }
 
+    bool GetMockReturnDevice()
+    {
+        wchar_t buffer[32] = {};
+        const DWORD length = GetEnvironmentVariableW(L"MOCK_RETURN_DEVICE", buffer, _countof(buffer));
+        if (length == 0 || length >= _countof(buffer))
+        {
+            return false;
+        }
+        return _wcsicmp(buffer, L"1") == 0 || _wcsicmp(buffer, L"true") == 0 || _wcsicmp(buffer, L"on") == 0;
+    }
+
+    /*Fake ID3D12Device used by pure-logic overlay tests. Its vtable is a writable,
+     *per-instance copy so the proxy's in-place slot patch does not require touching
+     *shared read-only data. Only IUnknown/GetNodeCount/CheckFeatureSupport are
+     *implemented; everything else is a stub returning E_NOTIMPL. The fixed answers
+     *mirror a conservative 11_0 card so overrides/merge behavior is observable.*/
+    struct FakeDevice
+    {
+        void** vtable;
+        LONG refCount;
+    };
+
+    const size_t kFakeVtableSlots = 64;
+    const size_t kCheckFeatureSupportSlot = 13;
+
+    INT_PTR __stdcall FakeStub(void*)
+    {
+        return static_cast<INT_PTR>(E_NOTIMPL);
+    }
+
+    HRESULT STDMETHODCALLTYPE Fake_QueryInterface(FakeDevice* self, REFIID riid, void** ppv)
+    {
+        if (ppv == nullptr)
+        {
+            return E_POINTER;
+        }
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Device))
+        {
+            *ppv = self;
+            InterlockedIncrement(&self->refCount);
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE Fake_AddRef(FakeDevice* self)
+    {
+        return static_cast<ULONG>(InterlockedIncrement(&self->refCount));
+    }
+
+    ULONG STDMETHODCALLTYPE Fake_Release(FakeDevice* self)
+    {
+        const LONG count = InterlockedDecrement(&self->refCount);
+        if (count == 0)
+        {
+            delete[] self->vtable;
+            delete self;
+        }
+        return static_cast<ULONG>(count);
+    }
+
+    UINT STDMETHODCALLTYPE Fake_GetNodeCount(FakeDevice*)
+    {
+        return 1;
+    }
+
+    bool IsFakeBufferFormat(DXGI_FORMAT format)
+    {
+        switch (format)
+        {
+        case DXGI_FORMAT_A8_UNORM:
+        case DXGI_FORMAT_B5G6R5_UNORM:
+        case DXGI_FORMAT_B5G5R5A1_UNORM:
+        case DXGI_FORMAT_B4G4R4A4_UNORM:
+            return false;
+        default:
+            return true;
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE Fake_CheckFeatureSupport(
+        FakeDevice*,
+        D3D12_FEATURE feature,
+        void* data,
+        UINT dataSize)
+    {
+        switch (feature)
+        {
+        case D3D12_FEATURE_FEATURE_LEVELS:
+        {
+            if (data == nullptr || dataSize < sizeof(D3D12_FEATURE_DATA_FEATURE_LEVELS))
+            {
+                return E_INVALIDARG;
+            }
+            D3D12_FEATURE_DATA_FEATURE_LEVELS* levels = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS*>(data);
+            D3D_FEATURE_LEVEL result = D3D_FEATURE_LEVEL_11_0;
+            if (levels->pFeatureLevelsRequested != nullptr && levels->NumFeatureLevels > 0)
+            {
+                bool found = false;
+                for (UINT i = 0; i < levels->NumFeatureLevels; ++i)
+                {
+                    const D3D_FEATURE_LEVEL candidate = levels->pFeatureLevelsRequested[i];
+                    if (candidate <= D3D_FEATURE_LEVEL_11_0 && (!found || candidate > result))
+                    {
+                        result = candidate;
+                        found = true;
+                    }
+                }
+            }
+            levels->MaxSupportedFeatureLevel = result;
+            return S_OK;
+        }
+        case D3D12_FEATURE_SHADER_MODEL:
+        {
+            if (data == nullptr || dataSize < sizeof(D3D12_FEATURE_DATA_SHADER_MODEL))
+            {
+                return E_INVALIDARG;
+            }
+            D3D12_FEATURE_DATA_SHADER_MODEL* sm = static_cast<D3D12_FEATURE_DATA_SHADER_MODEL*>(data);
+            if (sm->HighestShaderModel >= D3D_SHADER_MODEL_6_5)
+            {
+                sm->HighestShaderModel = D3D_SHADER_MODEL_6_5;
+                return S_OK;
+            }
+            return E_INVALIDARG;
+        }
+        case D3D12_FEATURE_D3D12_OPTIONS:
+        {
+            if (data == nullptr || dataSize < sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS))
+            {
+                return E_INVALIDARG;
+            }
+            D3D12_FEATURE_DATA_D3D12_OPTIONS* options = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS*>(data);
+            options->DoublePrecisionFloatShaderOps = TRUE;
+            options->OutputMergerLogicOp = TRUE;
+            options->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
+            options->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_1;
+            options->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_2;
+            options->PSSpecifiedStencilRefSupported = FALSE;
+            options->TypedUAVLoadAdditionalFormats = FALSE;
+            options->ROVsSupported = FALSE;
+            options->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
+            options->MaxGPUVirtualAddressBitsPerResource = 40;
+            options->StandardSwizzle64KBSupported = FALSE;
+            options->CrossNodeSharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
+            options->CrossAdapterRowMajorTextureSupported = FALSE;
+            options->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = FALSE;
+            options->ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_1;
+            return S_OK;
+        }
+        case D3D12_FEATURE_FORMAT_SUPPORT:
+        {
+            if (data == nullptr || dataSize < sizeof(D3D12_FEATURE_DATA_FORMAT_SUPPORT))
+            {
+                return E_INVALIDARG;
+            }
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT* fs = static_cast<D3D12_FEATURE_DATA_FORMAT_SUPPORT*>(data);
+            if (IsFakeBufferFormat(fs->Format))
+            {
+                fs->Support1 = static_cast<D3D12_FORMAT_SUPPORT1>(D3D12_FORMAT_SUPPORT1_BUFFER);
+                fs->Support2 = static_cast<D3D12_FORMAT_SUPPORT2>(D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
+            }
+            else
+            {
+                fs->Support1 = static_cast<D3D12_FORMAT_SUPPORT1>(0);
+                fs->Support2 = static_cast<D3D12_FORMAT_SUPPORT2>(0);
+            }
+            return S_OK;
+        }
+        default:
+            return E_NOTIMPL;
+        }
+    }
+
+    FakeDevice* CreateFakeDevice()
+    {
+        FakeDevice* device = new FakeDevice();
+        device->refCount = 1;
+        device->vtable = new void*[kFakeVtableSlots];
+        for (size_t i = 0; i < kFakeVtableSlots; ++i)
+        {
+            device->vtable[i] = reinterpret_cast<void*>(&FakeStub);
+        }
+        device->vtable[0] = reinterpret_cast<void*>(&Fake_QueryInterface);
+        device->vtable[1] = reinterpret_cast<void*>(&Fake_AddRef);
+        device->vtable[2] = reinterpret_cast<void*>(&Fake_Release);
+        device->vtable[7] = reinterpret_cast<void*>(&Fake_GetNodeCount);
+        device->vtable[kCheckFeatureSupportSlot] = reinterpret_cast<void*>(&Fake_CheckFeatureSupport);
+        return device;
+    }
+
     void AppendTrace(const char* kind, D3D_FEATURE_LEVEL level)
     {
         wchar_t tracePath[1024] = {};
@@ -142,7 +334,14 @@ extern "C" HRESULT WINAPI Mock_D3D12CreateDevice(
         return E_INVALIDARG;
     }
 
-    *ppDevice = nullptr; /* No real device needed; tests only inspect the proxy logic. */
+    if (GetMockReturnDevice())
+    {
+        *ppDevice = CreateFakeDevice();
+    }
+    else
+    {
+        *ppDevice = nullptr; /* No real device needed; proxy_test only inspects the proxy logic. */
+    }
     return S_OK;
 }
 

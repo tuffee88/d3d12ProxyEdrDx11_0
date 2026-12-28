@@ -55,19 +55,47 @@ copied beside each result set as `proxy_tiled_trace.log`.
   in a real game: a resource is initially unmapped, then `UpdateTileMappings`
   explicitly marks a range with `D3D12_TILE_RANGE_FLAG_NULL`.
 
-## DeathLoop / Void Engine attempt
+## Slot bug found during DeathLoop startup (fixed)
 
-No runnable DeathLoop executable is present on this host:
+An initial DeathLoop attempt with `TiledTrace=1` passed the anti-tamper check
+but crashed during engine initialization with an access violation at
+`d3d12.dll+0x85A7` (`Error 0xC0000005`). Evidence:
+`build/stage0_deathloop_tiled_trace.log`,
+`build/stage0_deathloop_crash.png`, `build/stage0_deathloop_CrashReport.txt`,
+`build/stage0_deathloop_Minidump.dmp`.
 
-- `HKCU\Software\Valve\Steam\SteamPath` is
-  `C:\Program Files (x86)\Steam`; no DeathLoop `appmanifest_*.acf` exists there.
-- `C:\Program Files (x86)\Steam\steamapps\common\DEATHLOOP` contains only
-  `d3d12.dll` and `d3d12_original_vkd3d.dll` (no `.exe` or game data).
-- No `Deathloop.exe` was found under `C:\Program Files`, `C:\Program
-  Files (x86)`, `C:\Games`, or `H:\`.
+The crash was inside `Hook_CopyTiles` dereferencing `R9+4` with `R9=0x1F`.
+The caller (`dxgi.dll+0x7852D`) invoked vtable slot 17 with two arguments:
+slot 17 on `ID3D12GraphicsCommandList` is `CopyResource`, while `CopyTiles`
+is slot 18 because `ID3D12CommandList::GetType` occupies slot 8. The hook had
+therefore replaced `CopyResource` with `Hook_CopyTiles`, which interpreted the
+leftover `R9` as a `D3D12_TILE_REGION_SIZE*`.
 
-Therefore no real-game log could be captured in this session. The DeathLoop
-command path is ready for a machine with the game installed:
+The versioned device slots were also off by the inherited interface method
+counts (Device4 `CreateCommandList1` 60, `CreateReservedResource1` 64;
+Device8 `CreateCommittedResource2` 99, `CreatePlacedResource1` 100;
+Device9 `CreateCommandQueue1` 123). They are now patched on the
+`QueryInterface`-returned interface's vtable.
+
+Fix verification:
+
+- Release build succeeded; `tests\run_tests.bat build\bin\Release` passed
+  **10/10**.
+- Added isolated real-GPU `overlay_test --test real_command_list` smoke test
+  (creates queue/list/resources, executes `CopyResource`, waits on a fence) run
+  against a `TiledTrace=1` fixture. Result: **PASSED**; log contains tiled
+  trace entries and no `CopyTiles` line, confirming `CopyResource` is no longer
+  misrouted. Evidence: `build/stage0_smoke_command_list_trace.out`,
+  `build/stage0_smoke_command_list_trace_proxy.log`.
+- Re-ran existing tiled probes with the fixed proxy: K6000
+  `tiled_t1_baseline` **2/2 PASS** (`build/stage0_smoke_tiled_k6000_baseline_fixed`)
+  and Intel UHD 630 `tiled_t2_null` **2/2 PASS** with the expected NULL range
+  trace (`build/stage0_smoke_tiled_intel_null_fixed`).
+
+## DeathLoop / Void Engine trace (startup segment)
+
+After the slot fix the proxy was redeployed to
+`C:\Program Files (x86)\Steam\steamapps\common\DEATHLOOP` with:
 
 ```ini
 [Proxy]
@@ -77,11 +105,36 @@ LogFile=d3d12_proxy.log
 OverrideFeatureLevel=12_0
 OverrideTiledResourcesTier=2
 TiledTrace=1
+PixAttach=0
 ```
 
-Place the built proxy `d3d12.dll` in the game folder (with `d3d12_original.dll`
-copied from the same Windows install, if desired) and inspect
-`d3d12_proxy.log` for `[tiled_trace]` lines.
+DeathLoop ran for ~35 seconds past the previous crash point; it was still
+running when intentionally stopped, and no new crash folder was created.
+Evidence: `build/stage0_deathloop_tiled_trace_after_slot_fix.log`.
+
+Startup-segment findings (`[tiled_trace]`, ~35 s run):
+
+- 227 `CreateReservedResource` calls, all `layout=2` (64KB undefined
+  swizzle), `flags=0x0`, `state=0xC0`, `initial_tiles=UNMAPPED`; dimensions
+  range from `256x256` (mips=7) through `4096x4096` (mips=11), formats
+  71/72/80/84/99.
+- 227 `GetResourceTiling` calls with packed mips (`packed_mips=6/7`,
+  `packed_tiles=1`) and standard tile shapes `512x256x1` or `256x256x1`.
+- 227 `UpdateTileMappings` calls, each `regions=1 ranges=1`,
+  `null_ranges=0 null_tiles=0 skip_tiles=0 reuse_tiles=0 none_tiles=1`,
+  mapping a single tile to the same 64MB tile heap. Observed heap offsets run
+  consecutively `0..226`, i.e. one tile mapped per reserved resource in this
+  segment; non-packed tiles are not mapped here.
+- 16 `CreateCommandList`, 3 `CreateCommandQueue`, and 2 `CreateHeap` calls
+  (64MB, `alignment=65536`, `flags=0x44`, `heap_type=1`).
+- No `CopyTileMappings`, `CopyTiles`, NULL ranges, or SKIP/REUSE range usage
+  appeared in this startup segment.
+- `[caps_trace]` confirms the label-only `D3D12_OPTIONS` overlay applied
+  `TiledResourcesTier=2`; no warnings/errors were logged.
+
+This segment only covers early initialization/startup. A longer run reaching
+gameplay is still needed to observe NULL-tile reads/writes, tile remapping, or
+other Tier 2 behavior.
 
 ## What to look for in a DeathLoop trace
 

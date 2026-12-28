@@ -63,11 +63,16 @@ are restored on `DLL_PROCESS_DETACH`. Hooks are installed immediately after
 The device object is queried for `ID3D12Device4`, `ID3D12Device8`, and
 `ID3D12Device9`; versioned slots are patched only on success:
 
-- Device4 slot 50 `CreateCommandList1` (patches returned list's `CopyTiles` slot)
-- Device4 slot 54 `CreateReservedResource1`
-- Device8 slot 68 `CreateCommittedResource2` (64KB layouts only)
-- Device8 slot 69 `CreatePlacedResource1`
-- Device9 slot 74 `CreateCommandQueue1` (patches returned queue's mapping slots)
+- Device4 slot 60 `CreateCommandList1` (patches returned list's `CopyTiles` slot)
+- Device4 slot 64 `CreateReservedResource1`
+- Device8 slot 99 `CreateCommittedResource2` (64KB layouts only)
+- Device8 slot 100 `CreatePlacedResource1`
+- Device9 slot 123 `CreateCommandQueue1` (patches returned queue's mapping slots)
+
+Versioned slot numbers are absolute 0-based vtable indices including all
+inherited `ID3D12Device`/`ID3D12DeviceN` methods. They are patched on the vtable
+of the `QueryInterface`-returned interface pointer, since newer interfaces may
+have a different vtable base from the original `ID3D12Device`.
 
 The base `ID3D12Device` slots are always present and are patched
 unconditionally. `CreateCommittedResource1` and `CreateHeap1` are not separately
@@ -83,7 +88,11 @@ hooked in this stage.
 D3D12 exposes `UpdateTileMappings` and `CopyTileMappings` only on
 `ID3D12CommandQueue`; command lists do not have these two methods.
 
-### Graphics command list (`ID3D12GraphicsCommandList` slot 17)
+### Graphics command list (`ID3D12GraphicsCommandList` slot 18)
+
+`ID3D12CommandList` adds `GetType` at slot 8 before
+`ID3D12GraphicsCommandList` methods begin, so `Close` is slot 9,
+`CopyResource` is slot 17, and `CopyTiles` is slot 18.
 
 - `CopyTiles`: logs tiled resource, start coordinate, region size, buffer,
   buffer offset, and copy flags before forwarding. Bundles created through

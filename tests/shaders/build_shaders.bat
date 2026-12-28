@@ -95,6 +95,9 @@ call :fxc g_sh_tiled_write cs_5_0 zz_tiled_write.h tiled_write.hlsl
 call :fxc g_sh_tiled_fullscreen_vs vs_5_0 zz_tiled_fullscreen_vs.h tiled_fullscreen_vs.hlsl
 call :fxc g_sh_tiled_clamp_status_ps ps_5_0 zz_tiled_clamp_status_ps.h tiled_clamp_status_ps.hlsl
 call :fxc g_sh_tiled_plain_ps ps_5_0 zz_tiled_plain_ps.h tiled_plain_ps.hlsl
+call :fxc g_sh_fl12_raster_vs vs_5_0 zz_fl12_raster_vs.h fl12_raster_vs.hlsl
+call :fxc g_sh_fl12_tir_ps ps_5_0 zz_fl12_tir_ps.h fl12_tir_ps.hlsl
+call :fxc g_sh_fl12_uav_samples_ps ps_5_0 zz_fl12_uav_samples_ps.h fl12_uav_samples_ps.hlsl
 
 call :dxc g_sh_sm60_wave cs_6_0 sm60_wave.h sm60_wave.hlsl
 call :dxc g_sh_sm60_int64 cs_6_0 sm60_int64.h sm60_int64.hlsl

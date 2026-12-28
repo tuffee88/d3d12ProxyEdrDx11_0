@@ -146,7 +146,7 @@ namespace
 
         const HRESULT hr = original(self, feature, data, dataSize);
         const CapsOverrideConfig& caps = ProxyGetConfig().caps;
-        const bool logTrace = caps.capsTrace;
+        const bool logTrace = caps.capsTrace || caps.tiledTrace;
         const unsigned long hrBits = static_cast<unsigned long>(hr);
 
         switch (feature)

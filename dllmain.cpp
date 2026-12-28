@@ -33,6 +33,7 @@
 
 #include "dllAuxCfg.h"
 #include "dllAuxCaps.h"
+#include "dllAuxTiled.h"
 
 extern void enablePixRuntimeAttach(void);
 
@@ -274,6 +275,7 @@ BOOL APIENTRY DllMain( HMODULE hModule,
         break;
     case DLL_PROCESS_DETACH:
         ProxyLog(L"INFO", L"Proxy DLL process detach");
+        ProxyTiledUninstallAll();
         ProxyCapsUninstallAll();
         if (hL != NULL)
         {
@@ -379,18 +381,33 @@ HRESULT Proxy_D3D12CreateDevice(
         ProxyLog(L"WARN", L"Possible DXGI_ERROR code, check MSDN for more information on: 0x%08lX", static_cast<unsigned long>(hD));
     }
 
-    const bool capsHookWanted = config.caps.AnyOverride() || config.caps.capsTrace;
+    const bool capsHookWanted = config.caps.AnyOverride() || config.caps.capsTrace || config.caps.tiledTrace;
     if (SUCCEEDED(hD) && ppDevice != nullptr && *ppDevice != nullptr && capsHookWanted)
     {
         const bool hooked = ProxyCapsInstallDeviceHook(*ppDevice);
         if (hooked)
         {
-            ProxyLog(L"INFO", L"Caps overlay: CheckFeatureSupport hook installed (overrides=%d, CapsTrace=%d)",
-                config.caps.AnyOverride() ? 1 : 0, config.caps.capsTrace ? 1 : 0);
+            ProxyLog(L"INFO", L"Caps overlay: CheckFeatureSupport hook installed (overrides=%d, CapsTrace=%d, TiledTrace=%d)",
+                config.caps.AnyOverride() ? 1 : 0,
+                config.caps.capsTrace ? 1 : 0,
+                config.caps.tiledTrace ? 1 : 0);
         }
         else
         {
             ProxyLog(L"WARN", L"Caps overlay: could not install CheckFeatureSupport hook (vtable patch failed)");
+        }
+    }
+
+    if (SUCCEEDED(hD) && ppDevice != nullptr && *ppDevice != nullptr && config.caps.tiledTrace)
+    {
+        const bool tiledHooked = ProxyTiledInstallDeviceHook(*ppDevice);
+        if (tiledHooked)
+        {
+            ProxyLog(L"INFO", L"Tiled trace: tiled-resource hooks installed");
+        }
+        else
+        {
+            ProxyLog(L"WARN", L"Tiled trace: could not install all tiled-resource hooks (vtable patch failed)");
         }
     }
 

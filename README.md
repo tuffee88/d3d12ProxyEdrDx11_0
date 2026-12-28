@@ -55,10 +55,13 @@ FeatureLevel=auto
 LogEnabled=1
 ; relative paths are resolved against the DLL directory
 LogFile=d3d12_proxy.log
+; Stage 0 tiled-resource tracing (trace-only, opt-in): 1 = log tiled-resource creation/mapping calls
+TiledTrace=0
 ```
 
 - `FeatureLevel=auto` reproduces the old behaviour on 11_0 GPUs but gives better results if your hardware supports a higher level.
 - Pin a level (for example `FeatureLevel=11_0`) to skip capability probing entirely and always request exactly that level.
+- `TiledTrace=1` enables opt-in, trace-only `[tiled_trace]` logging for tiled-resource creation and mapping calls (plus `CheckFeatureSupport` tracing); it does not change behavior.
 
 # Logging
 

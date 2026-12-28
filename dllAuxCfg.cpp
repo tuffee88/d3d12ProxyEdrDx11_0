@@ -657,6 +657,25 @@ void ProxyConfigInit(HMODULE hModule)
         }
     }
 
+    /*TiledTrace*/
+    wchar_t tiledTraceBuffer[64] = {};
+    GetPrivateProfileStringW(L"Proxy", L"TiledTrace", L"0", tiledTraceBuffer, _countof(tiledTraceBuffer), iniPath);
+    std::wstring tiledTraceValue(tiledTraceBuffer);
+    TrimWhitespace(tiledTraceValue);
+    if (!tiledTraceValue.empty())
+    {
+        bool parsedBool = false;
+        if (ParseBoolText(tiledTraceValue, &parsedBool))
+        {
+            caps.tiledTrace = parsedBool;
+        }
+        else
+        {
+            AppendWarning(initWarnings,
+                L"Invalid TiledTrace '" + tiledTraceValue + L"' in d3d12_proxy.ini; using 0");
+        }
+    }
+
     const wchar_t* modeText = g_config.featureLevelMode == FeatureLevelSelection::Auto
         ? L"auto"
         : ProxyFeatureLevelName(g_config.pinnedFeatureLevel);
@@ -680,14 +699,15 @@ void ProxyConfigInit(HMODULE hModule)
     const std::wstring minPrecText = MinPrecisionSummary(caps);
     ProxyLog(
         L"INFO",
-        L"Proxy caps config: OverrideFeatureLevel=%s, OverrideTypedUavLoad=%s, OverrideTypedUavLoadFormats=%s (%zu format(s)), OverrideTiledResourcesTier=%s, OverrideMinPrecision=%s, CapsTrace=%d",
+        L"Proxy caps config: OverrideFeatureLevel=%s, OverrideTypedUavLoad=%s, OverrideTypedUavLoadFormats=%s (%zu format(s)), OverrideTiledResourcesTier=%s, OverrideMinPrecision=%s, CapsTrace=%d, TiledTrace=%d",
         overrideFeatureText.c_str(),
         TriStateText(caps.typedUavLoad),
         formatsText.c_str(),
         caps.typedUavLoadFormats.size(),
         tiledText.c_str(),
         minPrecText.c_str(),
-        caps.capsTrace ? 1 : 0);
+        caps.capsTrace ? 1 : 0,
+        caps.tiledTrace ? 1 : 0);
 
     for (const std::wstring& warning : initWarnings)
     {

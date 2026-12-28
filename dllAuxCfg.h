@@ -36,6 +36,7 @@ struct CapsOverrideConfig
     D3D12_SHADER_MIN_PRECISION_SUPPORT minPrecision = D3D12_SHADER_MIN_PRECISION_SUPPORT_NONE;
 
     bool capsTrace = false;
+    bool tiledTrace = false;
 
     bool AnyOverride() const
     {

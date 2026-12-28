@@ -34,6 +34,7 @@
 #include "dllAuxCfg.h"
 #include "dllAuxCaps.h"
 #include "dllAuxTiled.h"
+#include "dllAuxPso.h"
 
 extern void enablePixRuntimeAttach(void);
 
@@ -275,6 +276,7 @@ BOOL APIENTRY DllMain( HMODULE hModule,
         break;
     case DLL_PROCESS_DETACH:
         ProxyLog(L"INFO", L"Proxy DLL process detach");
+        ProxyPsoUninstallAll();
         ProxyTiledUninstallAll();
         ProxyCapsUninstallAll();
         if (hL != NULL)
@@ -408,6 +410,19 @@ HRESULT Proxy_D3D12CreateDevice(
         else
         {
             ProxyLog(L"WARN", L"Tiled trace: could not install all tiled-resource hooks (vtable patch failed)");
+        }
+    }
+
+    if (SUCCEEDED(hD) && ppDevice != nullptr && *ppDevice != nullptr && config.caps.psoTrace)
+    {
+        const bool psoHooked = ProxyPsoInstallDeviceHook(*ppDevice);
+        if (psoHooked)
+        {
+            ProxyLog(L"INFO", L"Pso trace: hooks installed (CreateGraphicsPipelineState, CreateComputePipelineState, GetDeviceRemovedReason)");
+        }
+        else
+        {
+            ProxyLog(L"WARN", L"Pso trace: could not install all PSO trace hooks (vtable patch failed)");
         }
     }
 

@@ -60,6 +60,9 @@ LogFile=d3d12_proxy.log
 PixAttach=1
 ; Stage 0 tiled-resource tracing (trace-only, opt-in): 1 = log tiled-resource creation/mapping calls
 TiledTrace=0
+; PSO and device-removed tracing (trace-only, opt-in): 1 = log PSO creation
+; results/descriptors/shaders and GetDeviceRemovedReason calls
+PsoTrace=0
 ; E2 capability overlay keys are documented in the sample d3d12_proxy.ini
 ; (OverrideFeatureLevel, OverrideTypedUavLoad, OverrideTypedUavLoadFormats,
 ;  OverrideTiledResourcesTier, OverrideMinPrecision, CapsTrace).
@@ -69,6 +72,7 @@ TiledTrace=0
 - Pin a level (for example `FeatureLevel=11_0`) to skip capability probing entirely and always request exactly that level.
 - `PixAttach=0` prevents the proxy from loading `WinPixGpuCapturer.dll` regardless of how the game was launched; `D3D12_PROXY_DISABLE_PIX=1` still works as an environment-variable fallback.
 - `TiledTrace=1` enables opt-in, trace-only `[tiled_trace]` logging for tiled-resource creation and mapping calls (plus `CheckFeatureSupport` tracing); it does not change behavior.
+- `PsoTrace=1` enables opt-in, trace-only `[pso_trace]` logging for `CreateGraphicsPipelineState`/`CreateComputePipelineState` (HRESULT, relevant descriptor fields, shader blob hash/container/chunks/SFI0 flags) and `GetDeviceRemovedReason` calls; it does not change behavior or return values.
 
 # Logging
 

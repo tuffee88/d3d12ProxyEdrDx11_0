@@ -33,6 +33,7 @@ add_library(d3d12_proxy SHARED
     dllAuxCfg.cpp
     dllAuxDbg.cpp
     dllAuxTiled.cpp
+    dllAuxPso.cpp
     dllAuxFwd.cpp
     dllAuxFwdAsm.asm
 )

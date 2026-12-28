@@ -65,6 +65,18 @@ results under `build/caps_results/` (see "Crash resilience").
 | `hoist_patch` | opt-in R32 hoist-patch POC: original vector PSO/view vs scalar-R32 lowered shader + R32 view remap; `after=OK_CORRECT` expected; scalar R32 identity controls; see `tests/caps_probe_hoist_design.md` and `tests/caps_probe_hoist_findings.md` |
 | `hoist_patch_fl12` | opt-in FL 12_0 mandatory sub-32-bit hoist POC (12 `R16*`/`R8*` formats): raw `R32_UINT` view remap + in-shader unpack/decode; `after=OK_CORRECT` expected; see `tests/caps_probe_hoist_fl12_design.md` and `tests/caps_probe_hoist_fl12_findings.md` |
 
+## Proxy PSO/device-removed trace (`PsoTrace`)
+
+Separate from the probe cases above, the proxy has an opt-in, trace-only
+`PsoTrace=1` key under `[Proxy]` for the Valhalla / Ratchet & Clank FL 12_0
+diagnostic spike. It hooks `ID3D12Device` slots 10/11/37
+(`CreateGraphicsPipelineState`, `CreateComputePipelineState`,
+`GetDeviceRemovedReason`) in place, logs `[pso_trace]` HRESULT/descriptor/
+shader-blob metadata and device-removed queries, and does not change behavior
+or capability reporting. Default is off; it installs independently of
+`CapsTrace`/`TiledTrace`/capability overrides. See
+`tests/pso_trace_design.md` and `tests/pso_trace_findings.md`.
+
 ## Files
 
 - `tests/caps_probe.cpp` — probe executable (no `d3d12.lib` import; resolves exports with
@@ -84,6 +96,7 @@ results under `build/caps_results/` (see "Crash resilience").
 - `tests/caps_probe_tiled_findings.md` - functional Tiled Resources Tier 1 / Tier 2 findings (K6000, Intel control, E2 overlay).
 - `tests/caps_probe_tiled_dummy_poc_design.md` - probe-only NULL-range dummy-tile substitution POC design (`--tiled-dummy-poc`).
 - `tests/caps_probe_tiled_dummy_poc_findings.md` - probe-only NULL-range dummy-tile substitution POC findings (K6000, Intel control, E2 overlay).
+- `tests/pso_trace_design.md`, `tests/pso_trace_findings.md` - opt-in proxy `PsoTrace` PSO/device-removed trace design and findings.
 - `tests/caps_probe_fl12_raster_design.md` - FL 12_0 UAV-only forced sample count and target-independent rasterization probe design (`--fl12-raster`).
 - `tests/caps_probe_fl12_raster_findings.md` - FL 12_0 UAV-only forced sample count and TIR findings (K6000, Intel control, E2 overlay).
 - `tests/triangle_demo_design.md`, `tests/triangle_demo_findings.md` - standalone canonical VS/PS triangle demo (modes original / SFI0 strip+rehash / hoisted scalar R32) that visualizes the three findings; not part of the probe matrix.

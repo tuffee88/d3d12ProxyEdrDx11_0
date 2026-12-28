@@ -311,6 +311,29 @@ namespace
         }
     };
 
+    struct RdefResource
+    {
+        std::string name;
+        unsigned inputType = 0;
+        unsigned returnType = 0;
+        unsigned dimension = 0;
+        unsigned numSamples = 0; // sample count or structured element stride
+        unsigned bindPoint = 0;
+        unsigned bindCount = 0;
+        unsigned flags = 0;
+        unsigned components = 0;
+        std::string formatToken; // disassembler-style token derived from RDEF
+        std::string dxgiFormat;  // exact or width-ambiguous DXGI format family
+    };
+
+    struct RdefInfo
+    {
+        bool present = false;
+        bool parsed = false;
+        std::string error;
+        std::vector<RdefResource> resources;
+    };
+
     struct Binding
     {
         std::string name;
@@ -320,6 +343,13 @@ namespace
         std::string bind;
         unsigned slot = 0;
         bool hasSlot = false;
+        bool rdefMatched = false;
+        std::string rdefFormat;
+        std::string dxgiFormat;
+        unsigned components = 0;
+        unsigned loadCount = 0;
+        unsigned storeCount = 0;
+        unsigned atomicCount = 0;
     };
 
     struct TypedLoad
@@ -333,6 +363,19 @@ namespace
         std::string bindingName;
         std::string bindingFormat;
         std::string formatClass; // baseline / additional / unknown
+        std::string rdefFormat;
+        std::string dxgiFormat;
+    };
+
+    struct UavAccess
+    {
+        std::string opcode;
+        std::string uav;
+        unsigned uavSlot = 0;
+        bool hasUav = false;
+        std::string bindingName;
+        std::string bindingFormat;
+        std::string bindingClass;
     };
 
     struct SigRow
@@ -356,6 +399,8 @@ namespace
         bool sfi0Present = false;
         UINT32 sfi0Flags = 0;
         bool checksumValid = false;
+        RdefInfo rdef;
+        std::vector<std::string> rdefProblems;
 
         bool disasmOk = false;
         std::string disasmError;
@@ -364,6 +409,8 @@ namespace
         std::vector<Binding> bindings;
         std::vector<std::string> cbuffers;
         std::vector<TypedLoad> loads;
+        std::vector<UavAccess> stores;
+        std::vector<UavAccess> atomics;
         std::vector<std::string> rtaOutputs;
         std::vector<SigRow> inputSig;
         std::vector<SigRow> outputSig;
@@ -387,6 +434,365 @@ namespace
             return "unknown";
         }
         return "additional";
+    }
+
+    unsigned RdefComponentCount(const RdefResource& resource)
+    {
+        // D3D_SIF_TEXTURE_COMPONENTS: bits 2..3 store component count - 1.
+        return ((resource.flags >> 2) & 3u) + 1u;
+    }
+
+    std::string RdefFormatToken(const RdefResource& resource)
+    {
+        if (resource.inputType == 0 || resource.inputType == 1 || resource.inputType == 3)
+        {
+            return "NA";
+        }
+        if (resource.inputType == 5 || resource.inputType == 6 ||
+            (resource.inputType >= 9 && resource.inputType <= 11))
+        {
+            return "struct";
+        }
+        if (resource.inputType == 7 || resource.inputType == 8)
+        {
+            return "byte";
+        }
+        const char* base = nullptr;
+        switch (resource.returnType)
+        {
+        case 1: base = "unorm"; break;
+        case 2: base = "snorm"; break;
+        case 3: base = "sint"; break;
+        case 4: base = "uint"; break;
+        case 5: base = "float"; break;
+        case 6: base = "mixed"; break;
+        case 7: base = "double"; break;
+        case 8: base = "continued"; break;
+        default: return "NA";
+        }
+        if (resource.components > 1)
+        {
+            return FormatString("%s%u", base, resource.components);
+        }
+        return base;
+    }
+
+    std::string RdefDxgiFormat(const RdefResource& resource)
+    {
+        if (resource.inputType != 2 && resource.inputType != 4)
+        {
+            if (resource.inputType == 5 || resource.inputType == 6 ||
+                (resource.inputType >= 9 && resource.inputType <= 11) ||
+                resource.inputType == 7 || resource.inputType == 8)
+            {
+                return "n/a(structured/raw)";
+            }
+            return "n/a";
+        }
+        const unsigned comps = resource.components;
+        if (resource.returnType == 3)
+        {
+            static const char* const kFormats[] = { "R32_SINT", "R32G32_SINT", "R32G32B32_SINT", "R32G32B32A32_SINT" };
+            return comps >= 1 && comps <= 4 ? kFormats[comps - 1] : "unknown";
+        }
+        if (resource.returnType == 4)
+        {
+            static const char* const kFormats[] = { "R32_UINT", "R32G32_UINT", "R32G32B32_UINT", "R32G32B32A32_UINT" };
+            return comps >= 1 && comps <= 4 ? kFormats[comps - 1] : "unknown";
+        }
+        if (resource.returnType == 5)
+        {
+            static const char* const kFormats[] = { "R32_FLOAT", "R32G32_FLOAT", "R32G32B32_FLOAT", "R32G32B32A32_FLOAT" };
+            return comps >= 1 && comps <= 4 ? kFormats[comps - 1] : "unknown";
+        }
+        // RDEF stores only return type and component count for UNORM/SNORM;
+        // component bit width is not encoded and must come from the UAV view.
+        if (resource.returnType == 1 || resource.returnType == 2)
+        {
+            const char* prefix = resource.returnType == 1 ? "UNORM" : "SNORM";
+            if (comps == 1) return FormatString("%s1(R8_%s|R16_%s)", prefix, prefix, prefix);
+            if (comps == 2) return FormatString("%s2(R8G8_%s|R16G16_%s)", prefix, prefix, prefix);
+            if (comps == 3) return FormatString("%s3(no direct DXGI format)", prefix);
+            if (comps == 4) return FormatString("%s4(R8G8B8A8_%s|R16G16B16A16_%s)", prefix, prefix, prefix);
+            return "unknown";
+        }
+        if (resource.returnType == 7)
+        {
+            return FormatString("DOUBLE%u(bit width not encoded)", comps);
+        }
+        return FormatString("returnType%u", resource.returnType);
+    }
+
+    bool ParseRdef(const BYTE* data, size_t size, RdefInfo& info)
+    {
+        info = RdefInfo();
+        std::vector<dxbc::Chunk> chunks;
+        std::string chunkError;
+        if (!dxbc::ParseChunks(data, size, chunks, chunkError))
+        {
+            info.error = chunkError;
+            return false;
+        }
+        const dxbc::Chunk* rdef = nullptr;
+        for (const dxbc::Chunk& chunk : chunks)
+        {
+            if (strcmp(chunk.fourcc, "RDEF") == 0)
+            {
+                rdef = &chunk;
+                break;
+            }
+        }
+        if (rdef == nullptr)
+        {
+            return true;
+        }
+        info.present = true;
+        if (rdef->size < 28)
+        {
+            info.error = "RDEF payload smaller than 28-byte header";
+            return false;
+        }
+        const BYTE* payload = data + rdef->offset + 8;
+        const size_t payloadSize = static_cast<size_t>(rdef->size);
+        auto readU32 = [payload, payloadSize](size_t offset, unsigned* value) -> bool
+        {
+            if (offset > payloadSize || payloadSize - offset < 4)
+            {
+                return false;
+            }
+            UINT32 raw = 0;
+            memcpy(&raw, payload + offset, 4);
+            *value = static_cast<unsigned>(raw);
+            return true;
+        };
+        unsigned cbCount = 0;
+        unsigned cbOffset = 0;
+        unsigned resCount = 0;
+        unsigned resOffset = 0;
+        (void)cbCount;
+        (void)cbOffset;
+        if (!readU32(8, &resCount) || !readU32(12, &resOffset))
+        {
+            info.error = "RDEF resource table header truncated";
+            return false;
+        }
+        if (resCount > 4096)
+        {
+            info.error = FormatString("RDEF resource count %u exceeds limit", resCount);
+            return false;
+        }
+        if (resOffset > payloadSize || resCount > (payloadSize - resOffset) / 32)
+        {
+            info.error = "RDEF resource table out of bounds";
+            return false;
+        }
+        for (unsigned i = 0; i < resCount; ++i)
+        {
+            const size_t base = static_cast<size_t>(resOffset) + static_cast<size_t>(i) * 32;
+            RdefResource resource;
+            unsigned nameOffset = 0;
+            if (!readU32(base + 0, &nameOffset) ||
+                !readU32(base + 4, &resource.inputType) ||
+                !readU32(base + 8, &resource.returnType) ||
+                !readU32(base + 12, &resource.dimension) ||
+                !readU32(base + 16, &resource.numSamples) ||
+                !readU32(base + 20, &resource.bindPoint) ||
+                !readU32(base + 24, &resource.bindCount) ||
+                !readU32(base + 28, &resource.flags))
+            {
+                info.error = "RDEF resource record truncated";
+                return false;
+            }
+            if (nameOffset >= payloadSize)
+            {
+                info.error = "RDEF resource name offset out of bounds";
+                return false;
+            }
+            const void* terminator = memchr(payload + nameOffset, '\0', payloadSize - nameOffset);
+            if (terminator == nullptr)
+            {
+                info.error = "RDEF resource name is not null-terminated";
+                return false;
+            }
+            resource.name = reinterpret_cast<const char*>(payload + nameOffset);
+            resource.components = RdefComponentCount(resource);
+            resource.formatToken = RdefFormatToken(resource);
+            resource.dxgiFormat = RdefDxgiFormat(resource);
+            info.resources.push_back(resource);
+        }
+        info.parsed = true;
+        return true;
+    }
+
+    bool ParseRegSlot(const std::string& text, unsigned* slot)
+    {
+        if (text.size() < 2 || (text[0] != 'u' && text[0] != 'U'))
+        {
+            return false;
+        }
+        unsigned value = 0;
+        size_t i = 1;
+        for (; i < text.size(); ++i)
+        {
+            if (!isdigit(static_cast<unsigned char>(text[i])))
+            {
+                break;
+            }
+            value = value * 10u + static_cast<unsigned>(text[i] - '0');
+        }
+        if (i == 1)
+        {
+            return false;
+        }
+        if (i < text.size() && text[i] != '.' && text[i] != '[' && text[i] != ' ')
+        {
+            return false;
+        }
+        *slot = value;
+        return true;
+    }
+
+    bool ParseBindSlot(const std::string& bind, unsigned* slot)
+    {
+        size_t i = 0;
+        while (i < bind.size() && isalpha(static_cast<unsigned char>(bind[i])))
+        {
+            ++i;
+        }
+        if (i == bind.size())
+        {
+            return false;
+        }
+        unsigned value = 0;
+        for (; i < bind.size(); ++i)
+        {
+            if (!isdigit(static_cast<unsigned char>(bind[i])))
+            {
+                return false;
+            }
+            value = value * 10u + static_cast<unsigned>(bind[i] - '0');
+        }
+        *slot = value;
+        return true;
+    }
+
+    bool SplitOperands(const std::string& text, size_t opcodeEnd, std::vector<std::string>& operands)
+    {
+        operands.clear();
+        std::string current;
+        int depth = 0;
+        for (size_t i = opcodeEnd; i < text.size(); ++i)
+        {
+            const char c = text[i];
+            if (c == '(')
+            {
+                ++depth;
+            }
+            else if (c == ')')
+            {
+                --depth;
+            }
+            if (c == ',' && depth == 0)
+            {
+                const std::string operand = Trim(current);
+                if (!operand.empty())
+                {
+                    operands.push_back(operand);
+                }
+                current.clear();
+            }
+            else if (c != ' ' && c != '\t' && c != '\r')
+            {
+                current.push_back(c);
+            }
+        }
+        const std::string last = Trim(current);
+        if (!last.empty())
+        {
+            operands.push_back(last);
+        }
+        return !operands.empty();
+    }
+
+    bool ParseUavAccess(const std::string& text, bool firstOperand, UavAccess* access)
+    {
+        size_t opcodeEnd = 0;
+        while (opcodeEnd < text.size() && text[opcodeEnd] != ' ' && text[opcodeEnd] != '\t')
+        {
+            ++opcodeEnd;
+        }
+        UavAccess parsed;
+        parsed.opcode = text.substr(0, opcodeEnd);
+        std::vector<std::string> operands;
+        if (!SplitOperands(text, opcodeEnd, operands))
+        {
+            return false;
+        }
+        if (firstOperand)
+        {
+            if (!ParseRegSlot(operands[0], &parsed.uavSlot))
+            {
+                return false;
+            }
+            parsed.hasUav = true;
+        }
+        else
+        {
+            for (const std::string& operand : operands)
+            {
+                if (ParseRegSlot(operand, &parsed.uavSlot))
+                {
+                    parsed.hasUav = true;
+                    break;
+                }
+            }
+            if (!parsed.hasUav)
+            {
+                return false;
+            }
+        }
+        parsed.uav = FormatString("u%u", parsed.uavSlot);
+        *access = parsed;
+        return true;
+    }
+
+    void MatchRdef(BlobReport& report)
+    {
+        if (!report.rdef.present || !report.rdef.parsed)
+        {
+            return;
+        }
+        for (Binding& binding : report.bindings)
+        {
+            const RdefResource* found = nullptr;
+            for (const RdefResource& resource : report.rdef.resources)
+            {
+                if (resource.name == binding.name &&
+                    (!binding.hasSlot || resource.bindPoint == binding.slot))
+                {
+                    found = &resource;
+                    break;
+                }
+            }
+            if (found == nullptr)
+            {
+                report.rdefProblems.push_back(FormatString(
+                    "binding %s (%s %s) not found in RDEF", binding.name.c_str(),
+                    binding.type.c_str(), binding.bind.c_str()));
+                continue;
+            }
+            binding.rdefMatched = true;
+            binding.rdefFormat = found->formatToken;
+            binding.dxgiFormat = found->dxgiFormat;
+            binding.components = found->components;
+            if (binding.format != found->formatToken)
+            {
+                report.rdefProblems.push_back(FormatString(
+                    "binding %s (%s %s): disassembler format=%s but RDEF format=%s",
+                    binding.name.c_str(), binding.type.c_str(), binding.bind.c_str(),
+                    binding.format.c_str(), found->formatToken.c_str()));
+            }
+        }
     }
 
     size_t ParseBindingsTable(const std::vector<std::string>& lines, size_t start,
@@ -435,24 +841,11 @@ namespace
             binding.format = tokens[2];
             binding.dim = tokens[3];
             binding.bind = tokens[4];
-            if (binding.bind.size() > 1 && (binding.bind[0] == 'u' || binding.bind[0] == 'U'))
+            unsigned slot = 0;
+            if (ParseBindSlot(binding.bind, &slot))
             {
-                unsigned slot = 0;
-                bool digits = true;
-                for (size_t i = 1; i < binding.bind.size(); ++i)
-                {
-                    if (!isdigit(static_cast<unsigned char>(binding.bind[i])))
-                    {
-                        digits = false;
-                        break;
-                    }
-                    slot = slot * 10u + static_cast<unsigned>(binding.bind[i] - '0');
-                }
-                if (digits)
-                {
-                    binding.hasSlot = true;
-                    binding.slot = slot;
-                }
+                binding.hasSlot = true;
+                binding.slot = slot;
             }
             bindings.push_back(binding);
             if (binding.type == "cbuffer")
@@ -721,6 +1114,24 @@ namespace
                 }
                 continue;
             }
+            if (StartsWith(trimmed, "store_uav_typed"))
+            {
+                UavAccess store;
+                if (ParseUavAccess(trimmed, true, &store))
+                {
+                    report.stores.push_back(store);
+                }
+                continue;
+            }
+            if (StartsWith(trimmed, "atomic_") || StartsWith(trimmed, "imm_atomic_"))
+            {
+                UavAccess atomic;
+                if (ParseUavAccess(trimmed, false, &atomic))
+                {
+                    report.atomics.push_back(atomic);
+                }
+                continue;
+            }
             if (StartsWith(trimmed, "dcl_output_siv") &&
                 (Contains(trimmed, "rendertarget_array_index") || Contains(trimmed, "viewport_array_index")))
             {
@@ -733,12 +1144,14 @@ namespace
             }
         }
 
+        MatchRdef(report);
+
         for (TypedLoad& load : report.loads)
         {
-            const Binding* found = nullptr;
+            Binding* found = nullptr;
             if (load.hasUav)
             {
-                for (const Binding& binding : report.bindings)
+                for (Binding& binding : report.bindings)
                 {
                     if (binding.hasSlot && binding.slot == load.uavSlot && binding.type == "UAV")
                     {
@@ -752,12 +1165,65 @@ namespace
                 load.bindingName = found->name;
                 load.bindingFormat = found->format;
                 load.formatClass = FormatClassOfBindingFormat(found->format);
+                load.rdefFormat = found->rdefFormat;
+                load.dxgiFormat = found->dxgiFormat;
+                ++found->loadCount;
             }
             else
             {
                 load.bindingName = "(unbound)";
                 load.bindingFormat = "unknown";
                 load.formatClass = "unknown";
+            }
+        }
+        for (UavAccess& store : report.stores)
+        {
+            Binding* found = nullptr;
+            for (Binding& binding : report.bindings)
+            {
+                if (binding.hasSlot && binding.slot == store.uavSlot && binding.type == "UAV")
+                {
+                    found = &binding;
+                    break;
+                }
+            }
+            if (found != nullptr)
+            {
+                store.bindingName = found->name;
+                store.bindingFormat = found->format;
+                store.bindingClass = FormatClassOfBindingFormat(found->format);
+                ++found->storeCount;
+            }
+            else
+            {
+                store.bindingName = "(unbound)";
+                store.bindingFormat = "unknown";
+                store.bindingClass = "unknown";
+            }
+        }
+        for (UavAccess& atomic : report.atomics)
+        {
+            Binding* found = nullptr;
+            for (Binding& binding : report.bindings)
+            {
+                if (binding.hasSlot && binding.slot == atomic.uavSlot && binding.type == "UAV")
+                {
+                    found = &binding;
+                    break;
+                }
+            }
+            if (found != nullptr)
+            {
+                atomic.bindingName = found->name;
+                atomic.bindingFormat = found->format;
+                atomic.bindingClass = FormatClassOfBindingFormat(found->format);
+                ++found->atomicCount;
+            }
+            else
+            {
+                atomic.bindingName = "(unbound)";
+                atomic.bindingFormat = "unknown";
+                atomic.bindingClass = "unknown";
             }
         }
     }
@@ -781,6 +1247,7 @@ namespace
         report.sfi0Present = sfi0.present;
         report.sfi0Flags = sfi0.present ? sfi0.flags : 0u;
         report.checksumValid = sfi0.checksumValid;
+        ParseRdef(bytes.data(), bytes.size(), report.rdef);
 
         ID3DBlob* blob = nullptr;
         const HRESULT hr = disassembler.disassemble(bytes.data(), bytes.size(), 0, nullptr, &blob);
@@ -1228,6 +1695,16 @@ namespace
             }
             output += FormatString("  notes: %s\n",
                 report.requiredFeatures.empty() ? "none" : JoinStrings(report.requiredFeatures, "; ").c_str());
+            if (report.rdef.present)
+            {
+                output += FormatString("  rdef: resources=%d parsed=%s\n",
+                    static_cast<int>(report.rdef.resources.size()),
+                    report.rdef.parsed ? "yes" : "NO");
+            }
+            else
+            {
+                output += "  rdef: absent\n";
+            }
 
             std::vector<std::string> shapeTexts;
             for (const ManifestStageRef& ref : entry.refs)
@@ -1250,9 +1727,13 @@ namespace
                 {
                     const std::string bindingClass = (binding.format == "struct" || binding.format == "mixed")
                         ? std::string("structured") : FormatClassOfBindingFormat(binding.format);
-                    uavTexts.push_back(FormatString("%s=%s(format=%s,dim=%s,class=%s)",
+                    uavTexts.push_back(FormatString(
+                        "%s=%s(format=%s,dim=%s,class=%s,rdef=%s,dxgi=%s,loads=%u,stores=%u,atomics=%u)",
                         binding.bind.c_str(), binding.name.c_str(), binding.format.c_str(),
-                        binding.dim.c_str(), bindingClass.c_str()));
+                        binding.dim.c_str(), bindingClass.c_str(),
+                        binding.rdefMatched ? binding.rdefFormat.c_str() : "?",
+                        binding.rdefMatched ? binding.dxgiFormat.c_str() : "?",
+                        binding.loadCount, binding.storeCount, binding.atomicCount));
                 }
             }
             output += FormatString("  uavs: %s\n",
@@ -1262,11 +1743,21 @@ namespace
             for (const TypedLoad& load : report.loads)
             {
                 output += FormatString(
-                    "    %s dest=%s comps=%d uav=%s(%s format=%s) class=%s\n",
+                    "    %s dest=%s comps=%d uav=%s(%s format=%s) class=%s rdef=%s dxgi=%s\n",
                     load.opcode.c_str(), load.dest.c_str(), load.destComponents,
                     load.uav.empty() ? "?" : load.uav.c_str(),
                     load.bindingName.c_str(), load.bindingFormat.c_str(),
-                    load.formatClass.c_str());
+                    load.formatClass.c_str(),
+                    load.rdefFormat.empty() ? "?" : load.rdefFormat.c_str(),
+                    load.dxgiFormat.empty() ? "?" : load.dxgiFormat.c_str());
+            }
+            output += FormatString("  typed_stores: %d\n", static_cast<int>(report.stores.size()));
+            output += FormatString("  uav_atomics: %d\n", static_cast<int>(report.atomics.size()));
+            for (const UavAccess& atomic : report.atomics)
+            {
+                output += FormatString("    %s uav=%s(%s format=%s class=%s)\n",
+                    atomic.opcode.c_str(), atomic.uav.c_str(), atomic.bindingName.c_str(),
+                    atomic.bindingFormat.c_str(), atomic.bindingClass.c_str());
             }
             if (!report.rtaOutputs.empty())
             {
@@ -1489,6 +1980,9 @@ int wmain(int argc, wchar_t** argv)
     int disasmFailed = 0;
     int sfi0CrossOk = 0;
     int sfi0CrossBad = 0;
+    int rdefBindingsMatched = 0;
+    int rdefBindingsUnmatched = 0;
+    int rdefFormatMismatch = 0;
     int manifestRefsChecked = 0;
     int manifestSfi0Mismatch = 0;
     int manifestBytesMismatch = 0;
@@ -1503,6 +1997,8 @@ int wmain(int argc, wchar_t** argv)
     int computeUnknown = 0;
     int computeNotApplicable = 0;
     unsigned long long computeTypedLoadInstructions = 0;
+    unsigned long long computeTypedStoreInstructions = 0;
+    unsigned long long computeUavAtomicInstructions = 0;
     std::map<std::string, int> computeFamilyBlobs;
     int dsBlobs = 0;
     int dsRtaFlagged = 0;
@@ -1545,6 +2041,32 @@ int wmain(int argc, wchar_t** argv)
             {
                 ++sfi0CrossBad;
                 for (const std::string& problem : problems)
+                {
+                    findings.push_back(prefix + problem);
+                }
+            }
+            if (report.rdef.present && !report.rdef.parsed)
+            {
+                findings.push_back(prefix + "RDEF parse failed: " + report.rdef.error);
+            }
+            if (report.rdef.parsed)
+            {
+                for (const Binding& binding : report.bindings)
+                {
+                    if (binding.rdefMatched)
+                    {
+                        ++rdefBindingsMatched;
+                        if (binding.format != binding.rdefFormat)
+                        {
+                            ++rdefFormatMismatch;
+                        }
+                    }
+                    else
+                    {
+                        ++rdefBindingsUnmatched;
+                    }
+                }
+                for (const std::string& problem : report.rdefProblems)
                 {
                     findings.push_back(prefix + problem);
                 }
@@ -1622,6 +2144,8 @@ int wmain(int argc, wchar_t** argv)
         {
             ++computeBlobs;
             computeTypedLoadInstructions += static_cast<unsigned long long>(report.loads.size());
+            computeTypedStoreInstructions += static_cast<unsigned long long>(report.stores.size());
+            computeUavAtomicInstructions += static_cast<unsigned long long>(report.atomics.size());
             ++computeFamilyBlobs[report.family];
             if (report.verdict == "genuine")
             {
@@ -1688,6 +2212,41 @@ int wmain(int argc, wchar_t** argv)
         output += "\n";
     }
 
+    struct MatrixRow
+    {
+        int shapeId = 0;
+        std::string api;
+        unsigned long long calls = 0;
+        unsigned long long retries = 0;
+        int blobIndex = -1;
+        std::string file;
+        std::string stage;
+        std::string verdict;
+        UINT32 sfi0 = 0;
+        std::string family;
+        std::string uav;
+        std::string bindingName;
+        std::string format;
+        std::string rdef;
+        std::string dxgi;
+        std::string formatClass;
+        unsigned loads = 0;
+        unsigned stores = 0;
+        unsigned atomics = 0;
+    };
+    struct FormatSummary
+    {
+        int rows = 0;
+        std::vector<int> blobs;
+        std::map<int, unsigned long long> shapeCalls;
+        unsigned long long loads = 0;
+        unsigned long long stores = 0;
+        unsigned long long atomics = 0;
+        std::vector<std::string> families;
+    };
+    std::vector<MatrixRow> matrixRows;
+    std::map<std::string, FormatSummary> formatSummaries;
+
     int graphicsShapes = 0;
     int graphicsShapesWithLinkageMismatch = 0;
     std::map<std::string, std::pair<int, unsigned long long>> computeShapesByFamily;
@@ -1714,6 +2273,52 @@ int wmain(int argc, wchar_t** argv)
                     auto& totals = computeShapesByFamily[report.family];
                     totals.first += 1;
                     totals.second += shape.calls;
+                    for (const Binding& binding : report.bindings)
+                    {
+                        if (binding.type != "UAV" ||
+                            (binding.loadCount == 0 && binding.storeCount == 0 && binding.atomicCount == 0))
+                        {
+                            continue;
+                        }
+                        MatrixRow row;
+                        row.shapeId = shape.shapeId;
+                        row.api = shape.api;
+                        row.calls = shape.calls;
+                        row.retries = shape.retries;
+                        row.blobIndex = ref.blobIndex;
+                        row.file = entry.displayPath;
+                        row.stage = report.stage;
+                        row.verdict = report.verdict;
+                        row.sfi0 = report.sfi0Flags;
+                        row.family = report.family;
+                        row.uav = binding.bind;
+                        row.bindingName = binding.name;
+                        row.format = binding.format;
+                        row.rdef = binding.rdefMatched ? binding.rdefFormat : "?";
+                        row.dxgi = binding.rdefMatched ? binding.dxgiFormat : "?";
+                        row.formatClass = (binding.format == "struct" || binding.format == "mixed")
+                            ? std::string("structured") : FormatClassOfBindingFormat(binding.format);
+                        row.loads = binding.loadCount;
+                        row.stores = binding.storeCount;
+                        row.atomics = binding.atomicCount;
+                        matrixRows.push_back(row);
+
+                        const std::string key = row.format + "\t" + row.rdef + "\t" + row.dxgi + "\t" + row.formatClass;
+                        FormatSummary& summary = formatSummaries[key];
+                        ++summary.rows;
+                        if (std::find(summary.blobs.begin(), summary.blobs.end(), row.blobIndex) == summary.blobs.end())
+                        {
+                            summary.blobs.push_back(row.blobIndex);
+                        }
+                        summary.shapeCalls[shape.shapeId] = shape.calls;
+                        summary.loads += row.loads;
+                        summary.stores += row.stores;
+                        summary.atomics += row.atomics;
+                        if (std::find(summary.families.begin(), summary.families.end(), row.family) == summary.families.end())
+                        {
+                            summary.families.push_back(row.family);
+                        }
+                    }
                 }
                 continue;
             }
@@ -1792,12 +2397,56 @@ int wmain(int argc, wchar_t** argv)
         output += "\n";
     }
 
+    if (!matrixRows.empty())
+    {
+        output += FormatString("typed-load-matrix: rows=%d\n", static_cast<int>(matrixRows.size()));
+        for (const MatrixRow& row : matrixRows)
+        {
+            output += FormatString(
+                "  row: shape=%d api=%s calls=%llu retries=%llu family=%s blob=blob[%d](%s) stage=%s verdict=%s sfi0=0x%08X uav=%s binding=%s format=%s rdef=%s dxgi=%s class=%s loads=%u stores=%u atomics=%u\n",
+                row.shapeId, row.api.c_str(), row.calls, row.retries, row.family.c_str(),
+                row.blobIndex, row.file.c_str(), row.stage.c_str(), row.verdict.c_str(),
+                static_cast<unsigned>(row.sfi0), row.uav.c_str(), row.bindingName.c_str(),
+                row.format.c_str(), row.rdef.c_str(), row.dxgi.c_str(), row.formatClass.c_str(),
+                row.loads, row.stores, row.atomics);
+        }
+        output += "  format-summary:\n";
+        for (const auto& item : formatSummaries)
+        {
+            const FormatSummary& summary = item.second;
+            unsigned long long calls = 0;
+            for (const auto& shapeCalls : summary.shapeCalls)
+            {
+                calls += shapeCalls.second;
+            }
+            const size_t p1 = item.first.find('\t');
+            const size_t p2 = item.first.find('\t', p1 == std::string::npos ? p1 : p1 + 1);
+            const size_t p3 = item.first.find('\t', p2 == std::string::npos ? p2 : p2 + 1);
+            const std::string format = item.first.substr(0, p1);
+            const std::string rdef = p1 == std::string::npos ? "?" : item.first.substr(p1 + 1, p2 - p1 - 1);
+            const std::string dxgi = (p2 == std::string::npos || p3 == std::string::npos)
+                ? "?" : item.first.substr(p2 + 1, p3 - p2 - 1);
+            const std::string formatClass = p3 == std::string::npos ? "?" : item.first.substr(p3 + 1);
+            output += FormatString(
+                "    format=%s rdef=%s dxgi=%s class=%s rows=%d blobs=%d shapes=%d calls=%llu loads=%llu stores=%llu atomics=%llu families=%s\n",
+                format.c_str(), rdef.c_str(), dxgi.c_str(), formatClass.c_str(),
+                summary.rows, static_cast<int>(summary.blobs.size()),
+                static_cast<int>(summary.shapeCalls.size()), calls,
+                summary.loads, summary.stores, summary.atomics,
+                summary.families.empty() ? "none" : JoinStrings(summary.families, ",").c_str());
+        }
+        output += "\n";
+    }
+
     output += "summary:\n";
     output += FormatString("  blobs: total=%d compute=%d graphics=%d other=%d\n",
         static_cast<int>(entries.size()), computeBlobs, graphicsBlobs, otherBlobs);
     output += FormatString("  checksum: valid=%d invalid=%d disassembly_failed=%d\n",
         checksumValid, checksumInvalid, disasmFailed);
     output += FormatString("  sfi0-note-crosscheck: ok=%d mismatched=%d\n", sfi0CrossOk, sfi0CrossBad);
+    output += FormatString(
+        "  rdef-crosscheck: bindings_matched=%d format_mismatched=%d unmatched=%d\n",
+        rdefBindingsMatched, rdefFormatMismatch, rdefBindingsUnmatched);
     output += FormatString(
         "  manifest-crosscheck: stage_refs=%d sfi0_mismatched=%d bytes_mismatched=%d stage_mismatched=%d\n",
         manifestRefsChecked, manifestSfi0Mismatch, manifestBytesMismatch, manifestStageMismatch);
@@ -1807,9 +2456,9 @@ int wmain(int argc, wchar_t** argv)
     {
         familyTexts.push_back(FormatString("%s=%d", entry.first.c_str(), entry.second));
     }
-    output += FormatString("  compute: blobs=%d typed_load_instructions=%llu genuine=%d over_marked=%d missing_flag=%d unknown=%d not_applicable=%d\n",
-        computeBlobs, computeTypedLoadInstructions, computeGenuine, computeOverMarked,
-        computeMissingFlag, computeUnknown, computeNotApplicable);
+    output += FormatString("  compute: blobs=%d typed_load_instructions=%llu typed_store_instructions=%llu uav_atomic_instructions=%llu genuine=%d over_marked=%d missing_flag=%d unknown=%d not_applicable=%d\n",
+        computeBlobs, computeTypedLoadInstructions, computeTypedStoreInstructions, computeUavAtomicInstructions,
+        computeGenuine, computeOverMarked, computeMissingFlag, computeUnknown, computeNotApplicable);
     output += FormatString("  compute-families: %s\n",
         familyTexts.empty() ? "none" : JoinStrings(familyTexts, ", ").c_str());
 

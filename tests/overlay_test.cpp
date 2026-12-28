@@ -17,6 +17,7 @@
 #include <wrl/client.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -62,6 +63,7 @@ namespace
         std::wstring testName;
         std::wstring manifestPath;
         int shapeId = 0;
+        bool allShapes = false;
         HRESULT expectedHr = E_INVALIDARG;
         bool haveAdapterLuid = false;
         LUID adapterLuid = {};
@@ -741,6 +743,39 @@ namespace
     {
         std::string text;
         return JsonString(value, &text) && ParseHexString(text, out);
+    }
+
+    bool JsonUInt(const JsonValue* value, unsigned long long maxValue, unsigned long long* out)
+    {
+        long long number = 0;
+        if (!JsonNumber(value, &number) || number < 0 ||
+            static_cast<unsigned long long>(number) > maxValue)
+        {
+            return false;
+        }
+        *out = static_cast<unsigned long long>(number);
+        return true;
+    }
+
+    bool JsonUIntField(const JsonValue* object, const char* key, unsigned long long maxValue,
+        unsigned long long* out)
+    {
+        return object != nullptr && JsonUInt(object->Find(key), maxValue, out);
+    }
+
+    bool JsonDouble(const JsonValue* value, double* out)
+    {
+        if (value == nullptr || value->kind != JsonValue::Kind::Number || out == nullptr)
+        {
+            return false;
+        }
+        *out = value->numberValue;
+        return true;
+    }
+
+    bool JsonDoubleField(const JsonValue* object, const char* key, double* out)
+    {
+        return object != nullptr && JsonDouble(object->Find(key), out);
     }
 
     bool ParseWideHex(const wchar_t* text, unsigned long long* out)
@@ -1598,6 +1633,16 @@ namespace
         desc.NumRenderTargets = 1;
         desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        D3D12_INPUT_ELEMENT_DESC inputElement = {};
+        inputElement.SemanticName = "POSITION";
+        inputElement.SemanticIndex = 0;
+        inputElement.Format = DXGI_FORMAT_R32G32B32_FLOAT;
+        inputElement.InputSlot = 0;
+        inputElement.AlignedByteOffset = 0;
+        inputElement.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+        inputElement.InstanceDataStepRate = 0;
+        desc.InputLayout.pInputElementDescs = &inputElement;
+        desc.InputLayout.NumElements = 1;
 
         ComPtr<ID3D12PipelineState> pso;
         hr = device->CreateGraphicsPipelineState(&desc, __uuidof(ID3D12PipelineState),
@@ -1711,6 +1756,8 @@ namespace
                     manifest.find("\"rtv_formats\":[") != std::string::npos &&
                     manifest.find("\"sample_desc\":{") != std::string::npos,
                 L"manifest includes recreatable graphics descriptor fields");
+            Check(ctx, manifest.find("\"input_layout\":{\"num_elements\":1,\"elements\":[{\"semantic_name\":\"POSITION\",\"semantic_index\":0,\"format\":6,\"input_slot\":0,\"aligned_byte_offset\":0,\"input_slot_class\":0,\"instance_data_step_rate\":0}]}") != std::string::npos,
+                L"manifest includes recreatable input layout");
             Check(ctx, manifest.find("\"flags\":\"0x1\"") != std::string::npos,
                 L"manifest includes compute descriptor flags");
         }
@@ -2172,6 +2219,558 @@ namespace
         return 0;
     }
 
+    bool ReadManifestBlob(TestContext& ctx, const std::wstring& manifestDir, const JsonValue* fileValue,
+        const JsonValue* sizeValue, const JsonValue* hashValue, const std::wstring& label,
+        std::vector<BYTE>* outBlob, bool* harnessError)
+    {
+        std::string relativeFile;
+        long long expectedSize = 0;
+        if (!JsonString(fileValue, &relativeFile) || relativeFile.empty() ||
+            !JsonNumber(sizeValue, &expectedSize) || expectedSize <= 0)
+        {
+            Print(L"harness: %s has no captured blob file/size\n", label.c_str());
+            *harnessError = true;
+            return false;
+        }
+        const std::wstring path = JoinRelativePath(manifestDir, relativeFile);
+        std::string bytes;
+        if (!ReadAllBytes(path, bytes))
+        {
+            Print(L"harness: could not read %s blob %s (GetLastError=%lu)\n",
+                label.c_str(), path.c_str(), GetLastError());
+            *harnessError = true;
+            return false;
+        }
+        outBlob->assign(bytes.begin(), bytes.end());
+        const std::wstring sizeLabel = label + L" blob size matches manifest";
+        Check(ctx, outBlob->size() == static_cast<size_t>(expectedSize), sizeLabel.c_str());
+        unsigned long long expectedHash = 0;
+        if (JsonHex(hashValue, &expectedHash))
+        {
+            const std::wstring hashLabel = label + L" blob hash matches manifest";
+            Check(ctx, expectedHash == Fnv1a64(*outBlob), hashLabel.c_str());
+        }
+        return true;
+    }
+
+    struct ReplayStageBlob
+    {
+        std::string name;
+        std::vector<BYTE> bytes;
+    };
+
+    bool LoadReplayStages(TestContext& ctx, const JsonValue& selected, const std::wstring& manifestDir,
+        std::vector<ReplayStageBlob>* outStages, bool* harnessError)
+    {
+        const JsonValue* stages = selected.Find("shader_stages");
+        if (stages == nullptr || stages->kind != JsonValue::Kind::Array || stages->arrayValue.empty())
+        {
+            Print(L"harness: selected shape has no shader_stages array\n");
+            *harnessError = true;
+            return false;
+        }
+        for (const JsonValue& stage : stages->arrayValue)
+        {
+            std::string stageName;
+            long long shaderBytes = 0;
+            long long shaderFault = 0;
+            if (!JsonString(stage.Find("stage"), &stageName) || stageName.empty() ||
+                !JsonNumber(stage.Find("bytes"), &shaderBytes) || shaderBytes <= 0 ||
+                !JsonNumber(stage.Find("fault"), &shaderFault))
+            {
+                Print(L"harness: shader stage has invalid stage/bytes/fault fields\n");
+                *harnessError = true;
+                return false;
+            }
+            if (shaderFault != 0)
+            {
+                Print(L"harness: %hs shader blob was faulted during dump; cannot replay\n",
+                    stageName.c_str());
+                *harnessError = true;
+                return false;
+            }
+            for (const ReplayStageBlob& existing : *outStages)
+            {
+                if (existing.name == stageName)
+                {
+                    Print(L"harness: duplicate %hs shader stage in selected shape\n",
+                        stageName.c_str());
+                    *harnessError = true;
+                    return false;
+                }
+            }
+            ReplayStageBlob blob;
+            blob.name = stageName;
+            const std::wstring label(stageName.begin(), stageName.end());
+            if (!ReadManifestBlob(ctx, manifestDir, stage.Find("file"), stage.Find("bytes"),
+                    stage.Find("hash"), label + L" shader", &blob.bytes, harnessError))
+            {
+                return false;
+            }
+            outStages->push_back(std::move(blob));
+        }
+        return true;
+    }
+
+    struct ReplayShapeInfo
+    {
+        std::string apiName;
+        long long shapeId = 0;
+        long long calls = 0;
+        long long retries = 0;
+        long long nodeMask = 0;
+        long long rootSigNodeMask = 0;
+        unsigned long long flags = 0;
+        std::vector<BYTE> rootSigBlob;
+        std::vector<ReplayStageBlob> stages;
+    };
+
+    bool LoadReplayShape(TestContext& ctx, const JsonValue& selected, const std::wstring& manifestDir,
+        ReplayShapeInfo* out, bool* harnessError)
+    {
+        long long cachedBytes = 0;
+        long long rootSigBytes = 0;
+        if (!JsonString(selected.Find("api"), &out->apiName) ||
+            !JsonNumber(selected.Find("shape_id"), &out->shapeId) ||
+            !JsonNumber(selected.Find("calls"), &out->calls) ||
+            !JsonNumber(selected.Find("retries"), &out->retries) ||
+            !JsonNumber(selected.Find("node_mask"), &out->nodeMask) ||
+            !JsonNumber(selected.Find("root_sig_node_mask"), &out->rootSigNodeMask) ||
+            !JsonNumber(selected.Find("cached_pso_bytes"), &cachedBytes) ||
+            !JsonNumber(selected.Find("root_sig_bytes"), &rootSigBytes))
+        {
+            Print(L"harness: selected shape is missing numeric descriptor fields\n");
+            *harnessError = true;
+            return false;
+        }
+        if (!JsonHex(selected.Find("flags"), &out->flags))
+        {
+            Print(L"harness: selected shape has invalid flags\n");
+            *harnessError = true;
+            return false;
+        }
+        if (cachedBytes != 0)
+        {
+            Print(L"harness: selected shape has a cached PSO blob (%lld bytes); replay supports uncached shapes only\n",
+                cachedBytes);
+            *harnessError = true;
+            return false;
+        }
+        if (out->nodeMask < 0 || out->nodeMask > 0xFFFFFFFFLL ||
+            out->rootSigNodeMask < 0 || out->rootSigNodeMask > 0xFFFFFFFFLL ||
+            rootSigBytes <= 0 || out->flags > 0xFFFFFFFFULL)
+        {
+            Print(L"harness: selected shape descriptor values are out of range\n");
+            *harnessError = true;
+            return false;
+        }
+        std::string rootSigFile;
+        if (!JsonString(selected.Find("root_sig_file"), &rootSigFile) || rootSigFile.empty())
+        {
+            Print(L"harness: selected shape has no captured root signature file\n");
+            *harnessError = true;
+            return false;
+        }
+        if (!ReadManifestBlob(ctx, manifestDir, selected.Find("root_sig_file"),
+                selected.Find("root_sig_bytes"), selected.Find("root_sig_hash"),
+                L"root signature", &out->rootSigBlob, harnessError))
+        {
+            return false;
+        }
+        if (!LoadReplayStages(ctx, selected, manifestDir, &out->stages, harnessError))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    const ReplayStageBlob* FindComputeStage(const ReplayShapeInfo& shape, bool* harnessError)
+    {
+        const ReplayStageBlob* cs = nullptr;
+        for (const ReplayStageBlob& stage : shape.stages)
+        {
+            if (stage.name != "CS" || cs != nullptr)
+            {
+                Print(L"harness: compute shape_id=%lld has unexpected shader stages\n",
+                    shape.shapeId);
+                *harnessError = true;
+                return nullptr;
+            }
+            cs = &stage;
+        }
+        if (cs == nullptr)
+        {
+            Print(L"harness: compute shape_id=%lld has no CS shader stage\n", shape.shapeId);
+            *harnessError = true;
+        }
+        return cs;
+    }
+
+    std::wstring JoinStageNames(const std::vector<ReplayStageBlob>& stages)
+    {
+        std::wstring result;
+        for (size_t i = 0; i < stages.size(); ++i)
+        {
+            if (i != 0)
+            {
+                result += L"|";
+            }
+            result += std::wstring(stages[i].name.begin(), stages[i].name.end());
+        }
+        return result;
+    }
+
+    bool ReadUIntField(const JsonValue* object, const char* key, unsigned long long maxValue,
+        unsigned long long* out, bool* harnessError)
+    {
+        if (!JsonUIntField(object, key, maxValue, out))
+        {
+            Print(L"harness: graphics shape has invalid numeric field '%hs'\n", key);
+            *harnessError = true;
+            return false;
+        }
+        return true;
+    }
+
+    bool ReadIntField(const JsonValue* object, const char* key, long long minValue, long long maxValue,
+        long long* out, bool* harnessError)
+    {
+        if (object == nullptr || !JsonNumber(object->Find(key), out) ||
+            *out < minValue || *out > maxValue)
+        {
+            Print(L"harness: graphics shape has invalid integer field '%hs'\n", key);
+            *harnessError = true;
+            return false;
+        }
+        return true;
+    }
+
+    bool ReadDoubleField(const JsonValue* object, const char* key, double* out, bool* harnessError)
+    {
+        if (!JsonDoubleField(object, key, out))
+        {
+            Print(L"harness: graphics shape has invalid float field '%hs'\n", key);
+            *harnessError = true;
+            return false;
+        }
+        return true;
+    }
+
+    /*Backing storage for pointer-bearing graphics descriptors built while
+     *parsing the manifest. Keeps the structs and their semantic-name strings
+     *alive until CreateGraphicsPipelineState returns.*/
+    struct ReplayGraphicsState
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+        std::vector<std::string> soSemanticNames;
+        std::vector<D3D12_SO_DECLARATION_ENTRY> soEntries;
+        std::vector<UINT> soStrides;
+        std::vector<std::string> inputSemanticNames;
+        std::vector<D3D12_INPUT_ELEMENT_DESC> inputElements;
+        bool inputLayoutFromManifest = false;
+    };
+
+    bool ParseGraphicsDesc(const JsonValue& selected, ReplayGraphicsState* state, bool* harnessError)
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc = state->desc;
+        const JsonValue* blend = selected.Find("blend_state");
+        const JsonValue* raster = selected.Find("rasterizer_state");
+        const JsonValue* depthStencil = selected.Find("depth_stencil_state");
+        const JsonValue* sampleDesc = selected.Find("sample_desc");
+        const JsonValue* streamOutput = selected.Find("stream_output");
+        if (blend == nullptr || raster == nullptr || depthStencil == nullptr ||
+            sampleDesc == nullptr || streamOutput == nullptr)
+        {
+            Print(L"harness: graphics shape is missing descriptor state objects\n");
+            *harnessError = true;
+            return false;
+        }
+
+        unsigned long long u = 0;
+        long long i = 0;
+        double d = 0.0;
+
+        if (!ReadUIntField(blend, "alpha_to_coverage", 1, &u, harnessError)) return false;
+        desc.BlendState.AlphaToCoverageEnable = u != 0;
+        if (!ReadUIntField(blend, "independent_blend", 1, &u, harnessError)) return false;
+        desc.BlendState.IndependentBlendEnable = u != 0;
+        const JsonValue* renderTargets = blend->Find("render_target");
+        if (renderTargets == nullptr || renderTargets->kind != JsonValue::Kind::Array ||
+            renderTargets->arrayValue.size() != 8)
+        {
+            Print(L"harness: graphics shape has invalid blend_state.render_target\n");
+            *harnessError = true;
+            return false;
+        }
+        for (size_t rtIndex = 0; rtIndex < 8; ++rtIndex)
+        {
+            const JsonValue& rt = renderTargets->arrayValue[rtIndex];
+            D3D12_RENDER_TARGET_BLEND_DESC& target = desc.BlendState.RenderTarget[rtIndex];
+            if (!ReadUIntField(&rt, "blend_enable", 1, &u, harnessError)) return false;
+            target.BlendEnable = u != 0;
+            if (!ReadUIntField(&rt, "logic_op_enable", 1, &u, harnessError)) return false;
+            target.LogicOpEnable = u != 0;
+            if (!ReadUIntField(&rt, "src_blend", 0xFF, &u, harnessError)) return false;
+            target.SrcBlend = static_cast<D3D12_BLEND>(u);
+            if (!ReadUIntField(&rt, "dest_blend", 0xFF, &u, harnessError)) return false;
+            target.DestBlend = static_cast<D3D12_BLEND>(u);
+            if (!ReadUIntField(&rt, "blend_op", 0xFF, &u, harnessError)) return false;
+            target.BlendOp = static_cast<D3D12_BLEND_OP>(u);
+            if (!ReadUIntField(&rt, "src_blend_alpha", 0xFF, &u, harnessError)) return false;
+            target.SrcBlendAlpha = static_cast<D3D12_BLEND>(u);
+            if (!ReadUIntField(&rt, "dest_blend_alpha", 0xFF, &u, harnessError)) return false;
+            target.DestBlendAlpha = static_cast<D3D12_BLEND>(u);
+            if (!ReadUIntField(&rt, "blend_op_alpha", 0xFF, &u, harnessError)) return false;
+            target.BlendOpAlpha = static_cast<D3D12_BLEND_OP>(u);
+            if (!ReadUIntField(&rt, "logic_op", 0xFF, &u, harnessError)) return false;
+            target.LogicOp = static_cast<D3D12_LOGIC_OP>(u);
+            if (!ReadUIntField(&rt, "render_target_write_mask", 0xFF, &u, harnessError)) return false;
+            target.RenderTargetWriteMask = static_cast<UINT8>(u);
+        }
+
+        if (!ReadUIntField(raster, "fill_mode", 0xFF, &u, harnessError)) return false;
+        desc.RasterizerState.FillMode = static_cast<D3D12_FILL_MODE>(u);
+        if (!ReadUIntField(raster, "cull_mode", 0xFF, &u, harnessError)) return false;
+        desc.RasterizerState.CullMode = static_cast<D3D12_CULL_MODE>(u);
+        if (!ReadUIntField(raster, "front_counter_clockwise", 1, &u, harnessError)) return false;
+        desc.RasterizerState.FrontCounterClockwise = u != 0;
+        if (!ReadIntField(raster, "depth_bias", INT_MIN, INT_MAX, &i, harnessError)) return false;
+        desc.RasterizerState.DepthBias = static_cast<INT>(i);
+        if (!ReadDoubleField(raster, "depth_bias_clamp", &d, harnessError)) return false;
+        desc.RasterizerState.DepthBiasClamp = static_cast<float>(d);
+        if (!ReadDoubleField(raster, "slope_scaled_depth_bias", &d, harnessError)) return false;
+        desc.RasterizerState.SlopeScaledDepthBias = static_cast<float>(d);
+        if (!ReadUIntField(raster, "depth_clip_enable", 1, &u, harnessError)) return false;
+        desc.RasterizerState.DepthClipEnable = u != 0;
+        if (!ReadUIntField(raster, "multisample_enable", 1, &u, harnessError)) return false;
+        desc.RasterizerState.MultisampleEnable = u != 0;
+        if (!ReadUIntField(raster, "antialiased_line_enable", 1, &u, harnessError)) return false;
+        desc.RasterizerState.AntialiasedLineEnable = u != 0;
+        if (!ReadUIntField(raster, "forced_sample_count", 0xFFFFFFFFULL, &u, harnessError)) return false;
+        desc.RasterizerState.ForcedSampleCount = static_cast<UINT>(u);
+        if (!ReadUIntField(raster, "conservative_raster", 0xFF, &u, harnessError)) return false;
+        desc.RasterizerState.ConservativeRaster =
+            static_cast<D3D12_CONSERVATIVE_RASTERIZATION_MODE>(u);
+
+        if (!ReadUIntField(depthStencil, "depth_enable", 1, &u, harnessError)) return false;
+        desc.DepthStencilState.DepthEnable = u != 0;
+        if (!ReadUIntField(depthStencil, "depth_write_mask", 0xFF, &u, harnessError)) return false;
+        desc.DepthStencilState.DepthWriteMask = static_cast<D3D12_DEPTH_WRITE_MASK>(u);
+        if (!ReadUIntField(depthStencil, "depth_func", 0xFF, &u, harnessError)) return false;
+        desc.DepthStencilState.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(u);
+        if (!ReadUIntField(depthStencil, "stencil_enable", 1, &u, harnessError)) return false;
+        desc.DepthStencilState.StencilEnable = u != 0;
+        if (!ReadUIntField(depthStencil, "stencil_read_mask", 0xFF, &u, harnessError)) return false;
+        desc.DepthStencilState.StencilReadMask = static_cast<UINT8>(u);
+        if (!ReadUIntField(depthStencil, "stencil_write_mask", 0xFF, &u, harnessError)) return false;
+        desc.DepthStencilState.StencilWriteMask = static_cast<UINT8>(u);
+        const JsonValue* frontFace = depthStencil->Find("front_face");
+        const JsonValue* backFace = depthStencil->Find("back_face");
+        if (frontFace == nullptr || backFace == nullptr)
+        {
+            Print(L"harness: graphics shape has invalid depth_stencil_state faces\n");
+            *harnessError = true;
+            return false;
+        }
+        if (!ReadUIntField(frontFace, "stencil_fail_op", 0xFF, &u, harnessError)) return false;
+        desc.DepthStencilState.FrontFace.StencilFailOp = static_cast<D3D12_STENCIL_OP>(u);
+        if (!ReadUIntField(frontFace, "stencil_depth_fail_op", 0xFF, &u, harnessError)) return false;
+        desc.DepthStencilState.FrontFace.StencilDepthFailOp = static_cast<D3D12_STENCIL_OP>(u);
+        if (!ReadUIntField(frontFace, "stencil_pass_op", 0xFF, &u, harnessError)) return false;
+        desc.DepthStencilState.FrontFace.StencilPassOp = static_cast<D3D12_STENCIL_OP>(u);
+        if (!ReadUIntField(frontFace, "stencil_func", 0xFF, &u, harnessError)) return false;
+        desc.DepthStencilState.FrontFace.StencilFunc = static_cast<D3D12_COMPARISON_FUNC>(u);
+        if (!ReadUIntField(backFace, "stencil_fail_op", 0xFF, &u, harnessError)) return false;
+        desc.DepthStencilState.BackFace.StencilFailOp = static_cast<D3D12_STENCIL_OP>(u);
+        if (!ReadUIntField(backFace, "stencil_depth_fail_op", 0xFF, &u, harnessError)) return false;
+        desc.DepthStencilState.BackFace.StencilDepthFailOp = static_cast<D3D12_STENCIL_OP>(u);
+        if (!ReadUIntField(backFace, "stencil_pass_op", 0xFF, &u, harnessError)) return false;
+        desc.DepthStencilState.BackFace.StencilPassOp = static_cast<D3D12_STENCIL_OP>(u);
+        if (!ReadUIntField(backFace, "stencil_func", 0xFF, &u, harnessError)) return false;
+        desc.DepthStencilState.BackFace.StencilFunc = static_cast<D3D12_COMPARISON_FUNC>(u);
+
+        if (!ReadUIntField(&selected, "ib_strip_cut_value", 0xFF, &u, harnessError)) return false;
+        desc.IBStripCutValue = static_cast<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>(u);
+        if (!ReadUIntField(&selected, "primitive_topology_type", 0xFF, &u, harnessError)) return false;
+        desc.PrimitiveTopologyType = static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(u);
+        if (!ReadUIntField(&selected, "num_render_targets", 8, &u, harnessError)) return false;
+        desc.NumRenderTargets = static_cast<UINT>(u);
+        const JsonValue* rtvFormats = selected.Find("rtv_formats");
+        if (rtvFormats == nullptr || rtvFormats->kind != JsonValue::Kind::Array ||
+            rtvFormats->arrayValue.size() != 8)
+        {
+            Print(L"harness: graphics shape has invalid rtv_formats\n");
+            *harnessError = true;
+            return false;
+        }
+        for (size_t formatIndex = 0; formatIndex < 8; ++formatIndex)
+        {
+            if (!JsonUInt(&rtvFormats->arrayValue[formatIndex], 0xFFFF, &u))
+            {
+                Print(L"harness: graphics shape has invalid rtv_formats entry\n");
+                *harnessError = true;
+                return false;
+            }
+            desc.RTVFormats[formatIndex] = static_cast<DXGI_FORMAT>(u);
+        }
+        if (!ReadUIntField(&selected, "dsv_format", 0xFFFF, &u, harnessError)) return false;
+        desc.DSVFormat = static_cast<DXGI_FORMAT>(u);
+        if (!ReadUIntField(sampleDesc, "count", 0xFFFFFFFFULL, &u, harnessError)) return false;
+        desc.SampleDesc.Count = static_cast<UINT>(u);
+        if (!ReadUIntField(sampleDesc, "quality", 0xFFFFFFFFULL, &u, harnessError)) return false;
+        desc.SampleDesc.Quality = static_cast<UINT>(u);
+        unsigned long long sampleMask = 0;
+        if (!JsonHex(selected.Find("sample_mask"), &sampleMask) || sampleMask > 0xFFFFFFFFULL)
+        {
+            Print(L"harness: graphics shape has invalid sample_mask\n");
+            *harnessError = true;
+            return false;
+        }
+        desc.SampleMask = static_cast<UINT>(sampleMask);
+
+        if (!ReadUIntField(streamOutput, "num_entries", 32, &u, harnessError)) return false;
+        const unsigned long long numEntries = u;
+        if (!ReadUIntField(streamOutput, "num_strides", 16, &u, harnessError)) return false;
+        const unsigned long long numStrides = u;
+        if (!ReadUIntField(streamOutput, "rasterized_stream", 0xFFFFFFFFULL, &u, harnessError)) return false;
+        const unsigned long long rasterizedStream = u;
+        const JsonValue* declarations = streamOutput->Find("declaration");
+        const JsonValue* strides = streamOutput->Find("buffer_strides");
+        if (declarations == nullptr || declarations->kind != JsonValue::Kind::Array ||
+            declarations->arrayValue.size() != numEntries ||
+            strides == nullptr || strides->kind != JsonValue::Kind::Array ||
+            strides->arrayValue.size() != numStrides)
+        {
+            Print(L"harness: graphics shape has invalid stream_output arrays\n");
+            *harnessError = true;
+            return false;
+        }
+        state->soSemanticNames.reserve(declarations->arrayValue.size());
+        state->soEntries.reserve(declarations->arrayValue.size());
+        for (const JsonValue& declaration : declarations->arrayValue)
+        {
+            std::string semanticName;
+            if (!JsonString(declaration.Find("semantic_name"), &semanticName))
+            {
+                Print(L"harness: stream_output declaration has no semantic_name\n");
+                *harnessError = true;
+                return false;
+            }
+            D3D12_SO_DECLARATION_ENTRY entry = {};
+            state->soSemanticNames.push_back(semanticName);
+            entry.SemanticName = state->soSemanticNames.back().c_str();
+            if (!ReadUIntField(&declaration, "semantic_index", 0xFFFFFFFFULL, &u, harnessError)) return false;
+            entry.SemanticIndex = static_cast<UINT>(u);
+            if (!ReadUIntField(&declaration, "start_component", 0xFF, &u, harnessError)) return false;
+            entry.StartComponent = static_cast<BYTE>(u);
+            if (!ReadUIntField(&declaration, "component_count", 0xFF, &u, harnessError)) return false;
+            entry.ComponentCount = static_cast<BYTE>(u);
+            if (!ReadUIntField(&declaration, "output_slot", 0xFF, &u, harnessError)) return false;
+            entry.OutputSlot = static_cast<BYTE>(u);
+            state->soEntries.push_back(entry);
+        }
+        state->soStrides.reserve(strides->arrayValue.size());
+        for (const JsonValue& stride : strides->arrayValue)
+        {
+            if (!JsonUInt(&stride, 0xFFFFFFFFULL, &u))
+            {
+                Print(L"harness: stream_output buffer stride is invalid\n");
+                *harnessError = true;
+                return false;
+            }
+            state->soStrides.push_back(static_cast<UINT>(u));
+        }
+        desc.StreamOutput.pSODeclaration = state->soEntries.empty() ? nullptr : state->soEntries.data();
+        desc.StreamOutput.NumEntries = static_cast<UINT>(state->soEntries.size());
+        desc.StreamOutput.pBufferStrides = state->soStrides.empty() ? nullptr : state->soStrides.data();
+        desc.StreamOutput.NumStrides = static_cast<UINT>(state->soStrides.size());
+        desc.StreamOutput.RasterizedStream = static_cast<UINT>(rasterizedStream);
+
+        const JsonValue* inputLayout = selected.Find("input_layout");
+        if (inputLayout == nullptr)
+        {
+            /*Older manifests did not capture the input layout. Replay with an
+             *empty layout and flag it in the output instead of guessing.*/
+            state->inputLayoutFromManifest = false;
+            desc.InputLayout.pInputElementDescs = nullptr;
+            desc.InputLayout.NumElements = 0;
+            return true;
+        }
+        if (inputLayout->kind != JsonValue::Kind::Object)
+        {
+            Print(L"harness: graphics shape has invalid input_layout\n");
+            *harnessError = true;
+            return false;
+        }
+        if (!ReadUIntField(inputLayout, "num_elements", 64, &u, harnessError)) return false;
+        const unsigned long long numElements = u;
+        const JsonValue* elements = inputLayout->Find("elements");
+        if (elements == nullptr || elements->kind != JsonValue::Kind::Array ||
+            elements->arrayValue.size() != numElements)
+        {
+            Print(L"harness: graphics shape has invalid input_layout.elements\n");
+            *harnessError = true;
+            return false;
+        }
+        state->inputSemanticNames.reserve(elements->arrayValue.size());
+        state->inputElements.reserve(elements->arrayValue.size());
+        for (const JsonValue& element : elements->arrayValue)
+        {
+            std::string semanticName;
+            if (!JsonString(element.Find("semantic_name"), &semanticName))
+            {
+                Print(L"harness: input_layout element has no semantic_name\n");
+                *harnessError = true;
+                return false;
+            }
+            D3D12_INPUT_ELEMENT_DESC entry = {};
+            state->inputSemanticNames.push_back(semanticName);
+            entry.SemanticName = state->inputSemanticNames.back().c_str();
+            if (!ReadUIntField(&element, "semantic_index", 0xFFFFFFFFULL, &u, harnessError)) return false;
+            entry.SemanticIndex = static_cast<UINT>(u);
+            if (!ReadUIntField(&element, "format", 0xFFFF, &u, harnessError)) return false;
+            entry.Format = static_cast<DXGI_FORMAT>(u);
+            if (!ReadUIntField(&element, "input_slot", 0xFFFFFFFFULL, &u, harnessError)) return false;
+            entry.InputSlot = static_cast<UINT>(u);
+            if (!ReadUIntField(&element, "aligned_byte_offset", 0xFFFFFFFFULL, &u, harnessError)) return false;
+            entry.AlignedByteOffset = static_cast<UINT>(u);
+            if (!ReadUIntField(&element, "input_slot_class", 0xFF, &u, harnessError)) return false;
+            entry.InputSlotClass = static_cast<D3D12_INPUT_CLASSIFICATION>(u);
+            if (!ReadUIntField(&element, "instance_data_step_rate", 0xFFFFFFFFULL, &u, harnessError)) return false;
+            entry.InstanceDataStepRate = static_cast<UINT>(u);
+            state->inputElements.push_back(entry);
+        }
+        desc.InputLayout.pInputElementDescs =
+            state->inputElements.empty() ? nullptr : state->inputElements.data();
+        desc.InputLayout.NumElements = static_cast<UINT>(state->inputElements.size());
+        state->inputLayoutFromManifest = true;
+        return true;
+    }
+
+    bool AssignGraphicsStages(const ReplayShapeInfo& shape, ReplayGraphicsState* state,
+        bool* harnessError)
+    {
+        for (const ReplayStageBlob& stage : shape.stages)
+        {
+            D3D12_SHADER_BYTECODE* target = nullptr;
+            if (stage.name == "VS") target = &state->desc.VS;
+            else if (stage.name == "PS") target = &state->desc.PS;
+            else if (stage.name == "DS") target = &state->desc.DS;
+            else if (stage.name == "HS") target = &state->desc.HS;
+            else if (stage.name == "GS") target = &state->desc.GS;
+            if (target == nullptr)
+            {
+                Print(L"harness: graphics shape_id=%lld has unsupported shader stage %hs\n",
+                    shape.shapeId, stage.name.c_str());
+                *harnessError = true;
+                return false;
+            }
+            target->pShaderBytecode = stage.bytes.data();
+            target->BytecodeLength = stage.bytes.size();
+        }
+        return true;
+    }
+
     int TestRealPsoDumpReplay(TestContext& ctx, const Api& api)
     {
         if (ctx.manifestPath.empty())
@@ -2202,180 +2801,76 @@ namespace
             return 2;
         }
 
-        const JsonValue* selected = nullptr;
-        long long bestCalls = -1;
-        long long bestRetries = -1;
-        for (const JsonValue& candidate : failedList->arrayValue)
+        std::vector<const JsonValue*> selectedShapes;
+        if (ctx.allShapes)
         {
-            long long shapeId = 0;
-            if (!JsonNumber(candidate.Find("shape_id"), &shapeId))
+            for (const JsonValue& candidate : failedList->arrayValue)
             {
-                continue;
-            }
-            std::string apiName;
-            JsonString(candidate.Find("api"), &apiName);
-            if (ctx.shapeId > 0)
-            {
-                if (shapeId == ctx.shapeId)
+                std::string apiName;
+                if (!JsonString(candidate.Find("api"), &apiName) ||
+                    (apiName != "CreateComputePipelineState" &&
+                     apiName != "CreateGraphicsPipelineState"))
                 {
-                    selected = &candidate;
-                    break;
+                    continue;
+                }
+                selectedShapes.push_back(&candidate);
+            }
+            if (selectedShapes.empty())
+            {
+                Print(L"harness: manifest contains no replayable failed PSO shapes\n");
+                return 2;
+            }
+        }
+        else
+        {
+            const JsonValue* selected = nullptr;
+            long long bestCalls = -1;
+            long long bestRetries = -1;
+            for (const JsonValue& candidate : failedList->arrayValue)
+            {
+                long long shapeId = 0;
+                if (!JsonNumber(candidate.Find("shape_id"), &shapeId))
+                {
+                    continue;
+                }
+                std::string apiName;
+                JsonString(candidate.Find("api"), &apiName);
+                if (ctx.shapeId > 0)
+                {
+                    if (shapeId == ctx.shapeId)
+                    {
+                        selected = &candidate;
+                        break;
+                    }
+                }
+                else if (apiName == "CreateComputePipelineState")
+                {
+                    long long calls = 0;
+                    long long retries = 0;
+                    JsonNumber(candidate.Find("calls"), &calls);
+                    JsonNumber(candidate.Find("retries"), &retries);
+                    if (selected == nullptr || calls > bestCalls ||
+                        (calls == bestCalls && retries > bestRetries))
+                    {
+                        selected = &candidate;
+                        bestCalls = calls;
+                        bestRetries = retries;
+                    }
                 }
             }
-            else if (apiName == "CreateComputePipelineState")
+            if (selected == nullptr)
             {
-                long long calls = 0;
-                long long retries = 0;
-                JsonNumber(candidate.Find("calls"), &calls);
-                JsonNumber(candidate.Find("retries"), &retries);
-                if (selected == nullptr || calls > bestCalls ||
-                    (calls == bestCalls && retries > bestRetries))
+                if (ctx.shapeId > 0)
                 {
-                    selected = &candidate;
-                    bestCalls = calls;
-                    bestRetries = retries;
+                    Print(L"harness: shape_id %d not found in manifest\n", ctx.shapeId);
                 }
+                else
+                {
+                    Print(L"harness: manifest contains no failed compute PSO shapes\n");
+                }
+                return 2;
             }
-        }
-        if (selected == nullptr)
-        {
-            if (ctx.shapeId > 0)
-            {
-                Print(L"harness: shape_id %d not found in manifest\n", ctx.shapeId);
-            }
-            else
-            {
-                Print(L"harness: manifest contains no failed compute PSO shapes\n");
-            }
-            return 2;
-        }
-
-        std::string apiName;
-        if (!JsonString(selected->Find("api"), &apiName) || apiName != "CreateComputePipelineState")
-        {
-            Print(L"harness: selected shape is not a failed compute PSO (%hs)\n",
-                apiName.empty() ? "missing api" : apiName.c_str());
-            return 2;
-        }
-        long long shapeId = 0;
-        long long calls = 0;
-        long long retries = 0;
-        long long nodeMask = 0;
-        long long rootSigNodeMask = 0;
-        long long cachedBytes = 0;
-        long long rootSigBytes = 0;
-        if (!JsonNumber(selected->Find("shape_id"), &shapeId) ||
-            !JsonNumber(selected->Find("calls"), &calls) ||
-            !JsonNumber(selected->Find("retries"), &retries) ||
-            !JsonNumber(selected->Find("node_mask"), &nodeMask) ||
-            !JsonNumber(selected->Find("root_sig_node_mask"), &rootSigNodeMask) ||
-            !JsonNumber(selected->Find("cached_pso_bytes"), &cachedBytes) ||
-            !JsonNumber(selected->Find("root_sig_bytes"), &rootSigBytes))
-        {
-            Print(L"harness: selected shape is missing numeric descriptor fields\n");
-            return 2;
-        }
-        unsigned long long flags = 0;
-        if (!JsonHex(selected->Find("flags"), &flags))
-        {
-            Print(L"harness: selected shape has invalid flags\n");
-            return 2;
-        }
-        if (cachedBytes != 0)
-        {
-            Print(L"harness: selected shape has a cached PSO blob (%lld bytes); replay supports uncached shapes only\n",
-                cachedBytes);
-            return 2;
-        }
-        if (nodeMask < 0 || nodeMask > 0xFFFFFFFFLL ||
-            rootSigNodeMask < 0 || rootSigNodeMask > 0xFFFFFFFFLL ||
-            rootSigBytes <= 0 || flags > 0xFFFFFFFFULL)
-        {
-            Print(L"harness: selected shape descriptor values are out of range\n");
-            return 2;
-        }
-
-        std::string rootSigFile;
-        if (!JsonString(selected->Find("root_sig_file"), &rootSigFile) || rootSigFile.empty())
-        {
-            Print(L"harness: selected shape has no captured root signature file\n");
-            return 2;
-        }
-        const std::wstring manifestDir = ParentDirectory(ctx.manifestPath);
-        const std::wstring rootSigPath = JoinRelativePath(manifestDir, rootSigFile);
-        std::string rootSigBlob;
-        if (!ReadAllBytes(rootSigPath, rootSigBlob))
-        {
-            Print(L"harness: could not read root signature blob %s (GetLastError=%lu)\n",
-                rootSigPath.c_str(), GetLastError());
-            return 2;
-        }
-        Check(ctx, rootSigBlob.size() == static_cast<size_t>(rootSigBytes),
-            L"root signature blob size matches manifest");
-        const std::vector<BYTE> rootSigBytesForHash(rootSigBlob.begin(), rootSigBlob.end());
-        unsigned long long rootSigHash = 0;
-        if (JsonHex(selected->Find("root_sig_hash"), &rootSigHash))
-        {
-            Check(ctx, rootSigHash == Fnv1a64(rootSigBytesForHash),
-                L"root signature blob hash matches manifest");
-        }
-
-        const JsonValue* stages = selected->Find("shader_stages");
-        if (stages == nullptr || stages->kind != JsonValue::Kind::Array)
-        {
-            Print(L"harness: selected shape has no shader_stages array\n");
-            return 2;
-        }
-        const JsonValue* csStage = nullptr;
-        for (const JsonValue& stage : stages->arrayValue)
-        {
-            std::string stageName;
-            if (JsonString(stage.Find("stage"), &stageName) && stageName == "CS")
-            {
-                csStage = &stage;
-                break;
-            }
-        }
-        if (csStage == nullptr)
-        {
-            Print(L"harness: selected compute shape has no CS shader stage\n");
-            return 2;
-        }
-        long long shaderBytes = 0;
-        long long shaderFault = 0;
-        if (!JsonNumber(csStage->Find("bytes"), &shaderBytes) ||
-            !JsonNumber(csStage->Find("fault"), &shaderFault) || shaderBytes <= 0)
-        {
-            Print(L"harness: CS shader stage has invalid bytes/fault fields\n");
-            return 2;
-        }
-        if (shaderFault != 0)
-        {
-            Print(L"harness: CS shader blob was faulted during dump; cannot replay\n");
-            return 2;
-        }
-        std::string shaderFile;
-        if (!JsonString(csStage->Find("file"), &shaderFile) || shaderFile.empty())
-        {
-            Print(L"harness: CS shader stage has no captured shader file\n");
-            return 2;
-        }
-        const std::wstring shaderPath = JoinRelativePath(manifestDir, shaderFile);
-        std::string shaderBlob;
-        if (!ReadAllBytes(shaderPath, shaderBlob))
-        {
-            Print(L"harness: could not read CS shader blob %s (GetLastError=%lu)\n",
-                shaderPath.c_str(), GetLastError());
-            return 2;
-        }
-        Check(ctx, shaderBlob.size() == static_cast<size_t>(shaderBytes),
-            L"CS shader blob size matches manifest");
-        const std::vector<BYTE> shaderBytesForHash(shaderBlob.begin(), shaderBlob.end());
-        unsigned long long shaderHash = 0;
-        if (JsonHex(csStage->Find("hash"), &shaderHash))
-        {
-            Check(ctx, shaderHash == Fnv1a64(shaderBytesForHash),
-                L"CS shader blob hash matches manifest");
+            selectedShapes.push_back(selected);
         }
 
         ComPtr<IUnknown> adapter;
@@ -2405,17 +2900,6 @@ namespace
             Print(L"  runtime: D3D12Core=%s\n", core != nullptr ? corePath : L"<not loaded>");
         }
 
-        ComPtr<ID3D12RootSignature> rootSignature;
-        const HRESULT rootSigHr = device->CreateRootSignature(static_cast<UINT>(rootSigNodeMask),
-            rootSigBlob.data(), rootSigBlob.size(), __uuidof(ID3D12RootSignature),
-            reinterpret_cast<void**>(rootSignature.GetAddressOf()));
-        CheckHr(ctx, rootSigHr, S_OK, L"dumped root signature recreated on device");
-        if (rootSignature == nullptr)
-        {
-            Print(L"  replay: root signature creation failed; cannot replay compute PSO\n");
-            return 1;
-        }
-
         ComPtr<ID3D12InfoQueue> infoQueue;
         if (ctx.debug)
         {
@@ -2423,36 +2907,137 @@ namespace
                 reinterpret_cast<void**>(infoQueue.GetAddressOf()));
             Check(ctx, SUCCEEDED(iqHr) && infoQueue != nullptr,
                 L"ID3D12InfoQueue available for replay");
+        }
+
+        const std::wstring manifestDir = ParentDirectory(ctx.manifestPath);
+        bool anyHarnessError = false;
+        int matched = 0;
+        int mismatched = 0;
+        int shapeErrors = 0;
+        for (const JsonValue* selected : selectedShapes)
+        {
+            ReplayShapeInfo shape;
+            if (!LoadReplayShape(ctx, *selected, manifestDir, &shape, &anyHarnessError))
+            {
+                ++shapeErrors;
+                continue;
+            }
+            const bool isCompute = shape.apiName == "CreateComputePipelineState";
+            const bool isGraphics = shape.apiName == "CreateGraphicsPipelineState";
+            if (!isCompute && !isGraphics)
+            {
+                Print(L"harness: shape_id=%lld has unsupported api %hs\n",
+                    shape.shapeId, shape.apiName.c_str());
+                anyHarnessError = true;
+                ++shapeErrors;
+                continue;
+            }
+
+            ReplayGraphicsState graphicsState;
+            D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+            const ReplayStageBlob* csStage = nullptr;
+            if (isCompute)
+            {
+                csStage = FindComputeStage(shape, &anyHarnessError);
+                if (csStage == nullptr)
+                {
+                    ++shapeErrors;
+                    continue;
+                }
+            }
+            else
+            {
+                if (!ParseGraphicsDesc(*selected, &graphicsState, &anyHarnessError))
+                {
+                    ++shapeErrors;
+                    continue;
+                }
+                if (!AssignGraphicsStages(shape, &graphicsState, &anyHarnessError))
+                {
+                    ++shapeErrors;
+                    continue;
+                }
+            }
+
+            ComPtr<ID3D12RootSignature> rootSignature;
+            const HRESULT rootSigHr = device->CreateRootSignature(
+                static_cast<UINT>(shape.rootSigNodeMask),
+                shape.rootSigBlob.data(), shape.rootSigBlob.size(),
+                __uuidof(ID3D12RootSignature),
+                reinterpret_cast<void**>(rootSignature.GetAddressOf()));
+            CheckHr(ctx, rootSigHr, S_OK, L"dumped root signature recreated on device");
+            if (rootSignature == nullptr)
+            {
+                Print(L"  replay: shape_id=%lld root signature creation failed; cannot replay PSO\n",
+                    shape.shapeId);
+                ++shapeErrors;
+                continue;
+            }
+
+            if (isCompute)
+            {
+                computeDesc.pRootSignature = rootSignature.Get();
+                computeDesc.CS.pShaderBytecode = csStage->bytes.data();
+                computeDesc.CS.BytecodeLength = csStage->bytes.size();
+                computeDesc.NodeMask = static_cast<UINT>(shape.nodeMask);
+                computeDesc.Flags = static_cast<D3D12_PIPELINE_STATE_FLAGS>(shape.flags);
+            }
+            else
+            {
+                graphicsState.desc.pRootSignature = rootSignature.Get();
+                graphicsState.desc.NodeMask = static_cast<UINT>(shape.nodeMask);
+                graphicsState.desc.Flags = static_cast<D3D12_PIPELINE_STATE_FLAGS>(shape.flags);
+                if (!graphicsState.inputLayoutFromManifest)
+                {
+                    Print(L"  replay: shape_id=%lld manifest has no input_layout; replaying with empty input layout\n",
+                        shape.shapeId);
+                }
+            }
+
             if (infoQueue != nullptr)
             {
                 infoQueue->ClearStoredMessages();
             }
+            ComPtr<ID3D12PipelineState> pso;
+            const HRESULT psoHr = isCompute
+                ? device->CreateComputePipelineState(&computeDesc, __uuidof(ID3D12PipelineState),
+                    reinterpret_cast<void**>(pso.GetAddressOf()))
+                : device->CreateGraphicsPipelineState(&graphicsState.desc, __uuidof(ID3D12PipelineState),
+                    reinterpret_cast<void**>(pso.GetAddressOf()));
+            const std::wstring stageNames = JoinStageNames(shape.stages);
+            Print(L"  replay: shape_id=%lld api=%hs stages=%s calls=%lld retries=%lld flags=0x%llX node_mask=%lld root_sig_node_mask=%lld\n",
+                shape.shapeId, shape.apiName.c_str(), stageNames.c_str(), shape.calls,
+                shape.retries, shape.flags, shape.nodeMask, shape.rootSigNodeMask);
+            Print(L"  replay: root_sig_hr=0x%08lX pso_hr=0x%08lX expected_hr=0x%08lX\n",
+                static_cast<unsigned long>(rootSigHr), static_cast<unsigned long>(psoHr),
+                static_cast<unsigned long>(ctx.expectedHr));
+            if (psoHr == ctx.expectedHr)
+            {
+                ++matched;
+            }
+            else
+            {
+                ++mismatched;
+            }
+            CheckHr(ctx, psoHr, ctx.expectedHr,
+                isCompute ? L"replayed compute PSO HRESULT matches expected"
+                          : L"replayed graphics PSO HRESULT matches expected");
+            if (ctx.debug && infoQueue != nullptr)
+            {
+                PrintDebugLayerMessages(infoQueue.Get(), ctx);
+            }
+            CheckHr(ctx, device->GetDeviceRemovedReason(), S_OK, L"device not removed after replay");
         }
-
-        D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
-        desc.pRootSignature = rootSignature.Get();
-        desc.CS.pShaderBytecode = shaderBlob.data();
-        desc.CS.BytecodeLength = shaderBlob.size();
-        desc.NodeMask = static_cast<UINT>(nodeMask);
-        desc.Flags = static_cast<D3D12_PIPELINE_STATE_FLAGS>(flags);
-        desc.CachedPSO.pCachedBlob = nullptr;
-        desc.CachedPSO.CachedBlobSizeInBytes = 0;
-
-        ComPtr<ID3D12PipelineState> pso;
-        const HRESULT psoHr = device->CreateComputePipelineState(&desc, __uuidof(ID3D12PipelineState),
-            reinterpret_cast<void**>(pso.GetAddressOf()));
-        Print(L"  replay: shape_id=%lld calls=%lld retries=%lld flags=0x%llX node_mask=%lld root_sig_node_mask=%lld\n",
-            shapeId, calls, retries, flags, nodeMask, rootSigNodeMask);
-        Print(L"  replay: root_sig_hr=0x%08lX pso_hr=0x%08lX expected_hr=0x%08lX\n",
-            static_cast<unsigned long>(rootSigHr), static_cast<unsigned long>(psoHr),
-            static_cast<unsigned long>(ctx.expectedHr));
-        CheckHr(ctx, psoHr, ctx.expectedHr, L"replayed compute PSO HRESULT matches expected");
-        if (ctx.debug && infoQueue != nullptr)
+        if (ctx.allShapes)
         {
-            PrintDebugLayerMessages(infoQueue.Get(), ctx);
+            Print(L"  replay-summary: shapes=%zu matched=%d mismatched=%d errors=%d\n",
+                selectedShapes.size(), matched, mismatched, shapeErrors);
         }
-        CheckHr(ctx, device->GetDeviceRemovedReason(), S_OK, L"device not removed after replay");
-        return 0;
+        if (anyHarnessError)
+        {
+            return 2;
+        }
+        return ctx.failures != 0 ? 1 : 0;
     }
 
     int TestRealOverrides(TestContext& ctx, const Api& api)
@@ -2527,6 +3112,10 @@ int wmain(int argc, wchar_t** argv)
         {
             ctx.manifestPath = argv[++i];
         }
+        else if (_wcsicmp(arg.c_str(), L"--all") == 0)
+        {
+            ctx.allShapes = true;
+        }
         else if (_wcsicmp(arg.c_str(), L"--shape-id") == 0 && i + 1 < argc)
         {
             const wchar_t* text = argv[++i];
@@ -2594,7 +3183,7 @@ int wmain(int argc, wchar_t** argv)
         else
         {
             fwprintf(stderr, L"usage: overlay_test --proxy-dir <dir> --test <name> [--debug off|on]\n"
-                L"                    [--manifest <path>] [--shape-id <n>] [--expect-hr <hex>]\n"
+                L"                    [--manifest <path>] [--shape-id <n> | --all] [--expect-hr <hex>]\n"
                 L"                    [--luid <hex>] [--vendor <hex>] [--device <hex>]\n");
             return 2;
         }
@@ -2602,6 +3191,11 @@ int wmain(int argc, wchar_t** argv)
     if (ctx.testName.empty())
     {
         fwprintf(stderr, L"--test is required\n");
+        return 2;
+    }
+    if (ctx.allShapes && ctx.shapeId > 0)
+    {
+        fwprintf(stderr, L"--all and --shape-id are mutually exclusive\n");
         return 2;
     }
 

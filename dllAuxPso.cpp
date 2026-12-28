@@ -825,6 +825,22 @@ namespace
         return result;
     }
 
+    std::vector<D3D12_INPUT_ELEMENT_DESC> CopyInputElementsSafe(const D3D12_INPUT_LAYOUT_DESC& layout)
+    {
+        std::vector<D3D12_INPUT_ELEMENT_DESC> result;
+        if (layout.pInputElementDescs == nullptr || layout.NumElements == 0 || layout.NumElements > 64)
+        {
+            return result;
+        }
+        result.resize(layout.NumElements);
+        const size_t bytes = static_cast<size_t>(layout.NumElements) * sizeof(D3D12_INPUT_ELEMENT_DESC);
+        if (!SafeMemcpy(result.data(), layout.pInputElementDescs, bytes))
+        {
+            result.clear();
+        }
+        return result;
+    }
+
     bool CopyFixedStringSafe(char* destination, size_t count, const char* source)
     {
         if (destination == nullptr || count == 0)
@@ -1446,6 +1462,17 @@ namespace
                 AppendFormat(key, L"%u,", stride);
             }
         }
+        AppendFormat(key, L"|il=%u:", static_cast<unsigned>(desc->InputLayout.NumElements));
+        const std::vector<D3D12_INPUT_ELEMENT_DESC> inputElements =
+            CopyInputElementsSafe(desc->InputLayout);
+        for (const D3D12_INPUT_ELEMENT_DESC& element : inputElements)
+        {
+            const std::wstring semantic = CopySemanticNameSafe(element.SemanticName);
+            AppendFormat(key, L"%s:%u:%u:%u:%u:%u:%u;",
+                semantic.c_str(), element.SemanticIndex, static_cast<unsigned>(element.Format),
+                element.InputSlot, element.AlignedByteOffset,
+                static_cast<unsigned>(element.InputSlotClass), element.InstanceDataStepRate);
+        }
         AppendFormat(key, L"|%s", BuildStageKey(stages, stageCount).c_str());
         return key;
     }
@@ -1517,6 +1544,33 @@ namespace
                 json += L",";
             }
             AppendFormat(json, L"%u", strides[i]);
+        }
+        json += L"]},";
+    }
+
+    void AppendInputLayoutJson(std::wstring& json, const D3D12_INPUT_LAYOUT_DESC& layout)
+    {
+        const std::vector<D3D12_INPUT_ELEMENT_DESC> elements = CopyInputElementsSafe(layout);
+        AppendFormat(json, L"\"input_layout\":{\"num_elements\":%u,\"elements\":[",
+            static_cast<unsigned>(layout.NumElements));
+        for (size_t i = 0; i < elements.size(); ++i)
+        {
+            if (i != 0)
+            {
+                json += L",";
+            }
+            const D3D12_INPUT_ELEMENT_DESC& element = elements[i];
+            json += L"{";
+            AppendFormat(json, L"\"semantic_name\":%s,",
+                JsonString(CopySemanticNameSafe(element.SemanticName)).c_str());
+            AppendFormat(json, L"\"semantic_index\":%u,", element.SemanticIndex);
+            AppendFormat(json, L"\"format\":%u,", static_cast<unsigned>(element.Format));
+            AppendFormat(json, L"\"input_slot\":%u,", element.InputSlot);
+            AppendFormat(json, L"\"aligned_byte_offset\":%u,", element.AlignedByteOffset);
+            AppendFormat(json, L"\"input_slot_class\":%u,",
+                static_cast<unsigned>(element.InputSlotClass));
+            AppendFormat(json, L"\"instance_data_step_rate\":%u", element.InstanceDataStepRate);
+            json += L"}";
         }
         json += L"]},";
     }
@@ -1610,6 +1664,7 @@ namespace
             static_cast<unsigned>(desc->SampleDesc.Quality));
         AppendFormat(json, L"\"sample_mask\":\"0x%X\",", static_cast<unsigned>(desc->SampleMask));
         AppendStreamOutputJson(json, desc->StreamOutput);
+        AppendInputLayoutJson(json, desc->InputLayout);
     }
 
     std::wstring BuildGraphicsStaticJson(

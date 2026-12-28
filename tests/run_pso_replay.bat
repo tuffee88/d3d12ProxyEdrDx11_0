@@ -1,12 +1,13 @@
 @echo off
-rem Probe-only offline replay of a failed compute PSO from a PsoDump manifest.
-rem Stages a fresh fixture with the proxy DLL, the inbox D3D12 loader, the
-rem game's application-local D3D12Core.dll (Agility SDK), and the replay host
-rem (which exports D3D12SDKVersion/D3D12SDKPath), recreates the captured root
-rem signature, replays the dumped CS blob through
-rem ID3D12Device::CreateComputePipelineState, and optionally captures D3D12
-rem debug-layer messages. Never links d3d12.lib and never modifies the source
-rem manifest or dump directory; all output stays under the results root.
+rem Probe-only offline replay of failed PSOs (compute and graphics) from a
+rem PsoDump manifest. Stages a fresh fixture with the proxy DLL, the inbox
+rem D3D12 loader, the game's application-local D3D12Core.dll (Agility SDK), and
+rem the replay host (which exports D3D12SDKVersion/D3D12SDKPath), recreates the
+rem captured root signature and descriptor, replays the dumped shader blobs
+rem through CreateComputePipelineState or CreateGraphicsPipelineState, and
+rem optionally captures D3D12 debug-layer messages. Never links d3d12.lib and
+rem never modifies the source manifest or dump directory; all output stays
+rem under the results root.
 rem
 rem Usage: run_pso_replay.bat [bin-dir] <manifest> [options]
 rem   bin-dir              directory with d3d12.dll, overlay_test.exe and
@@ -23,6 +24,7 @@ rem                        fixture D3D12Core.dll (optional; needed for --debug o
 rem                        when the game folder does not ship SDK layers)
 rem   --debug on|off       enable the D3D12 debug layer before replay
 rem   --shape-id <n>       replay a specific shape id (default: busiest compute shape)
+rem   --all                replay every compute/graphics shape in manifest order
 rem   --expect-hr <hex>    expected PSO HRESULT (default 0x80070057 E_INVALIDARG)
 rem   --luid <hex>         select the DXGI adapter by 64-bit adapter LUID
 rem   --vendor <hex>       select the DXGI adapter by vendor id
@@ -86,6 +88,11 @@ if /I "%ARG%"=="--shape-id" (
     shift
     goto :parse_args
 )
+if /I "%ARG%"=="--all" (
+    set "EXTRA_ARGS=%EXTRA_ARGS% --all"
+    shift
+    goto :parse_args
+)
 if /I "%ARG%"=="--expect-hr" (
     set "EXTRA_ARGS=%EXTRA_ARGS% --expect-hr %~2"
     shift
@@ -128,7 +135,7 @@ if not defined BIN_DIR set "BIN_DIR=%SCRIPT_DIR%..\build\bin\Release"
 for %%I in ("%BIN_DIR%") do set "BIN_DIR=%%~fI"
 if not defined MANIFEST (
     echo ERROR: manifest path is required
-    echo usage: run_pso_replay.bat [bin-dir] ^<manifest^> [--d3d12core ^<path^>] [--sdk-version ^<n^>] [--sdklayers ^<path^>] [--debug on^|off] [--shape-id ^<n^>] [--expect-hr ^<hex^>] [--luid ^<hex^>] [--vendor ^<hex^>] [--device ^<hex^>] [--results-root ^<dir^>]
+    echo usage: run_pso_replay.bat [bin-dir] ^<manifest^> [--d3d12core ^<path^>] [--sdk-version ^<n^>] [--sdklayers ^<path^>] [--debug on^|off] [--shape-id ^<n^>^|--all] [--expect-hr ^<hex^>] [--luid ^<hex^>] [--vendor ^<hex^>] [--device ^<hex^>] [--results-root ^<dir^>]
     exit /b 2
 )
 if not exist "%MANIFEST%" (

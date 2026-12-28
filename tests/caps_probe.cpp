@@ -5549,6 +5549,695 @@ namespace
     }
 
     // ------------------------------------------------------------------
+    // FL 12_0 mandatory raster rows: UAV-only forced sample count and
+    // target-independent rasterization (TIR).
+    // ------------------------------------------------------------------
+
+    struct Fl12PassResult
+    {
+        enum Kind { Ok, DeviceRemoved, Timeout, HarnessError } kind = HarnessError;
+        HRESULT hr = E_FAIL;
+        UINT values[16] = {};
+        std::string detail;
+    };
+
+    int FinishFl12PassFailure(ResultLog& log, const Fl12PassResult& r, const char* label)
+    {
+        const std::string d = std::string(label) + ": " + r.detail;
+        if (r.kind == Fl12PassResult::DeviceRemoved)
+        {
+            log.set("DEVICE_REMOVED", "TDR", d);
+            return FinishCase(log);
+        }
+        if (r.kind == Fl12PassResult::Timeout)
+        {
+            log.set("TIMEOUT", "TDR", d);
+            return FinishCase(log);
+        }
+        log.harness(d);
+        return FinishCase(log);
+    }
+
+    HRESULT CreateFl12RasterRootSignature(const D3D12Api& api, ID3D12Device* device,
+        ComPtr<ID3D12RootSignature>& out, std::string& serErr)
+    {
+        D3D12_ROOT_PARAMETER param = {};
+        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        param.Constants.ShaderRegister = 0;
+        param.Constants.RegisterSpace = 0;
+        param.Constants.Num32BitValues = 4;
+        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC desc = {};
+        desc.NumParameters = 1;
+        desc.pParameters = &param;
+        desc.NumStaticSamplers = 0;
+        desc.pStaticSamplers = nullptr;
+        desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+        return CreateRootSignature(api, device, desc, out, serErr);
+    }
+
+    HRESULT CreateFl12UavSamplesRootSignature(const D3D12Api& api, ID3D12Device* device,
+        ComPtr<ID3D12RootSignature>& out, std::string& serErr)
+    {
+        D3D12_DESCRIPTOR_RANGE uavRange = {};
+        uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        uavRange.NumDescriptors = 1;
+        uavRange.BaseShaderRegister = 0;
+        uavRange.RegisterSpace = 0;
+        uavRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_ROOT_PARAMETER params[2] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.ShaderRegister = 0;
+        params[0].Constants.RegisterSpace = 0;
+        params[0].Constants.Num32BitValues = 4;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable.NumDescriptorRanges = 1;
+        params[1].DescriptorTable.pDescriptorRanges = &uavRange;
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC desc = {};
+        desc.NumParameters = 2;
+        desc.pParameters = params;
+        desc.NumStaticSamplers = 0;
+        desc.pStaticSamplers = nullptr;
+        desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+        return CreateRootSignature(api, device, desc, out, serErr);
+    }
+
+    HRESULT CreateFl12RasterPso(ID3D12Device* device, ID3D12RootSignature* rs,
+        const unsigned char* psBlob, size_t psSize, UINT forcedSampleCount,
+        UINT numRenderTargets, DXGI_FORMAT rtvFormat, ComPtr<ID3D12PipelineState>& out)
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
+        d.pRootSignature = rs;
+        d.VS.pShaderBytecode = g_sh_fl12_raster_vs;
+        d.VS.BytecodeLength = sizeof(g_sh_fl12_raster_vs);
+        d.PS.pShaderBytecode = psBlob;
+        d.PS.BytecodeLength = psSize;
+        for (UINT i = 0; i < 2; ++i)
+        {
+            d.BlendState.RenderTarget[i].BlendEnable = FALSE;
+            d.BlendState.RenderTarget[i].LogicOpEnable = FALSE;
+            d.BlendState.RenderTarget[i].SrcBlend = D3D12_BLEND_ONE;
+            d.BlendState.RenderTarget[i].DestBlend = D3D12_BLEND_ZERO;
+            d.BlendState.RenderTarget[i].BlendOp = D3D12_BLEND_OP_ADD;
+            d.BlendState.RenderTarget[i].SrcBlendAlpha = D3D12_BLEND_ONE;
+            d.BlendState.RenderTarget[i].DestBlendAlpha = D3D12_BLEND_ZERO;
+            d.BlendState.RenderTarget[i].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            d.BlendState.RenderTarget[i].LogicOp = D3D12_LOGIC_OP_NOOP;
+            d.BlendState.RenderTarget[i].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        }
+        d.SampleMask = UINT_MAX;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.RasterizerState.FrontCounterClockwise = FALSE;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.RasterizerState.MultisampleEnable = FALSE;
+        d.RasterizerState.AntialiasedLineEnable = FALSE;
+        d.RasterizerState.ForcedSampleCount = forcedSampleCount;
+        d.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        d.DepthStencilState.DepthEnable = FALSE;
+        d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        d.DepthStencilState.StencilEnable = FALSE;
+        d.InputLayout = { nullptr, 0 };
+        d.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = numRenderTargets;
+        if (numRenderTargets > 0)
+        {
+            d.RTVFormats[0] = rtvFormat;
+        }
+        d.DSVFormat = DXGI_FORMAT_UNKNOWN;
+        d.SampleDesc.Count = 1;
+        d.SampleDesc.Quality = 0;
+        d.NodeMask = 0;
+        d.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+        return device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&out));
+    }
+
+    Fl12PassResult RunFl12TirPass(const Options& opts, DeviceContext& ctx, Gpu& gpu, ResultLog& log,
+        ID3D12RootSignature* rs, ID3D12PipelineState* pso, float xMax, UINT vertexCount, const char* label)
+    {
+        Fl12PassResult r;
+        ID3D12Device* dev = ctx.device.Get();
+        const std::string l = label;
+        const UINT kRowPitch = 256;
+
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        hp.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+        hp.CreationNodeMask = 1;
+        hp.VisibleNodeMask = 1;
+
+        D3D12_RESOURCE_DESC rtDesc = {};
+        rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rtDesc.Width = 1;
+        rtDesc.Height = 1;
+        rtDesc.DepthOrArraySize = 1;
+        rtDesc.MipLevels = 1;
+        rtDesc.Format = DXGI_FORMAT_R32_UINT;
+        rtDesc.SampleDesc.Count = 1;
+        rtDesc.SampleDesc.Quality = 0;
+        rtDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+        D3D12_CLEAR_VALUE clearValue = {};
+        clearValue.Format = DXGI_FORMAT_R32_UINT;
+        clearValue.Color[0] = 0.0f;
+        clearValue.Color[1] = 0.0f;
+        clearValue.Color[2] = 0.0f;
+        clearValue.Color[3] = 0.0f;
+
+        ComPtr<ID3D12Resource> rt;
+        ComPtr<ID3D12Resource> rb;
+        HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rtDesc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, &clearValue, IID_PPV_ARGS(&rt));
+        if (SUCCEEDED(hr)) hr = CreateReadbackBuffer(dev, kRowPitch, rb);
+        if (FAILED(hr))
+        {
+            r.detail = "TIR pass resources: " + HexHr(hr);
+            return r;
+        }
+
+        D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
+        rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        rtvHeapDesc.NumDescriptors = 1;
+        ComPtr<ID3D12DescriptorHeap> rtvHeap;
+        hr = dev->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap));
+        if (FAILED(hr))
+        {
+            r.detail = "TIR RTV heap: " + HexHr(hr);
+            return r;
+        }
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        dev->CreateRenderTargetView(rt.Get(), nullptr, rtv);
+
+        hr = gpu.allocator->Reset();
+        if (SUCCEEDED(hr)) hr = gpu.list->Reset(gpu.allocator.Get(), nullptr);
+        if (FAILED(hr))
+        {
+            r.detail = "command list reset: " + HexHr(hr);
+            return r;
+        }
+        gpu.list->SetGraphicsRootSignature(rs);
+        float consts[4] = { xMax, 0.0f, 0.0f, 0.0f };
+        gpu.list->SetGraphicsRoot32BitConstants(0, 4, consts, 0);
+        gpu.list->SetPipelineState(pso);
+        gpu.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        D3D12_VIEWPORT viewport = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
+        D3D12_RECT scissor = { 0, 0, 1, 1 };
+        gpu.list->RSSetViewports(1, &viewport);
+        gpu.list->RSSetScissorRects(1, &scissor);
+        gpu.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        const float clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        gpu.list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+        gpu.list->DrawInstanced(vertexCount, 1, 0, 0);
+        Barrier(gpu.list.Get(), rt.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+        D3D12_TEXTURE_COPY_LOCATION dst = {};
+        dst.pResource = rb.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Offset = 0;
+        dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_UINT;
+        dst.PlacedFootprint.Footprint.Width = 1;
+        dst.PlacedFootprint.Footprint.Height = 1;
+        dst.PlacedFootprint.Footprint.Depth = 1;
+        dst.PlacedFootprint.Footprint.RowPitch = kRowPitch;
+        D3D12_TEXTURE_COPY_LOCATION src = {};
+        src.pResource = rt.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.SubresourceIndex = 0;
+        gpu.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+        const ExecResult exec = ExecuteAndWait(dev, gpu, opts.timeoutMs);
+        log.kv(l + "_exec_status", ExecStatusName(exec.status));
+        log.kvHr(l + "_hr_exec", exec.hr);
+        log.kvHr(l + "_removed_reason", exec.removedReason);
+        DrainDebugMessages(log, ctx, label);
+        if (exec.status == ExecResult::Timeout)
+        {
+            r.kind = Fl12PassResult::Timeout;
+            r.hr = exec.hr;
+            r.detail = FormatString("fence wait timed out after %u ms", opts.timeoutMs);
+            return r;
+        }
+        if (exec.status == ExecResult::DeviceRemoved)
+        {
+            r.kind = Fl12PassResult::DeviceRemoved;
+            r.hr = exec.removedReason;
+            r.detail = "device removed: " + HexHr(exec.removedReason);
+            return r;
+        }
+        if (exec.status != ExecResult::Ok)
+        {
+            r.detail = "execution failed: " + HexHr(exec.hr);
+            return r;
+        }
+        UINT coverage = 0;
+        if (!ReadBackBytes(rb.Get(), sizeof(coverage), &coverage))
+        {
+            r.detail = "readback map failed";
+            return r;
+        }
+        r.values[0] = coverage;
+        r.kind = Fl12PassResult::Ok;
+        r.hr = S_OK;
+        return r;
+    }
+
+    Fl12PassResult RunFl12UavSamplesPass(const Options& opts, DeviceContext& ctx, Gpu& gpu, ResultLog& log,
+        ID3D12RootSignature* rs, ID3D12PipelineState* pso, const char* label)
+    {
+        Fl12PassResult r;
+        ID3D12Device* dev = ctx.device.Get();
+        const std::string l = label;
+        const UINT kPixelCount = 16;
+        const UINT kOutBytes = kPixelCount * sizeof(UINT);
+
+        DescriptorHeap heap;
+        HRESULT hr = CreateUavDescriptorHeap(dev, 1, heap);
+        if (FAILED(hr))
+        {
+            r.detail = "descriptor heap: " + HexHr(hr);
+            return r;
+        }
+        ComPtr<ID3D12Resource> outBuf;
+        ComPtr<ID3D12Resource> readback;
+        ComPtr<ID3D12Resource> upload;
+        hr = CreateDefaultUavBuffer(dev, 256, outBuf);
+        if (SUCCEEDED(hr)) hr = CreateReadbackBuffer(dev, 256, readback);
+        UINT sentinel[kPixelCount];
+        for (UINT i = 0; i < kPixelCount; ++i)
+        {
+            sentinel[i] = 0xDEADBEEFu;
+        }
+        if (SUCCEEDED(hr)) hr = CreateUploadBuffer(dev, sentinel, sizeof(sentinel), upload);
+        if (FAILED(hr))
+        {
+            r.detail = "UAV sample buffers: " + HexHr(hr);
+            return r;
+        }
+        CreateTiledStructuredUav(dev, heap, 0, outBuf.Get(), kPixelCount, sizeof(UINT));
+
+        hr = gpu.allocator->Reset();
+        if (SUCCEEDED(hr)) hr = gpu.list->Reset(gpu.allocator.Get(), nullptr);
+        if (FAILED(hr))
+        {
+            r.detail = "command list reset: " + HexHr(hr);
+            return r;
+        }
+        Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST);
+        gpu.list->CopyBufferRegion(outBuf.Get(), 0, upload.Get(), 0, kOutBytes);
+        Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        gpu.list->SetGraphicsRootSignature(rs);
+        ID3D12DescriptorHeap* heaps[] = { heap.heap.Get() };
+        gpu.list->SetDescriptorHeaps(1, heaps);
+        float consts[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+        gpu.list->SetGraphicsRoot32BitConstants(0, 4, consts, 0);
+        gpu.list->SetGraphicsRootDescriptorTable(1, GpuHandleAt(heap, 0));
+        gpu.list->SetPipelineState(pso);
+        gpu.list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+        D3D12_VIEWPORT viewport = { 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+        D3D12_RECT scissor = { 0, 0, 4, 4 };
+        gpu.list->RSSetViewports(1, &viewport);
+        gpu.list->RSSetScissorRects(1, &scissor);
+        gpu.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        gpu.list->DrawInstanced(3, 1, 0, 0);
+        D3D12_RESOURCE_BARRIER uav = {};
+        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav.UAV.pResource = outBuf.Get();
+        gpu.list->ResourceBarrier(1, &uav);
+        Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.list->CopyBufferRegion(readback.Get(), 0, outBuf.Get(), 0, kOutBytes);
+
+        const ExecResult exec = ExecuteAndWait(dev, gpu, opts.timeoutMs);
+        log.kv(l + "_exec_status", ExecStatusName(exec.status));
+        log.kvHr(l + "_hr_exec", exec.hr);
+        log.kvHr(l + "_removed_reason", exec.removedReason);
+        DrainDebugMessages(log, ctx, label);
+        if (exec.status == ExecResult::Timeout)
+        {
+            r.kind = Fl12PassResult::Timeout;
+            r.hr = exec.hr;
+            r.detail = FormatString("fence wait timed out after %u ms", opts.timeoutMs);
+            return r;
+        }
+        if (exec.status == ExecResult::DeviceRemoved)
+        {
+            r.kind = Fl12PassResult::DeviceRemoved;
+            r.hr = exec.removedReason;
+            r.detail = "device removed: " + HexHr(exec.removedReason);
+            return r;
+        }
+        if (exec.status != ExecResult::Ok)
+        {
+            r.detail = "execution failed: " + HexHr(exec.hr);
+            return r;
+        }
+        if (!ReadBackBytes(readback.Get(), kOutBytes, r.values))
+        {
+            r.detail = "readback map failed";
+            return r;
+        }
+        r.kind = Fl12PassResult::Ok;
+        r.hr = S_OK;
+        return r;
+    }
+
+    UINT Fl12ExpectedMask(UINT forcedSampleCount)
+    {
+        if (forcedSampleCount <= 1)
+        {
+            return 1u;
+        }
+        return (1u << forcedSampleCount) - 1u;
+    }
+
+    int CaseFl12UavForcedSamples(const D3D12Api& api, const Options& opts, ResultLog& log, size_t adapterIndex)
+    {
+        (void)adapterIndex;
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        const bool fl12 = caps.maxFeatureLevel >= D3D_FEATURE_LEVEL_12_0;
+        const UINT requiredMax = fl12 ? 16u : 8u;
+        log.kv("max_feature_level_gate", WideToUtf8(FeatureLevelToName(caps.maxFeatureLevel).c_str()));
+        log.kvBool("expect_fl12_rows", fl12);
+        log.kv("required_max_forced_samples", static_cast<unsigned long long>(requiredMax));
+
+        ID3D12Device* dev = ctx.device.Get();
+        Gpu gpu;
+        HRESULT hr = CreateGpu(dev, gpu, err);
+        if (FAILED(hr))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        MarkStep(log, "root_signature");
+        ComPtr<ID3D12RootSignature> rs;
+        std::string serErr;
+        hr = CreateFl12UavSamplesRootSignature(api, dev, rs, serErr);
+        log.kvHr("hr_root_signature", hr);
+        if (!serErr.empty()) log.kv("root_signature_error", serErr);
+        DrainDebugMessages(log, ctx, "root_signature");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG";
+            log.set(cls, fl12 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls),
+                "UAV-only sample root signature failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        const UINT counts[5] = { 0, 1, 4, 8, 16 };
+        bool baselineOk = false;
+        bool okByCount[5] = {};
+        bool rejectedByCount[5] = {};
+        bool wrongByCount[5] = {};
+        std::string firstReject;
+        UINT maxCorrect = 0;
+        for (int i = 0; i < 5; ++i)
+        {
+            const UINT fsc = counts[i];
+            const std::string prefix = FormatString("fsc_%u", fsc);
+            MarkStep(log, prefix + "_pso");
+            ComPtr<ID3D12PipelineState> pso;
+            hr = CreateFl12RasterPso(dev, rs.Get(), g_sh_fl12_uav_samples_ps,
+                sizeof(g_sh_fl12_uav_samples_ps), fsc, 0, DXGI_FORMAT_UNKNOWN, pso);
+            log.kvHr(prefix + "_hr_pso", hr);
+            DrainDebugMessages(log, ctx, (prefix + "_pso").c_str());
+            if (FAILED(hr))
+            {
+                if (IsDeviceRemovedHr(hr))
+                {
+                    DestroyGpu(gpu);
+                    log.set("DEVICE_REMOVED", "TDR", prefix + " PSO creation removed device");
+                    return FinishCase(log);
+                }
+                rejectedByCount[i] = true;
+                if (firstReject.empty()) firstReject = "REJECT_PSO";
+                log.kv(prefix + "_status", "pso_rejected");
+                continue;
+            }
+            const std::string passLabel = prefix + "_draw";
+            Fl12PassResult pass = RunFl12UavSamplesPass(opts, ctx, gpu, log, rs.Get(), pso.Get(), passLabel.c_str());
+            if (pass.kind != Fl12PassResult::Ok)
+            {
+                DestroyGpu(gpu);
+                return FinishFl12PassFailure(log, pass, passLabel.c_str());
+            }
+            const UINT expected = Fl12ExpectedMask(fsc);
+            bool allPixelsOk = true;
+            for (UINT p = 0; p < 16; ++p)
+            {
+                if (pass.values[p] != expected) allPixelsOk = false;
+            }
+            log.kv(prefix + "_expected_mask", static_cast<unsigned long long>(expected));
+            std::string masks;
+            for (UINT p = 0; p < 16; ++p)
+            {
+                if (!masks.empty()) masks += ",";
+                masks += FormatString("0x%X", pass.values[p]);
+            }
+            log.kv(prefix + "_masks", masks);
+            log.kvBool(prefix + "_ok", allPixelsOk);
+            if (allPixelsOk)
+            {
+                okByCount[i] = true;
+                if (fsc > maxCorrect) maxCorrect = fsc;
+            }
+            else
+            {
+                wrongByCount[i] = true;
+            }
+            if (fsc == 0)
+            {
+                baselineOk = allPixelsOk;
+            }
+        }
+        DestroyGpu(gpu);
+        log.kv("max_correct_forced_samples", static_cast<unsigned long long>(maxCorrect));
+        if (!baselineOk && !rejectedByCount[0])
+        {
+            log.harness("forced-sample-count 0 baseline coverage was not 1 for all pixels");
+            return FinishCase(log);
+        }
+        if (rejectedByCount[0] || rejectedByCount[1])
+        {
+            log.harness("forced-sample-count 0/1 baseline PSO was rejected");
+            return FinishCase(log);
+        }
+
+        bool anyWrong = false;
+        bool anyRejected = false;
+        for (int i = 0; i < 5; ++i)
+        {
+            if (wrongByCount[i]) anyWrong = true;
+            if (rejectedByCount[i]) anyRejected = true;
+        }
+        std::string cls;
+        if (anyWrong)
+        {
+            cls = "OK_INCORRECT";
+        }
+        else if (anyRejected)
+        {
+            cls = firstReject.empty() ? "REJECT_PSO" : firstReject;
+        }
+        else
+        {
+            cls = "OK_CORRECT";
+        }
+        const bool mandatoryOk = okByCount[4] && !wrongByCount[4] && !rejectedByCount[4];
+        const std::string verdict = fl12
+            ? VerdictFromExpectation(true, cls)
+            : VerdictFromExperiment(cls);
+        log.set(cls, verdict, FormatString(
+            "maxCorrect=%u required=%u fsc16_ok=%d rejected=%d wrong=%d",
+            maxCorrect, requiredMax, mandatoryOk ? 1 : 0, anyRejected ? 1 : 0, anyWrong ? 1 : 0));
+        return FinishCase(log);
+    }
+
+    int CaseFl12TargetIndependentRaster(const D3D12Api& api, const Options& opts, ResultLog& log, size_t adapterIndex)
+    {
+        (void)adapterIndex;
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        // Target-independent rasterization is mandatory at FL 11_1 and above
+        // (including FL 12_0); it is only observational on FL 11_0 hardware.
+        const bool tirMandatory = caps.maxFeatureLevel >= D3D_FEATURE_LEVEL_11_1;
+        log.kv("max_feature_level_gate", WideToUtf8(FeatureLevelToName(caps.maxFeatureLevel).c_str()));
+        log.kvBool("expect_tir_mandatory", tirMandatory);
+
+        ID3D12Device* dev = ctx.device.Get();
+        Gpu gpu;
+        HRESULT hr = CreateGpu(dev, gpu, err);
+        if (FAILED(hr))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        MarkStep(log, "root_signature");
+        ComPtr<ID3D12RootSignature> rs;
+        std::string serErr;
+        hr = CreateFl12RasterRootSignature(api, dev, rs, serErr);
+        log.kvHr("hr_root_signature", hr);
+        if (!serErr.empty()) log.kv("root_signature_error", serErr);
+        DrainDebugMessages(log, ctx, "root_signature");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG";
+            log.set(cls, tirMandatory ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls),
+                "TIR root signature failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        const UINT counts[5] = { 0, 1, 4, 8, 16 };
+        bool baselineOk = false;
+        bool okByCount[5] = {};
+        bool rejectedByCount[5] = {};
+        bool wrongByCount[5] = {};
+        std::string firstReject;
+        for (int i = 0; i < 5; ++i)
+        {
+            const UINT fsc = counts[i];
+            const std::string prefix = FormatString("tir_fsc_%u", fsc);
+            MarkStep(log, prefix + "_pso");
+            ComPtr<ID3D12PipelineState> pso;
+            hr = CreateFl12RasterPso(dev, rs.Get(), g_sh_fl12_tir_ps,
+                sizeof(g_sh_fl12_tir_ps), fsc, 1, DXGI_FORMAT_R32_UINT, pso);
+            log.kvHr(prefix + "_hr_pso", hr);
+            DrainDebugMessages(log, ctx, (prefix + "_pso").c_str());
+            if (FAILED(hr))
+            {
+                if (IsDeviceRemovedHr(hr))
+                {
+                    DestroyGpu(gpu);
+                    log.set("DEVICE_REMOVED", "TDR", prefix + " PSO creation removed device");
+                    return FinishCase(log);
+                }
+                rejectedByCount[i] = true;
+                if (firstReject.empty()) firstReject = "REJECT_PSO";
+                log.kv(prefix + "_status", "pso_rejected");
+                continue;
+            }
+            const UINT fullMask = Fl12ExpectedMask(fsc);
+            const std::string fullLabel = prefix + "_full";
+            Fl12PassResult full = RunFl12TirPass(opts, ctx, gpu, log, rs.Get(), pso.Get(),
+                1.0f, 3, fullLabel.c_str());
+            if (full.kind != Fl12PassResult::Ok)
+            {
+                DestroyGpu(gpu);
+                return FinishFl12PassFailure(log, full, fullLabel.c_str());
+            }
+            const bool fullOk = full.values[0] == fullMask;
+            log.kv(fullLabel + "_coverage", FormatString("0x%X", full.values[0]));
+            log.kv(fullLabel + "_expected", FormatString("0x%X", fullMask));
+            log.kvBool(fullLabel + "_ok", fullOk);
+
+            const std::string stripLabel = prefix + "_strip";
+            Fl12PassResult strip = RunFl12TirPass(opts, ctx, gpu, log, rs.Get(), pso.Get(),
+                -0.1f, 6, stripLabel.c_str());
+            if (strip.kind != Fl12PassResult::Ok)
+            {
+                DestroyGpu(gpu);
+                return FinishFl12PassFailure(log, strip, stripLabel.c_str());
+            }
+            const UINT stripCov = strip.values[0];
+            const bool stripOk = fsc <= 1
+                ? (stripCov == 0)
+                : (stripCov != 0 && stripCov != fullMask && (stripCov & ~fullMask) == 0);
+            log.kv(stripLabel + "_coverage", FormatString("0x%X", stripCov));
+            log.kvBool(stripLabel + "_ok", stripOk);
+
+            const bool ok = fullOk && stripOk;
+            log.kvBool(prefix + "_ok", ok);
+            if (ok)
+            {
+                okByCount[i] = true;
+            }
+            else
+            {
+                wrongByCount[i] = true;
+            }
+            if (fsc == 0)
+            {
+                baselineOk = ok;
+            }
+        }
+        DestroyGpu(gpu);
+        if (!baselineOk)
+        {
+            log.harness("TIR forced-sample-count 0 baseline did not match single-sample expectations");
+            return FinishCase(log);
+        }
+        bool anyWrong = false;
+        bool anyRejected = false;
+        for (int i = 0; i < 5; ++i)
+        {
+            if (wrongByCount[i]) anyWrong = true;
+            if (rejectedByCount[i]) anyRejected = true;
+        }
+        std::string cls;
+        if (anyWrong)
+        {
+            cls = "OK_INCORRECT";
+        }
+        else if (anyRejected)
+        {
+            cls = firstReject.empty() ? "REJECT_PSO" : firstReject;
+        }
+        else
+        {
+            cls = "OK_CORRECT";
+        }
+        const std::string verdict = tirMandatory
+            ? VerdictFromExpectation(true, cls)
+            : VerdictFromExperiment(cls);
+        log.set(cls, verdict, FormatString(
+            "tir_1=%d tir_4=%d tir_8=%d tir_16=%d rejected=%d wrong=%d",
+            (okByCount[1] && !rejectedByCount[1]) ? 1 : 0,
+            (okByCount[2] && !rejectedByCount[2]) ? 1 : 0,
+            (okByCount[3] && !rejectedByCount[3]) ? 1 : 0,
+            (okByCount[4] && !rejectedByCount[4]) ? 1 : 0,
+            anyRejected ? 1 : 0, anyWrong ? 1 : 0));
+        return FinishCase(log);
+    }
+
+    // ------------------------------------------------------------------
     // Raw UAV dispatch (single root UAV at u0) used by SM / min-precision cases
     // ------------------------------------------------------------------
 
@@ -7643,6 +8332,8 @@ namespace
         if (EqualsNoCase(c, L"tiled_t2_clamp_status")) return CaseTiledT2ClampStatus(api, opts, log, 0);
         if (EqualsNoCase(c, L"tiled_t2_minmax")) return CaseTiledT2MinMax(api, opts, log, 0);
         if (EqualsNoCase(c, L"tiled_t2_formats_arrays")) return CaseTiledT2FormatsArrays(api, opts, log, 0);
+        if (EqualsNoCase(c, L"fl12_uav_forced_samples")) return CaseFl12UavForcedSamples(api, opts, log, 0);
+        if (EqualsNoCase(c, L"fl12_tir")) return CaseFl12TargetIndependentRaster(api, opts, log, 0);
 
         log.harness("unknown case: " + WideToUtf8(c.c_str()));
         return FinishCase(log);

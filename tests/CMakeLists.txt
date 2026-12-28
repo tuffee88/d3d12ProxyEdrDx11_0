@@ -139,3 +139,23 @@ target_compile_definitions(typed_uav_raw_probe PRIVATE
 )
 
 target_compile_options(typed_uav_raw_probe PRIVATE /W3 /permissive-)
+
+# Paired descriptor + shader rewrite POC ("structured pairing") for the
+# shape-8 typed-UAV bitonic sort: R32G32_UINT typed view + RWBuffer<uint2>
+# shader vs UNKNOWN stride-8 structured view + RWStructuredBuffer<uint2>
+# shader. Compiles its HLSL at run time with D3DCompile from
+# System32\D3DCompiler_47.dll and resolves d3d12/dxgi exports dynamically;
+# never links d3d12.lib, dxgi.lib or d3dcompiler.lib. Exports
+# D3D12SDKVersion/Path so the inbox d3d12.dll loader can select a
+# fixture-local Agility D3D12Core.dll.
+add_executable(structured_uav_pair_probe
+    structured_uav_pair_probe.cpp
+)
+
+target_compile_definitions(structured_uav_pair_probe PRIVATE
+    UNICODE
+    _UNICODE
+    WIN32
+)
+
+target_compile_options(structured_uav_pair_probe PRIVATE /W3 /permissive-)

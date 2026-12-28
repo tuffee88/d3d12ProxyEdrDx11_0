@@ -19,6 +19,7 @@ rem   --sfi0-all-modes   with --sfi0-strip: also schedule zero_rehash, drop_reha
 rem   --hoist-patch      R32 hoist-patch POC matrix only (hoist_patch case)
 rem   --hoist-patch-fl12  FL 12_0 mandatory sub-32-bit hoist POC matrix
 rem   --tiled-functional functional Tiled Resources Tier 1 / Tier 2 probe matrix
+rem   --tiled-dummy-poc  probe-only NULL-range dummy-tile substitution POC
 rem   --fl12-raster      FL 12_0 UAV-only forced sample count and TIR probe matrix
 rem   --gpu-validation   enable GPU-based validation (requires debug layer)
 rem   --results <dir>    results root (default <bin-dir>\..\..\caps_results)
@@ -49,6 +50,7 @@ set "SFI0_MODE_FILTER="
 set "HOIST_PATCH=0"
 set "HOIST_PATCH_FL12=0"
 set "TILED_FUNCTIONAL=0"
+set "TILED_DUMMY_POC=0"
 set "FL12_RASTER=0"
 set "GPU_VALIDATION=0"
 set "VERIFY=0"
@@ -149,6 +151,11 @@ if /I "%ARG%"=="--tiled-functional" (
     shift
     goto :parse_args
 )
+if /I "%ARG%"=="--tiled-dummy-poc" (
+    set "TILED_DUMMY_POC=1"
+    shift
+    goto :parse_args
+)
 if /I "%ARG%"=="--fl12-raster" (
     set "FL12_RASTER=1"
     shift
@@ -235,6 +242,7 @@ if defined SFI0_MODE_FILTER echo SFI0:    mode %SFI0_MODE_FILTER% only
 if "%HOIST_PATCH%"=="1" echo Formats: R32 hoist-patch POC
 if "%HOIST_PATCH_FL12%"=="1" echo Formats: FL 12_0 sub-32-bit hoist-patch POC
 if "%TILED_FUNCTIONAL%"=="1" echo Cases:   functional Tiled Resources Tier 1 / Tier 2 probes
+if "%TILED_DUMMY_POC%"=="1" echo Cases:   probe-only NULL-range dummy-tile substitution POC
 if "%FL12_RASTER%"=="1" echo Cases:   FL 12_0 UAV-only forced sample count and target-independent rasterization probes
 if "%VERIFY%"=="1" echo Mode:    verify
 
@@ -269,6 +277,7 @@ if /I "%FILTER_CASE%"=="tiled_t2_null" set "TILED_FUNCTIONAL=1"
 if /I "%FILTER_CASE%"=="tiled_t2_clamp_status" set "TILED_FUNCTIONAL=1"
 if /I "%FILTER_CASE%"=="tiled_t2_minmax" set "TILED_FUNCTIONAL=1"
 if /I "%FILTER_CASE%"=="tiled_t2_formats_arrays" set "TILED_FUNCTIONAL=1"
+if /I "%FILTER_CASE%"=="tiled_t2_dummy_poc" set "TILED_DUMMY_POC=1"
 if /I "%FILTER_CASE%"=="fl12_uav_forced_samples" set "FL12_RASTER=1"
 if /I "%FILTER_CASE%"=="fl12_tir" set "FL12_RASTER=1"
 if "%TYPED_32%"=="1" goto :typed_32_matrix
@@ -276,6 +285,7 @@ if "%SFI0_STRIP%"=="1" goto :sfi0_matrix
 if "%HOIST_PATCH%"=="1" goto :hoist_matrix
 if "%HOIST_PATCH_FL12%"=="1" goto :hoist_fl12_matrix
 if "%TILED_FUNCTIONAL%"=="1" goto :tiled_functional_matrix
+if "%TILED_DUMMY_POC%"=="1" goto :tiled_dummy_poc_matrix
 if "%FL12_RASTER%"=="1" goto :fl12_raster_matrix
 
 rem -- Controls + SM 6.0 -----------------------------------------------------
@@ -432,6 +442,11 @@ call :both "tiled_t2_null" ""
 call :both "tiled_t2_clamp_status" ""
 call :both "tiled_t2_minmax" ""
 call :both "tiled_t2_formats_arrays" ""
+goto :summary
+
+rem -- Probe-only NULL-range dummy-tile substitution POC (--tiled-dummy-poc) --
+:tiled_dummy_poc_matrix
+call :both "tiled_t2_dummy_poc" ""
 goto :summary
 
 rem -- FL 12_0 mandatory raster rows (--fl12-raster) --------------------------

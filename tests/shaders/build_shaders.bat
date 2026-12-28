@@ -86,6 +86,15 @@ call :fxc g_sh_uav_slots_8 cs_5_0 uav_slots_8.h uav_slots.hlsl /D "UINPUTS=7"
 call :fxc g_sh_uav_slots_9 cs_5_0 uav_slots_9.h uav_slots.hlsl /D "UINPUTS=8"
 call :fxc g_sh_uav_slots_64 cs_5_1 uav_slots_64.h uav_slots.hlsl /D "UINPUTS=63"
 call :fxc g_sh_uav_slots_65 cs_5_1 uav_slots_65.h uav_slots.hlsl /D "UINPUTS=64"
+call :fxc g_sh_tiled_sample cs_5_0 zz_tiled_sample.h tiled_sample.hlsl
+call :fxc g_sh_tiled_sample_array cs_5_0 zz_tiled_sample_array.h tiled_sample_array.hlsl
+call :fxc g_sh_tiled_sample_plain cs_5_0 zz_tiled_sample_plain.h tiled_sample_plain.hlsl
+call :fxc g_sh_tiled_load_mip cs_5_0 zz_tiled_load_mip.h tiled_load_mip.hlsl
+call :fxc g_sh_tiled_sample_array_plain cs_5_0 zz_tiled_sample_array_plain.h tiled_sample_array_plain.hlsl
+call :fxc g_sh_tiled_write cs_5_0 zz_tiled_write.h tiled_write.hlsl
+call :fxc g_sh_tiled_fullscreen_vs vs_5_0 zz_tiled_fullscreen_vs.h tiled_fullscreen_vs.hlsl
+call :fxc g_sh_tiled_clamp_status_ps ps_5_0 zz_tiled_clamp_status_ps.h tiled_clamp_status_ps.hlsl
+call :fxc g_sh_tiled_plain_ps ps_5_0 zz_tiled_plain_ps.h tiled_plain_ps.hlsl
 
 call :dxc g_sh_sm60_wave cs_6_0 sm60_wave.h sm60_wave.hlsl
 call :dxc g_sh_sm60_int64 cs_6_0 sm60_int64.h sm60_int64.hlsl

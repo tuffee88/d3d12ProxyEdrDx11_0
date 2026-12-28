@@ -304,6 +304,88 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
   - Uses the shared C++14 `tests/mini_json.h` JSON reader extracted from
     `tests/overlay_test.cpp`; no WinRT, no `std::filesystem`.
 
+## Typed-UAV raw-lowering capability probe (`typed_uav_raw_probe`)
+
+Standalone diagnostic executable that answers one follow-up question from the
+shape-8 analysis: can a compute shader that declares a **raw** UAV
+(`RWByteAddressBuffer` -> `dcl_uav_raw` / `ld_raw_indexable` / `store_raw`,
+no `SFI0 0x800`) be dispatched against a buffer UAV descriptor that the
+application created as **typed** `R32G32_UINT`? If the answer were yes, a
+shader-only "raw lowering" patch (typed buffer UAV declarations, loads and
+stores rewritten to raw equivalents at byte offset `elementIndex *
+elementSize`) would be a candidate correctness fix for K6000. The probe is
+deliberately HLSL-only: it uses no DXBC rewriting and never touches the
+proxy, game or runtime files.
+
+- `tests/typed_uav_raw_probe.cpp`: resolves `D3D12CreateDevice`,
+  `D3D12GetDebugInterface`, `D3D12SerializeRootSignature` from the loaded
+  `d3d12.dll` and `CreateDXGIFactory1` from `dxgi.dll` with
+  `GetProcAddress`; loads `D3DCompile`/`D3DDisassemble` from
+  `%SystemRoot%\System32\D3DCompiler_47.dll`. Never links `d3d12.lib`,
+  `dxgi.lib` or `d3dcompiler.lib`. Exports `D3D12SDKVersion` (default `608`,
+  `--sdk-version`) and `D3D12SDKPath` (`.\D3D12\`) like `pso_replay_host`, so
+  the fixture-local Agility `D3D12\D3D12Core.dll` is selected by the inbox
+  `d3d12.dll` loader.
+- Shaders compiled at run time as `cs_5_0`, methods `CSMain`, `u0`, over an
+  8-element / 64-byte buffer of `uint2` with `[numthreads(8,1,1)]`. Every
+  shader loads the two dwords of element `i` and stores `(y, x + 1)` back to
+  element `i` (initial element `i` is `(0x1000+i, 0x2000+3i)`), so both load
+  and store are exercised for each case:
+  - raw: `RWByteAddressBuffer` using `Load2(i * 8)` / `Store2(i * 8, ...)` -
+    the spec byte offset a raw-lowering patch would emit. Compiles with
+    `dcl_uav_raw`, `ld_raw_indexable`, `store_raw`, SFI0 absent.
+  - typed: `RWBuffer<uint2>` using `g_Out[i]`. Compiles with
+    `dcl_uav_typed_buffer (uint,uint,uint,uint)`, `ld_uav_typed_indexable`,
+    `store_uav_typed`, SFI0 `0x00000800` (`0x800`).
+- Views: one shader-visible CBV_SRV_UAV descriptor heap with two UAVs over the
+  same `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` DEFAULT buffer:
+  raw view (`DXGI_FORMAT_R32_TYPELESS`, `D3D12_BUFFER_UAV_FLAG_RAW`,
+  `NumElements=16` dwords, stride 0) and typed view
+  (`DXGI_FORMAT_R32G32_UINT`, flags NONE, `NumElements=8`, stride 0). Root
+  signature: one root UAV descriptor table at `u0` (range 1). Each case
+  resets/records a direct command list that copies upload -> resource
+  (`COPY_DEST`), transitions to `UNORDERED_ACCESS`, binds the descriptor
+  table, dispatches `(1,1,1)`, transitions to `COPY_SOURCE`, copies to a
+  readback buffer and returns to `COPY_DEST` for the next case.
+- Three fixed cases per run:
+  1. `raw-shader_on_raw-view` - harness control; must produce the expected
+     readback and zero debug-layer errors.
+  2. `raw-shader_on_typed-view` - the experiment (raw shader, typed R32G32_UINT
+     view).
+  3. `typed-shader_on_typed-view` - typed-UAV gate control; expected
+     `E_INVALIDARG` at PSO creation on K6000, `S_OK` + correct output on a
+     typed-UAV-capable adapter.
+- Each case prints `pso_hr`, record error, signal/wait result,
+  `GetDeviceRemovedReason`, actual vs expected readback (8 `uint2` elements),
+  output match, drained `ID3D12InfoQueue` messages (when the debug layer is
+  active), and a verdict label: `supported`,
+  `supported-with-debug-errors`, `wrong-output`, `runtime-error` or
+  `rejected-at-pso`.
+- Per-run report prints the selected DXGI adapter (index, description,
+  vendor, device, LUID), loaded `d3d12.dll` and resident `D3D12Core.dll` path,
+  SDK version export, `TypedUAVLoadAdditionalFormats`, R32G32_UINT typed
+  load/store format bits, compiled shader size/SFI0 flags/checksum validity,
+  short disassembly, and the final `RESULT:` line.
+- Options: `--debug on|off`, `--sdk-version <n>`, `--luid/--vendor/--device`
+  adapter filters, `--shader-dir <dir>` (optional `raw_cs.dxbc`/`typed_cs.dxbc`
+  dump), `--expect-result <label|any>` for repeatable assertions.
+- Exit codes: 0 probe completed, raw-on-raw control and `--expect-result`
+  (if given) matched; 1 control/execution/expectation failure; 2 usage or
+  setup error.
+- `tests/run_typed_uav_raw_probe.bat` (CRLF): mirrors
+  `run_pso_replay.bat` staging. Copies
+  `build\bin\Release\typed_uav_raw_probe.exe`, the inbox
+  `%SystemRoot%\System32\d3d12.dll`, the selected Agility `D3D12Core.dll` and
+  optional matching `d3d12SDKLayers.dll` into
+  `<results-root>\fixture\`, runs the probe from that fixture with
+  `--shader-dir <results-root>\shaders`, and captures stdout/stderr to
+  `<results-root>\probe_output.txt`. Supports `--d3d12core`, `--sdklayers`
+  (or env `TYPED_UAV_RAW_D3D12CORE`/`TYPED_UAV_RAW_SDKLAYERS`, falling back to
+  `PSO_REPLAY_*`), `--sdk-version`, `--debug`, `--luid`/`--vendor`/`--device`,
+  `--expect-result`, `--results-root`, and an optional `<bin-dir>` positional
+  argument. Writes only under the results root; default root is
+  `build\pso_replay_results\typed_uav_raw_probe`.
+
 ## Tests
 
 - `tests/overlay_test.cpp`:
@@ -346,9 +428,13 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
   and `dxbc_inspect.cpp` (no WinRT; string/number/integer/hex field helpers).
 - `tests/dxbc_inspect.cpp`: offline DXBC audit tool described above.
 - `tests/CMakeLists.txt`: adds `pso_replay_host` target (same source as
-  `overlay_test.cpp` with `PSO_REPLAY_HOST=1`) and `dxbc_inspect`; none of the
-  targets links `d3d12.lib`.
+  `overlay_test.cpp` with `PSO_REPLAY_HOST=1`), `dxbc_inspect` and
+  `typed_uav_raw_probe`; none of the targets links `d3d12.lib`.
 - `tests/run_pso_replay.bat`: standalone replay fixture driver (CRLF).
+- `tests/typed_uav_raw_probe.cpp`: raw-shader-on-typed-UAV-view capability
+  probe described above.
+- `tests/run_typed_uav_raw_probe.bat`: standalone fixture driver for
+  `typed_uav_raw_probe` (CRLF).
 
 ## Non-goals
 
@@ -364,5 +450,7 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
   experiment; replay first proves the unmodified dumped shape result). Any
   stripped-SFI0 gate probe uses a separately staged manifest copy under the
   results root, never modifies source inputs, and only measures acceptance,
-  not execution correctness.
+  not execution correctness. The raw-lowering capability probe
+  (`typed_uav_raw_probe`) is likewise a standalone diagnostic fixture under
+  the results root, not a proxy/game/runtime shader rewrite path.
 - Game files, game registry, INI edits, anti-debug/DRM/anti-cheat work.

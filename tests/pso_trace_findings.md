@@ -583,9 +583,80 @@ Pso trace: hooks installed (CreateGraphicsPipelineState, CreateComputePipelineSt
   reports `missing-flag` for the stripped blob by design: its static audit
   is intentionally stricter than this runtime's metadata-only validation.
   Any usable ad-hoc patch would need real shader translation/rewrite (for
-  example scalarized R32/raw or structured replacements) in addition to
-  metadata handling, and should be re-probed against newer Agility versions
-  if the goal is maintainability across runtime updates.
+  example scalarized baseline-format typed access or structured replacements)
+  in addition to metadata handling, and should be re-probed against newer
+  Agility versions if the goal is maintainability across runtime updates.
+  The raw-opcode-lowering variant is ruled out by the probe section below.
+
+### Raw-lowering capability probe (K6000 + iGPU, Agility 1.608.2)
+
+Follow-up to the shape-8 fix idea: if a typed buffer UAV shader is lowered to
+raw opcodes (`dcl_uav_raw` / `ld_raw_indexable` / `store_raw`, byte offsets
+`elementIndex * elementSize`, SFI0 `0x800` legitimately absent) while the
+application's UAV descriptor stays typed `R32G32_UINT`, will the runtime
+accept it and will the K6000 execute it correctly? Probe:
+`tests\typed_uav_raw_probe.cpp` via `tests\run_typed_uav_raw_probe.bat`,
+fixture staged with the same Agility 1.608.2 `D3D12Core.dll` used by the game
+(and matching `d3d12SDKLayers.dll` for debug-on runs), `--sdk-version 608`,
+8-element/64-byte `uint2` buffer, one dispatch of `(1,1,1)` with
+`[numthreads(8,1,1)]`.
+
+Compiled shader evidence (run time `D3DCompile`, `cs_5_0`):
+
+- raw shader: 572 bytes, SFI0 absent, `dcl_uav_raw u0`,
+  `ld_raw_indexable(raw_buffer)`, `store_raw u0.xy`; uses spec byte offsets
+  `i * 8`.
+- typed shader: 584 bytes, checksum valid, SFI0 `0x00000800`
+  (`typed_uav_additional=1`), `dcl_uav_typed_buffer (uint,uint,uint,uint)`,
+  `ld_uav_typed_indexable(buffer)(uint,uint,uint,uint)`, `store_uav_typed`.
+
+Stored evidence (gitignored) under
+`build\pso_replay_results\typed_uav_raw_probe\`:
+`k6000_debug_off\probe_output.txt`, `k6000_debug_on\probe_output.txt`,
+`igpu_debug_off\probe_output.txt`, `igpu_debug_on\probe_output.txt`
+(each with `shaders\raw_cs.dxbc` and `shaders\typed_cs.dxbc`).
+
+| Adapter | Debug | raw shader / raw view | raw shader / typed view | typed shader / typed view |
+| --- | --- | --- | --- | --- |
+| K6000 (0x10DE:0x103A) | off | `pso_hr=S_OK`, output match, verdict `supported` | `pso_hr=S_OK`, dispatch/wait `S_OK`, output mismatch, verdict `wrong-output` | `pso_hr=0x80070057 (E_INVALIDARG)`, verdict `rejected-at-pso` |
+| K6000 (0x10DE:0x103A) | on | output match, 0 stored debug messages, `supported` | `pso_hr=S_OK`, dispatch/wait `S_OK`, output mismatch, **0 stored debug messages**, `wrong-output` | `E_INVALIDARG`, id=622 error ("Shader uses new Typed UAV Load formats, but the device does not support this"), 1 stored message, `rejected-at-pso` |
+| Intel UHD 630 (0x8086:0x3E98) | off | output match, `supported` | `pso_hr=S_OK`, dispatch/wait `S_OK`, output mismatch, `wrong-output` | `pso_hr=S_OK`, output match, `supported` |
+| Intel UHD 630 (0x8086:0x3E98) | on | output match, 0 messages, `supported` | `pso_hr=S_OK`, dispatch/wait `S_OK`, output mismatch, **0 stored debug messages**, `wrong-output` | `pso_hr=S_OK`, output match, 0 messages, `supported` |
+
+Observed raw-on-typed readback on both adapters (identical pattern): element 0
+is transformed correctly (`(0x2000,0x1001)`), while elements 1..7 remain at
+their original values, e.g. element 1 stays `(0x1001,0x2003)` instead of
+`(0x2003,0x1002)`. The raw shader addresses bytes `0,8,16,...,56`; against
+the typed R32G32_UINT descriptor only the byte-offset-0 element is affected,
+so the typed descriptor's element stride is not compatible with raw byte
+offsets. No device-removed/hung state occurred in any case
+(`GetDeviceRemovedReason()` stayed `S_OK`).
+
+K6000 caps printed by the probe: `TypedUAVLoadAdditionalFormats=0`
+(typed-shader PSO rejected with debug id=622); iGPU:
+`TypedUAVLoadAdditionalFormats=1` (typed control succeeds). The fixture's
+loaded runtime path and `sdk_version_export=608` are printed in every
+`probe_output.txt`.
+
+Interpretation / decision:
+
+- Raw-on-typed is not rejected at PSO creation and the debug layer does not
+  validate the shader declaration against the descriptor view type: on both
+  K6000 and iGPU, debug off and on, PSO creation, dispatch and wait succeeded
+  with **zero** debug messages (debug on), yet the result was wrong. This is
+  a silent mis-execution, not a catchable validation error.
+- Raw lowering of typed buffer UAVs (declaration/opcode swap to raw at
+  `elementIndex * elementSize`, with or without SFI0 `0x800` rehash) is
+  therefore **not a viable correctness fix** for shape 8 or the other
+  non-baseline typed buffer UAV shapes when the application-created UAV
+  descriptor remains typed R32G32_UINT. Combined with the stripped-SFI0 gate
+  probe (accepted with 0 debug messages on K6000 but executes the degraded
+  raw-dword path), both shader-only routes tested on K6000 fail execution
+  correctness; they only get past PSO creation.
+- K6000 execution correctness for these shaders requires either changing what
+  the application binds (descriptor format/data layout, outside this probe's
+  shader-only scope) or avoiding the non-baseline typed-UAV path entirely;
+  metadata-only acceptance is not sufficient and would corrupt VFX sort data.
 
 ## Notes / next step
 

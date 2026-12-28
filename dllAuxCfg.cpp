@@ -492,7 +492,7 @@ void ProxyConfigInit(HMODULE hModule)
 
     /*PixAttach*/
     wchar_t pixAttachBuffer[64] = {};
-    GetPrivateProfileStringW(L"Proxy", L"PixAttach", L"1", pixAttachBuffer, _countof(pixAttachBuffer), iniPath);
+    GetPrivateProfileStringW(L"Proxy", L"PixAttach", L"0", pixAttachBuffer, _countof(pixAttachBuffer), iniPath);
     std::wstring pixAttachValue(pixAttachBuffer);
     TrimWhitespace(pixAttachValue);
     if (!pixAttachValue.empty())
@@ -505,7 +505,7 @@ void ProxyConfigInit(HMODULE hModule)
         else
         {
             AppendWarning(initWarnings,
-                L"Invalid PixAttach '" + pixAttachValue + L"' in d3d12_proxy.ini; using 1");
+                L"Invalid PixAttach '" + pixAttachValue + L"' in d3d12_proxy.ini; using 0");
         }
     }
 

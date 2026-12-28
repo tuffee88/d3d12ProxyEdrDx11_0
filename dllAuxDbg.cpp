@@ -60,7 +60,7 @@ void enablePixRuntimeAttach()
 {
     if (!ProxyGetConfig().pixAttach)
     {
-        ProxyLog(L"INFO", L"D3D12CreateDevice - DEBUG: PIX runtime attach disabled via PixAttach=0 in d3d12_proxy.ini");
+        ProxyLog(L"INFO", L"D3D12CreateDevice - DEBUG: PIX runtime attach disabled (PixAttach=0, default 0)");
         return;
     }
 

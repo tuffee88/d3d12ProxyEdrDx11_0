@@ -55,9 +55,9 @@ FeatureLevel=auto
 LogEnabled=1
 ; relative paths are resolved against the DLL directory
 LogFile=d3d12_proxy.log
-; 1 = attach Microsoft PIX capture support when installed (default), 0 = never load PIX
+; 1 = opt in to Microsoft PIX capture support when installed, 0 = never load PIX (default)
 ; (D3D12_PROXY_DISABLE_PIX=1 also disables PIX)
-PixAttach=1
+PixAttach=0
 ; Stage 0 tiled-resource tracing (trace-only, opt-in): 1 = log tiled-resource creation/mapping calls
 TiledTrace=0
 ; PSO and device-removed tracing (trace-only, opt-in): 1 = log PSO creation
@@ -79,7 +79,7 @@ PsoDumpDir=pso_dump
 
 - `FeatureLevel=auto` reproduces the old behaviour on 11_0 GPUs but gives better results if your hardware supports a higher level.
 - Pin a level (for example `FeatureLevel=11_0`) to skip capability probing entirely and always request exactly that level.
-- `PixAttach=0` prevents the proxy from loading `WinPixGpuCapturer.dll` regardless of how the game was launched; `D3D12_PROXY_DISABLE_PIX=1` still works as an environment-variable fallback.
+- `PixAttach=1` opts in to loading `WinPixGpuCapturer.dll` when PIX is installed; `PixAttach=0` (default) never loads it regardless of how the game was launched. `D3D12_PROXY_DISABLE_PIX=1` still forces PIX off as an environment-variable fallback.
 - `TiledTrace=1` enables opt-in, trace-only `[tiled_trace]` logging for tiled-resource creation and mapping calls (plus `CheckFeatureSupport` tracing), per-subresource tiling entries, and per-resource mapped/explicit-NULL/never-mapped rollups emitted on pointer reuse and detach; it does not change behavior.
 - `PsoTrace=1` enables opt-in, trace-only `[pso_trace]` logging for `CreateGraphicsPipelineState`/`CreateComputePipelineState` (HRESULT, descriptor fields, device identity, shader blob hash/container/chunks/SFI0 flag names, input/output semantic hints) and `GetDeviceRemovedReason` calls; it does not change behavior or return values. `CapsTrace=1` additionally logs all `D3D12_OPTIONS` fields.
 - `PsoDump=1` (requires `PsoTrace=1`, otherwise it warns and stays disabled) writes diagnostic evidence only after a PSO creation call fails: unique shader blobs under `<PsoDumpDir>\shaders\<hash>_<bytes>.dxbc` (`.bin` for non-DXBC), captured root-signature blobs under `<PsoDumpDir>\rootsigs\<hash>_<bytes>.bin`, and a per-run `<PsoDumpDir>\failed_pso_<timestamp>.json` manifest with recreatable descriptor fields, first call/time/HRESULT, retry counts, shader hashes/files and root-signature identity/blob. Identical blobs are content-addressed and stored once; retries do not do per-retry disk I/O. Relative `PsoDumpDir` paths resolve against the DLL directory (default `pso_dump`). Dump failures only log a warning and never affect PSO return values. Dump files are local diagnostic evidence, not for commit.
@@ -89,7 +89,7 @@ PsoDumpDir=pso_dump
 
 The proxy writes a timestamped log to `d3d12_proxy.log` in the DLL directory (truncated on each launch) and mirrors all lines to `OutputDebugString`. The log includes the loaded config, which original DLL was loaded, every capability probe, the resolved feature level and the final `D3D12CreateDevice` result. If the log file cannot be opened, the proxy keeps working and only uses `OutputDebugString`.
 
-Set the environment variable `D3D12_PROXY_DISABLE_PIX=1` to skip loading the optional PIX runtime (useful for tests or if PIX conflicts with other overlays).
+PIX runtime attachment is off by default (`PixAttach=0`). Set `PixAttach=1` in `d3d12_proxy.ini` to opt in to loading the optional PIX runtime. `D3D12_PROXY_DISABLE_PIX=1` still forces PIX off even when `PixAttach=1` (useful for tests or if PIX conflicts with other overlays).
 
 # Building
 
@@ -163,9 +163,9 @@ In native mode the system32 `d3d12.dll` is copied into each fixture as `d3d12_or
 4. Due to the function hooking techniques employed the Debug and Release binaries might exhibit different behaviour (see source comments for more details)
   - If you're having issues with the Debug build please always try the release build and vice-versa.
 
-5. To debug render issues Microsoft PIX (https://devblogs.microsoft.com/pix/) should work (use the attach to process option)
+5. To debug render issues Microsoft PIX (https://devblogs.microsoft.com/pix/) should work (use the attach to process option; optionally set `PixAttach=1` in `d3d12_proxy.ini` to let the proxy load the PIX runtime)
 
-6. ReShade should also work - if 1.) the system32 d3d12.dll is used (so no d3d12_original.dll in the game folder, omit setup steps 2,3) and 2.) Microsoft PIX support is not loaded (if you have PIX installed simply rename WinPixGpuCapturer.dll and ReShade should work)    
+6. ReShade should also work - if 1.) the system32 d3d12.dll is used (so no d3d12_original.dll in the game folder, omit setup steps 2,3) and 2.) Microsoft PIX support is not loaded (PIX attachment is off by default; if you explicitly enable it with `PixAttach=1` while PIX is installed, rename WinPixGpuCapturer.dll or set PixAttach=0 and ReShade should work)
 
 I just thought this might be helpful for other people stuck on Nvidia GTX 6xx or 7xx series GPUs, no guarantees or anything !
 

@@ -60,7 +60,7 @@ struct ProxyConfig
     std::wstring moduleDir;
     std::wstring configPath;
     std::wstring logFilePath;
-    bool pixAttach = true;
+    bool pixAttach = false;
     CapsOverrideConfig caps;
 };
 

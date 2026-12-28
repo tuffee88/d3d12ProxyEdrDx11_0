@@ -364,8 +364,9 @@ Hypothesis-relevant structure:
 
 ### K6000 proxy PIX attach note
 
-While validating K6000 proxy fixtures, `PixAttach=1` (default) with
-`WinPixGpuCapturer.dll` loaded left callers reading
+While validating K6000 proxy fixtures, `PixAttach=1` (the default at the time
+of that test; the default is now `0`) with `WinPixGpuCapturer.dll` loaded left
+callers reading
 `D3D12_OPTIONS.TiledResourcesTier=0` on the K6000, even without a caps hook;
 with `PixAttach=0` (or `D3D12_PROXY_DISABLE_PIX=1`) the caller reads the native
 tier 1. Intel returns tier 3 in either case. All probe matrices set

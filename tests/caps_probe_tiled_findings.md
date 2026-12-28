@@ -18,7 +18,12 @@ proxy code and existing E1/E2/SFI0/hoist/`tiled_tier_check` cases are unchanged.
   `tiled_tier=2`.
 - Results roots (gitignored): `build/caps_tiled_results_k6000`,
   `build/caps_tiled_results_intel`,
-  `build/caps_tiled_overlay_results_k6000_fl12_typed_set`; console logs
+  `build/caps_tiled_overlay_results_k6000_fl12_typed_set`; Step 2 BC probe
+  results `build/caps_tiled_bc_results_k6000`,
+  `build/caps_tiled_bc_smoke_intel`,
+  `build/caps_tiled_bc_overlay_results_k6000_fl12_typed_set` (the BC overlay
+  fixture is `build/caps_tiled_bc_overlay_fixture_k6000_fl12_typed_set`, same
+  capability overrides as the E2 fixture); console logs
   `build/caps_tiled_results_k6000_console.txt`,
   `build/caps_tiled_results_intel_console.txt`,
   `build/caps_tiled_overlay_results_k6000_fl12_typed_set_console.txt`;
@@ -34,12 +39,23 @@ tests\run_caps_probe.bat --vendor 0x8086 --device 0x3E98 --tiled-functional ^
 tests\run_caps_probe.bat --vendor 0x10DE --device 0x103A --d3d12 proxy ^
   --proxy-dir build\caps_overlay_fixtures\real\fl12_typed_set ^
   --tiled-functional --results build\caps_tiled_overlay_results_k6000_fl12_typed_set
+rem Step 2 BC probes (run below with --case <case> for both debug modes):
+tests\run_caps_probe.bat --vendor 0x8086 --device 0x3E98 ^
+  --case tiled_t2_bc_mapall --results build\caps_tiled_bc_smoke_intel
+tests\run_caps_probe.bat --vendor 0x10DE --device 0x103A ^
+  --case tiled_t2_bc_mapall --results build\caps_tiled_bc_results_k6000
+tests\run_caps_probe.bat --vendor 0x10DE --device 0x103A --d3d12 proxy ^
+  --proxy-dir build\caps_tiled_bc_overlay_fixture_k6000_fl12_typed_set ^
+  --case tiled_t2_bc_mapall --results build\caps_tiled_bc_overlay_results_k6000_fl12_typed_set
 tests\run_tests.bat build\bin\Release
 ```
 
-Every matrix schedules each of the six cases with `--debug off` and
-`--debug on`. For all three runs, debug off and debug on produced the same
-classification and detail for every case.
+The original six-case matrix schedules every case with `--debug off` and
+`--debug on`; for all three runs, debug off and debug on produced the same
+classification and detail for every case. The four Step 2 BC cases were also
+run in both debug modes on K6000 system, Intel UHD 630, and the K6000+E2
+overlay; debug off and debug on were identical everywhere (full `--tiled-functional`
+now schedules all ten cases).
 
 ## Results summary
 
@@ -213,6 +229,61 @@ Hoisting only the capability value does not change the driver's behavior: the
 K6000 still packs mips at Tier 1 sizes, still hangs on NULL reads, still rejects
 Tier 2 status/clamp shader ops, and still treats min/max as linear.
 
+## Step 2 BC / unmapped-mip targeted probes
+
+These four probes target the DeathLoop K6000 TDR evidence: the title's reserved
+resources are BC formats with packed mip tails, and it maps only packed-tail
+tiles; reading a never-mapped/NULL high-resolution mip is the suspected trigger.
+All four cases were run debug off/on on K6000 system, Intel UHD 630, and the
+K6000+E2 overlay (claims FL 12_0 / Tier 2); debug off and debug on were identical
+in every cell.
+
+| Case (debug off = on) | K6000 system (Tier 1 report) | Intel UHD 630 (Tier 3) | K6000 + E2 overlay (claims Tier 2) |
+|---|---|---|---|
+| `tiled_t2_bc_mapall` | `PASS` / `OK_CORRECT` | `PASS` / `OK_CORRECT` | `PASS` / `OK_CORRECT` |
+| `tiled_t2_bc_packed_tail` | `PASS` / `OK_CORRECT` | `PASS` / `OK_CORRECT` | `PASS` / `OK_CORRECT` |
+| `tiled_t2_bc_nevermapped_mip` | `TDR` / `DEVICE_REMOVED` (`0x887A0006`) | `PASS` / `OK_CORRECT` | `TDR` / `DEVICE_REMOVED` (`0x887A0006`) |
+| `tiled_t2_bc_null_mip` | `TDR` / `DEVICE_REMOVED` (`0x887A0006`) | `PASS` / `OK_CORRECT` | `TDR` / `DEVICE_REMOVED` (`0x887A0006`) |
+
+Details:
+
+- **`tiled_t2_bc_mapall`**: seven 256x256 single-mip formats -- BC1_UNORM,
+  BC1_UNORM_SRGB, BC4_UNORM, BC5_UNORM, BC5_SNORM, BC7_UNORM, BC7_UNORM_SRGB --
+  all accepted and read back correct on all three runs
+  (`bc_formats_ok=1 setup_rejected=0`). This covers all six BC format numbers
+  seen in the DeathLoop trace (71/72/80/84/98/99; 84 is BC5_SNORM) plus
+  BC5_UNORM.
+- **`tiled_t2_bc_packed_tail`**: 1024x1024 BC4_UNORM, 9 mips. `GetResourceTiling`
+  reports 11 tiles: 2 standard mips (subresource 0: 2x4=8 tiles; subresource 1:
+  1x2=2 tiles) and 7 packed mips in 1 packed tile at start tile 10
+  (`packed_mips=7 packed_tiles=1 packed_start_tile=10`). Full mapping passes
+  (`full_map_ok=1`). Mapping only the packed tail tile, uploading only the
+  packed-tail subresources 2..8 and loading subresource 2 returns red
+  0.251 (`tail_mapped_ok=1 tail_mode=packed tail_tiles=1`). Identical on K6000,
+  Intel, and the overlay.
+- **`tiled_t2_bc_nevermapped_mip`**: maps/initializes only the packed tail,
+  verifies the packed-tail load works, then samples high-resolution mip 0 at
+  (0.5, 0.5). On K6000 the first high-res sample is `DEVICE_REMOVED`
+  `0x887A0006` at `highres_mip0_sample` (both debug modes, native and overlay).
+  On Intel the tail load works and both high-res mip 0 sample and
+  `Load(10, 10, mip0)` return zero RGB with alpha 1
+  (`explicit_null=0 tail_mapped_ok=1 sample_zero_ok=1 load_zero_ok=1
+  tail_mode=packed`).
+- **`tiled_t2_bc_null_mip`**: first maps all 11 tiles with NULL ranges, then
+  remaps the packed tail with NONE. Tail mapping/load still works. Reading the
+  explicit-NULL high-resolution mip 0 produces the same K6000 TDR
+  (`0x887A0006` at `highres_mip0_sample`) and the same Intel zero RGB / alpha 1
+  result (`explicit_null=1 tail_mapped_ok=1 sample_zero_ok=1 load_zero_ok=1
+  tail_mode=packed`).
+
+Interpretation: BC format mapping and packed-tail-only mapping work on the
+K6000, so merely using BC reserved resources or partial packed-tail mappings is
+not itself the failure. The TDR occurs specifically when a high-resolution mip
+tile that was never mapped (or was explicitly NULL-mapped) is sampled/loaded on
+this Tier 1 report. Intel Tier 3 returns zero for the same accesses, matching
+Tier 2+ NULL/unmapped semantics. The overlay claiming Tier 2 still TDRs on that
+path, so hoisting only the tier label does not make the access safe.
+
 ## Conclusions and implications for E2
 
 - **Tiled Resources Tier 2 is not functional on the K6000**, across all tested
@@ -231,6 +302,12 @@ Tier 2 status/clamp shader ops, and still treats min/max as linear.
   validating that the overlay reports the requested value, but the functional
   result is a contradiction on K6000; treat the Tier 2 override as label-only,
   like the 11_1 label test.
+- **Step 2 evidence supports the leading DeathLoop hypothesis:** on the K6000,
+  BC tiled mapping and packed-tail-only mapping work, while sampling/loading a
+  never-mapped or explicit-NULL high-resolution BC mip produces the same
+  `0x887A0006` TDR; Intel Tier 3 returns zero RGB / alpha 1 for the same path.
+  This is consistent with the real trace where only packed tails are mapped, but
+  does not by itself prove every DeathLoop TDR instance.
 - **Scope caveat:** this does not constitute a complete FL 12_0 audit. The
   implicit FL 12_0 rows not individually probed in E1 -- max forced sample
   count for UAV-only rendering and target-independent rasterization -- are
@@ -238,5 +315,6 @@ Tier 2 status/clamp shader ops, and still treats min/max as linear.
   (`tests/caps_probe_fl12_raster_design.md` / `_findings.md`). Min/Max
   filtering, previously part of the Tier 2 gap, is now
   covered by `tiled_t2_minmax`. These probes are a targeted functional matrix
-  (2D tiling, 3 formats, one array case), not a full tiled-resources
-  conformance suite.
+  (2D tiling, 3 uncompressed formats, representative BC formats, one array
+  case), not a full tiled-resources conformance suite; the BC
+  packed-tail/unmapped/NULL cases use BC4_UNORM only.

@@ -114,4 +114,11 @@ issue, not a dummy-tile substitution failure.
   not cover BC formats, dummy-tile writes, `CopyTiles`/`CopyTileMappings`,
   status/clamp, or Min/Max, and does not prove DeathLoop becomes playable or
   avoids its second-loading-screen TDR.
+- Scope decision: keep this POC RGBA8/RGBA32F-only. The Step 2 targeted BC
+  probes (`tiled_t2_bc_mapall`, `tiled_t2_bc_packed_tail`,
+  `tiled_t2_bc_nevermapped_mip`, `tiled_t2_bc_null_mip`; see
+  `tests/caps_probe_tiled_findings.md`) separately cover BC mapping, packed-tail
+  mapping, and never-mapped/NULL high-resolution mip behavior on K6000 and
+  Intel. A future proxy mapping rewrite would still have to handle BC formats,
+  but extending this probe-only dummy POC is not part of the current slice.
 - Regression `tests\run_tests.bat build\bin\Release`: 10 PASS, 0 FAIL.

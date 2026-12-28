@@ -2,7 +2,8 @@
 
 Opt-in, self-contained functional probes for the remaining FL 12_0 mandatory gap:
 Tiled Resources Tier 2 semantics on hardware that reports only Tier 1. They add
-six new cases and change nothing in the proxy, the report-only `tiled_tier_check`
+ten new cases: the six original Tier 1/2 cases plus four Step 2 BC/unmapped-mip
+cases. They change nothing in the proxy, the report-only `tiled_tier_check`
 case, or any existing E1/E2/SFI0/hoist case. The default `run_caps_probe.bat`
 schedule is unchanged.
 
@@ -69,6 +70,29 @@ actually run:
      feedback samples slice 1 top-left and requires green + status true.
    - Rejection sources are separated into setup (`formats_ok`, `array_ok`,
      `setup_rejected`) and status (`array_status_ok`, `status_rejected`).
+7. **BC format tiled mapping** (`tiled_t2_bc_mapall`): seven 256x256 single-mip
+   BC formats (BC1_UNORM, BC1_UNORM_SRGB, BC4_UNORM, BC5_UNORM, BC5_SNORM,
+   BC7_UNORM, BC7_UNORM_SRGB), each fully mapped and initialized with constant
+   4x4 BC blocks in four quadrants; a plain compute shader samples the quadrant
+   centers and compares against the quantized block colors (sRGB-decoded for
+   sRGB views). BC5_SNORM covers format 84 from the DeathLoop trace; BC5_UNORM
+   is kept as its sibling control.
+8. **BC packed-tail mapping** (`tiled_t2_bc_packed_tail`): 1024x1024 BC4_UNORM,
+   9 mips. A full-map baseline checks mip 0; a second reserved resource maps
+   only the packed-mip tail reported by `GetResourceTiling` (one packed tile at
+   start tile 10 on K6000/Intel), uploads only the packed tail subresources, and
+   loads the coarsest packed mip expecting the tail content. Records whether the
+   tail is `packed` or the fallback `coarsest_mip` case.
+9. **Never-mapped high-resolution BC mip** (`tiled_t2_bc_nevermapped_mip`):
+   1024x1024 BC4_UNORM, 9 mips; maps and initializes only the packed tail,
+   verifies the packed-tail read works, then samples mip 0 (never mapped) and
+   loads mip 0 via SRV. Tier 2+ semantics expect zero RGB with alpha 1; on Tier 1
+   hardware the outcome is recorded as an experiment (`OK_CORRECT`, wrong
+   content, or TDR).
+10. **Explicit-NULL high-resolution BC mip** (`tiled_t2_bc_null_mip`): same
+    resource and tail setup, but first maps every tile with NULL ranges and then
+    maps the packed tail with NONE. Samples/loads high-resolution mip 0 to
+    compare explicit-NULL behavior with the never-mapped case.
 
 ## Out of scope / not individually probed
 
@@ -83,19 +107,21 @@ conformance suite. In particular:
   Resources Tier 2 gap; it is now covered by `tiled_t2_minmax`.
 - Array NULL slices are not tested in `tiled_t2_formats_arrays` (mapped slices
   only); NULL semantics are covered on 2D textures by `tiled_t2_null`.
-- Only 3 representative formats, 1 array layout, and 2D textures are exercised.
-  Sparse volume textures, Tier 3 features, buffer tiled resources, large tile
-  pools, packed-mip streaming, and performance are not covered.
-- No proxy changes: the probes only observe behavior through the loaded D3D12
-  module (system `d3d12.dll` or a fixture-local proxy with E2 overrides).
+- Only 3 representative uncompressed formats, 7 BC formats in map-all, one BC4
+  mip chain for packed-tail/unmapped/NULL, 1 array layout, and 2D textures are
+  exercised. Sparse volume textures, Tier 3 features, buffer tiled resources,
+  large tile pools, packed-mip streaming, and performance are not covered.
+- No probe-specific proxy changes: the probes only observe behavior through the
+  loaded D3D12 module (system `d3d12.dll` or a fixture-local proxy with E2
+  overrides).
 
 ## Tier gating and verdicts
 
-- All six cases skip with `SKIPPED_TILED_NOT_SUPPORTED` when reported
+- All ten cases skip with `SKIPPED_TILED_NOT_SUPPORTED` when reported
   `TiledResourcesTier < 1`.
 - Tier 1 hardware (`TiledResourcesTier < 2`): `tiled_t1_baseline` uses
   `VerdictFromExpectation(true, cls)` because the Tier 1 baseline is mandatory
-  at Tier 1. The five Tier 2 delta cases use `VerdictFromExperiment(cls)`:
+  at Tier 1. The nine Tier 2/BC cases use `VerdictFromExperiment(cls)`:
   clean rejection/incorrect/TDR results are recorded as observations (`PASS`
   verdict) rather than contradictions of the card's Tier 1 report. Device
   removal still maps to the `TDR` verdict.
@@ -114,12 +140,13 @@ conformance suite. In particular:
 
 ## Implementation files
 
-- `tests/caps_probe.cpp`: tiled helpers, 6 cases, `RunMain` dispatch entries.
+- `tests/caps_probe.cpp`: tiled helpers (including BC constant-block
+  encode/decode and zero-alpha-one checks), 10 cases, `RunMain` dispatch entries.
 - `tests/shaders/tiled_*.hlsl` and generated `g_sh_tiled_*` blobs in
   `tests/generated/shaders_generated.h`.
 - `tests/shaders/build_shaders.bat`: fxc rules for the tiled blobs.
 - `tests/run_caps_probe.bat`: `--tiled-functional` opt-in matrix; naming any of
-  the six cases with `--case` auto-enables the matrix.
+  the ten cases with `--case` auto-enables the matrix.
 
 | Shader source | Blob | Stage | Purpose |
 |---|---|---|---|
@@ -148,12 +175,16 @@ Helpers in `tests/caps_probe.cpp`:
   a fullscreen triangle to two 4x4 R8G8B8A8_UNORM render targets (color, status)
   with readback. For `statusCapable` compute passes the shader writes color at
   output slot `index*2` and status at `index*2+1`.
+- BC helpers encode/decode constant 4x4 blocks for BC1/BC4/BC5 (UNORM and
+  SNORM)/BC7 (UNORM and sRGB), including sRGB-to-linear expectation and
+  `TiledColorZeroAlphaOne` (formats without alpha decode alpha as 1 even for
+  NULL/unmapped tiles).
 - Per-step `MarkStep` progress markers, debug-message drain, fence timeout, and
   `GetDeviceRemovedReason` checks are shared with the existing probe harness.
 
 ## Matrix and usage
 
-Matrix: 6 cases x debug off/on = 12 runs per adapter (plus the standard controls
+Matrix: 10 cases x debug off/on = 20 runs per adapter (plus the standard controls
 and baseline cases scheduled by the driver).
 
 ```bat
@@ -183,6 +214,7 @@ Durable results: `<results>\ledger.txt`, `<results>\cases\<key>.txt`,
 Probe-only, opt-in, one process per case; write-ahead `RUN` markers; durable
 ledger/case files; `[CRASHED]` detection and `--retry-crashed`; `--timeout-ms`
 default 5000; device-removed reason logged; debug off/on run separately. The
-NULL-tile read on K6000 and the overlay fixture triggers a real TDR; the batch
-driver waits for recovery before continuing and records the case as `TDR`.
+NULL-tile read, never-mapped high-resolution BC mip read, and explicit-NULL BC
+mip read on K6000 (and the overlay fixture) trigger a real TDR; the batch driver
+waits for recovery before continuing and records those cases as `TDR`.
 Batch files remain CRLF.

@@ -393,6 +393,39 @@ const wchar_t* ProxyDxgiFormatName(DXGI_FORMAT format)
             return entry.name;
         }
     }
+    /*Display-only names for block-compressed formats (not accepted in the
+     *typed-UAV format config lists).*/
+    static const FormatNameEntry kBlockCompressedNames[] =
+    {
+        { L"BC1_TYPELESS", DXGI_FORMAT_BC1_TYPELESS, 63 },
+        { L"BC1_UNORM", DXGI_FORMAT_BC1_UNORM, 63 },
+        { L"BC1_UNORM_SRGB", DXGI_FORMAT_BC1_UNORM_SRGB, 63 },
+        { L"BC2_TYPELESS", DXGI_FORMAT_BC2_TYPELESS, 63 },
+        { L"BC2_UNORM", DXGI_FORMAT_BC2_UNORM, 63 },
+        { L"BC2_UNORM_SRGB", DXGI_FORMAT_BC2_UNORM_SRGB, 63 },
+        { L"BC3_TYPELESS", DXGI_FORMAT_BC3_TYPELESS, 63 },
+        { L"BC3_UNORM", DXGI_FORMAT_BC3_UNORM, 63 },
+        { L"BC3_UNORM_SRGB", DXGI_FORMAT_BC3_UNORM_SRGB, 63 },
+        { L"BC4_TYPELESS", DXGI_FORMAT_BC4_TYPELESS, 63 },
+        { L"BC4_UNORM", DXGI_FORMAT_BC4_UNORM, 63 },
+        { L"BC4_SNORM", DXGI_FORMAT_BC4_SNORM, 63 },
+        { L"BC5_TYPELESS", DXGI_FORMAT_BC5_TYPELESS, 63 },
+        { L"BC5_UNORM", DXGI_FORMAT_BC5_UNORM, 63 },
+        { L"BC5_SNORM", DXGI_FORMAT_BC5_SNORM, 63 },
+        { L"BC6H_TYPELESS", DXGI_FORMAT_BC6H_TYPELESS, 63 },
+        { L"BC6H_UF16", DXGI_FORMAT_BC6H_UF16, 63 },
+        { L"BC6H_SF16", DXGI_FORMAT_BC6H_SF16, 63 },
+        { L"BC7_TYPELESS", DXGI_FORMAT_BC7_TYPELESS, 63 },
+        { L"BC7_UNORM", DXGI_FORMAT_BC7_UNORM, 63 },
+        { L"BC7_UNORM_SRGB", DXGI_FORMAT_BC7_UNORM_SRGB, 63 },
+    };
+    for (const FormatNameEntry& entry : kBlockCompressedNames)
+    {
+        if (entry.format == format)
+        {
+            return entry.name;
+        }
+    }
     return nullptr;
 }
 

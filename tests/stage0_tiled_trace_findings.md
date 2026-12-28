@@ -273,6 +273,105 @@ What the real title actually does:
   trace itself; those rely on the existing synthetic K6000 probe results in
   `tests/caps_probe_tiled_findings.md`.
 
+## Step 1–2 enriched trace validation and BC evidence
+
+Step 1 added the per-subresource tiling cache, one-byte-per-tile state tracking,
+packed/subresource rollups emitted on pointer reuse and detach, and display-only
+BC format names; Step 2 added the targeted BC/unmapped-mip probes described in
+`tests/caps_probe_tiled_findings.md`. Full release build succeeded after both
+steps and `tests\run_tests.bat build\bin\Release` passed **10/10**.
+
+### Proxy rollups on Intel UHD 630
+
+Existing tiled cases and the BC packed-tail case were run through
+`build/stage2_fixture_intel` (fixture-local `d3d12.dll` refreshed from
+`build/bin/Release`, `TiledTrace=1`; the batch driver sets
+`D3D12_PROXY_DISABLE_PIX=1`). All results were **PASS / OK_CORRECT** with debug
+off and on. Evidence: `build/tiled_step2_proxy_intel_oldprobes` (per-case log
+copies for `tiled_t1_baseline`, `tiled_t2_nonpacked_mip`, `tiled_t2_null`) and
+`build/tiled_step2_proxy_intel_packed_tail` (`d3d12_proxy.log` plus case/ledger).
+
+- `tiled_t1_baseline`: `GetResourceTiling` returns one entry 2x2 = 4 tiles
+  (`start_tile=0`); rollup shows `tiling=known total_tiles=4 mapped_tiles=4
+  explicit_null_tiles=0 never_mapped_tiles=0`; subresource 0 matches 4/4 mapped.
+- `tiled_t2_nonpacked_mip`: 384x384 3-mip resource has 14 tiles; subresources
+  0/1/2 are 3x3=9, 2x2=4, 1x1=1 tiles starting at 0/9/13; rollup shows 14/14
+  mapped and zero explicit-NULL/never-mapped. This differs from the K6000 packed
+  layout as expected on Tier 3.
+- `tiled_t2_null`: two mapping calls (all 4 NONE, then 3 NONE + 1 NULL) leave
+  `mapped_tiles=3 explicit_null_tiles=1 never_mapped_tiles=0`; subresource 0
+  shows 3 mapped / 1 explicit NULL. Cumulative counters reflect both calls
+  (`mapping_none_tiles=7 mapping_null_tiles=1`, `update_calls=2`,
+  `null_mapping_calls=1`), while state totals remain 3/1.
+- `tiled_t2_bc_packed_tail`: two 1024x1024 BC4_UNORM 9-mip resources, 11 tiles
+  each, `fmt=80(BC4_UNORM)`, `num_standard_mips=2 num_packed_mips=7
+  packed_tiles=1 packed_start_tile=10`. The full-map resource rollup shows
+  11/11 mapped (`rollup.packed ... mapped_tiles=1`); the tail-only resource
+  rollup shows `total_tiles=11 mapped_tiles=1 explicit_null_tiles=0
+  never_mapped_tiles=10`, with subresource 0 = 0/8 mapped, subresource 1 = 0/2
+  mapped, and `rollup.packed start_tile=10 packed_tiles=1 num_packed_mips=7
+  mapped_tiles=1`; `rollup.complete resources=2`. This matches the probe's
+  packed-tail-only mapping semantics.
+
+### K6000 DeathLoop second-loading trace with enriched TiledTrace
+
+Re-ran the K6000 DeathLoop second-loading scenario with the step 1–2 proxy
+(`TiledTrace=1`, `OverrideFeatureLevel=12_0`, `OverrideTiledResourcesTier=2`,
+`PixAttach=0`, `LogFile` pointed at the repo `build` directory). Config:
+`build/stage0_deathloop_step2_k6000.ini`; log:
+`build/stage0_deathloop_step2_k6000_second_loading.log`; event capture:
+`build/stage0_deathloop_step2_k6000_second_loading_events.txt`; parsed summary:
+`build/stage0_deathloop_step2_k6000_second_loading_summary.txt`.
+
+Timing and outcome:
+
+- Proxy attach/config at `23:22:19`; first tiled line at `23:22:38`; mapping
+  window `23:22:42`–`23:23:27`; last log line `23:23:34`;
+  Display 4101 (`nvlddmkm` stopped responding and recovered) at `23:23:36.653`.
+  The game process was hung/not responding after the TDR and was stopped; the
+  game's proxy DLL/INI were restored from `build/stage0_game_before_step2/`.
+- 1,813 `CreateReservedResource`, 1,813 `GetResourceTiling` (11,485 returned
+  `GetResourceTiling.tiling` entries), 1,813 `UpdateTileMappings`, 3
+  `CreateHeap`, 0 `CopyTileMappings`, 0 `CopyTiles`.
+- Formats (display names now shown): 71(BC1_UNORM) 204, 72(BC1_UNORM_SRGB) 273,
+  80(BC4_UNORM) 255, 84(BC5_SNORM) 499, 98(BC7_UNORM) 226,
+  99(BC7_UNORM_SRGB) 356. Mips 6..11; packed mips 6 (1,142 resources) or 7
+  (671); standard tile shapes 256x256x1 (1,081) or 512x256x1 (732).
+- All 1,813 mapping calls are NONE-only, `regions=1`, `ranges=1`, totaling
+  1,892 mapped tiles; zero NULL, SKIP, REUSE, mixed, or copy calls. Tile-count
+  distribution: 1 tile x1,751, 2 x56, 3 x4, 6 x1, 11 x1.
+
+Hypothesis-relevant structure:
+
+- For all 1,813 resources, the mapped `none_tiles` count equals the
+  `packed_tiles` reported by `GetResourceTiling`, and the mapping region's start
+  subresource equals `mips - packed_mips` (the first packed subresource):
+  start subresource distribution 0 (14 resources), 1 (269), 2 (387), 3 (310),
+  4 (277), 5 (556). The 14 resources starting at subresource 0 have
+  `packed_mips == mips` (the whole mip chain is packed, including the 11-tile
+  and 6-tile mappings); on the other 1,799 resources only the packed tail is
+  mapped and the standard mips remain unmapped.
+- Thus the enriched trace confirms the earlier read-only finding and refines the
+  large mappings: the 11-tile and 6-tile calls are not high-resolution standard
+  mips, they are fully packed 256x4096 mip chains whose entire packed tail is
+  mapped. The TDR still occurs with all high-resolution standard-mip tiles left
+  unmapped.
+- Rollup caveat: this TDR trace contains no `rollup` lines because the hung
+  process was force-terminated and `DLL_PROCESS_DETACH` did not run; no
+  pointer-reuse rollup happened in this segment. Per-subresource tiling lines and
+  mapping summaries are present, and rollup emission itself was validated by
+  the Intel proxy runs above.
+
+### K6000 proxy PIX attach note
+
+While validating K6000 proxy fixtures, `PixAttach=1` (default) with
+`WinPixGpuCapturer.dll` loaded left callers reading
+`D3D12_OPTIONS.TiledResourcesTier=0` on the K6000, even without a caps hook;
+with `PixAttach=0` (or `D3D12_PROXY_DISABLE_PIX=1`) the caller reads the native
+tier 1. Intel returns tier 3 in either case. All probe matrices set
+`D3D12_PROXY_DISABLE_PIX=1` and all DeathLoop traces use `PixAttach=0`, so this
+did not affect the evidence above; no proxy workaround was kept.
+
 ## Stage 1 decision and remaining K6000 limitations
 
 **Decision: do not build Stage 1 tiled-resource emulation now.** The real Tier 3
@@ -284,7 +383,9 @@ debug ids 93/322, Min/Max accepted but silently wrong, non-packed mip packing
 contradicts Tier 2), a usable Stage 1 would require broad shader/descriptor-level
 tiled-resource emulation with dummy-tile and status semantics, not a small
 mapping rewrite. That cost is out of proportion for this proxy's current scope
-and risks the default behavior this project must preserve.
+and risks the default behavior this project must preserve. The Step 2 BC
+unmapped/NULL-mip TDRs and the enriched K6000 trace above reinforce the same
+conclusion.
 
 Remaining K6000 limitations:
 

@@ -385,6 +385,34 @@ proxy, game or runtime files.
   `--expect-result`, `--results-root`, and an optional `<bin-dir>` positional
   argument. Writes only under the results root; default root is
   `build\pso_replay_results\typed_uav_raw_probe`.
+- Deeper matrix mode (`--matrix`, passed through by the runner) replaces the
+  three-case probe with a systematic address/flags/width scan to distinguish
+  address scaling, width-specific behavior, OOB drops and stray writes:
+  - Buffers: one 1024-byte DEFAULT UAV resource plus a 1024-byte raw dump
+    resource (`u1`), upload buffers initialized per test. Resource dwords start
+    at `0x10000000 + dwordIndex`; the dump resource starts zeroed.
+  - Root signature: root 32-bit constants at `b0` (`addr`, `val`; `val` is a
+    unique marker per test) and a two-UAV descriptor table at `u0`/`u1`.
+  - Shaders (compiled at run time, `cs_5_0`, `[numthreads(1,1,1)]`): `store1`
+    (`Store`), `store2` (`Store2` with `(val, val+1)`), `store4` (`Store4` with
+    `(val, val+1, val+2, val+3)`), and `load1`/`load2`/`load4` (`Load`,
+    `Load2`, `Load4` from `u0`, result stored via raw `u1` at offset 0).
+  - Views on `u0` (`u1` is always raw `R32_TYPELESS` + RAW): raw
+    `R32_TYPELESS`+RAW, `R32_UINT`, `R32G32_UINT`, `R32G32B32A32_UINT`, and
+    structured `UNKNOWN` stride 8, each with a small (64-byte,
+    `NumElements=64/stride`) and a large (1024-byte,
+    `NumElements=1024/stride`) view over the same resource.
+  - Addresses: stores scan
+    `0,1,2,3,4,5,6,7,8,12,16,24,32,48,56,60,64,128,256,512`; loads omit `60`.
+  - Each test resets the allocator/command list, re-uploads initial data,
+    copies uploads into both resources, dispatches `(1,1,1)`, copies both
+    resources to readback buffers, waits on a fence and checks
+    `GetDeviceRemovedReason()`. Store tests print every changed dword of the
+    full 1024-byte resource (up to 8 explicit indices, then a count) or `none`;
+    load tests print the loaded dwords (or zeros for dropped/OOB loads). After
+    each view/coverage group the debug-layer messages are drained and
+    summarized. Total 1170 ops per run. Exit codes match the probe (0 matrix
+    completed, 1 execution/setup failure, 2 usage).
 
 ## Tests
 

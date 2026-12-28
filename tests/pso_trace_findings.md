@@ -658,6 +658,64 @@ Interpretation / decision:
   shader-only scope) or avoiding the non-baseline typed-UAV path entirely;
   metadata-only acceptance is not sufficient and would corrupt VFX sort data.
 
+#### Deeper matrix: raw-on-typed address/bounds/width behavior
+
+To rule out address-scaling, dword-splitting or side-effect-suppression
+explanations, the probe's `--matrix` mode ran 1170 single-thread ops per
+configuration (widths 1/2/4, store-only and load-only, raw/R32_UINT/
+R32G32_UINT/R32G32B32A32_UINT/structured-8 views, 64-byte and 1024-byte view
+coverage over a 1024-byte resource, addresses
+`0,1,2,3,4,5,6,7,8,12,16,24,32,48,56,60,64,128,256,512`) on K6000 and UHD 630,
+debug off and on, Agility 1.608.2. Stored evidence (gitignored):
+`build\pso_replay_results\typed_uav_raw_probe\{k6000,igpu}_matrix_debug_{off,on}\probe_output.txt`.
+
+All four runs completed with `RESULT: PASS (matrix completed)`, zero debug-layer
+messages with debug on, identical result lines with debug off vs on, and
+`GetDeviceRemovedReason() == S_OK` throughout. Findings:
+
+- **No address scaling or hidden element multiplier.** In-bounds raw
+  `Store`/`Load` hit byte offset `addr` (dword `addr / 4`) against every view
+  format on both vendors. E.g. `R32G32_UINT` at `addr=4` touches dword 1, not
+  element 4; the typed element stride is not applied to raw opcodes.
+- **No blanket side-effect suppression.** In-bounds stores always modify the
+  resource; out-of-bounds stores are silently dropped (no write anywhere in the
+  1024-byte resource, no debug message, no device removal). Out-of-bounds loads
+  return 0. No stray write ever landed outside the declared view.
+- **Bounds are reinterpreted per descriptor/view kind.** Effective accessible
+  byte range (an access is kept only while `addr + width*4 <= bound`; boundary
+  accesses clip or drop):
+  - raw descriptor (`R32_TYPELESS`+RAW): full declared view size (`64`/`1024`
+    bytes), all widths, both vendors;
+  - structured `UNKNOWN` stride 8: full view size (`NumElements*8`), all widths,
+    both vendors;
+  - **K6000 typed views**: bound = `NumElements` **bytes** (`view_bytes /
+    format_stride`) for all ops and widths. A 64-byte `R32G32_UINT` view has
+    `NumElements=8`, so only bytes 0..7 are accessible — exactly the first
+    element at byte offsets `0,8,...,56`; elements 1..7 are OOB and dropped.
+    Large `R32G32_UINT` (`NumElements=128`) stops at byte 128 (16 of 128
+    elements), `R32G32B32A32_UINT` large (`NumElements=64`) stops at byte 64.
+  - **UHD 630 typed views**: all loads and width-1 stores use the full view
+    size (`NumElements*stride`); width-2/4 stores are 4-byte-aligned-only
+    (unaligned `addr=1..3,5..7` dropped) and bounded by `NumElements` bytes.
+- **Vendor width-1 store granularity differs.** UHD 630 width-1 stores are
+  byte-granular (unaligned `addr=1` merges bytes across dwords); K6000 width-1
+  stores round down to a full-dword write at `addr & ~3` while bounds-checking
+  `addr + 4`.
+- **Splitting a `uint2` into two width-1 stores does not rescue K6000**:
+  K6000 width-1 stores are still bounded by `NumElements` bytes, so the same
+  prefix-only drop occurs. On UHD 630 width-1 stores/loads would cover the full
+  typed view, but that is iGPU-specific and irrelevant to the K6000 target.
+
+Decision: unchanged and now directly evidenced. Raw access to a typed
+descriptor is not address-scaled or side-effect-suppressed; the typed view's
+`NumElements` is interpreted as a byte bound for raw access on K6000 (and for
+width-2/4 stores on UHD 630), silently dropping all accesses beyond a short
+prefix. There is no compensable address mapping, and dword splitting cannot
+extend the bound. Shader-only raw lowering against an application-created typed
+`R32G32_UINT` descriptor remains **not a viable correctness fix**; a matching
+raw/structured descriptor (application-side change) or typed-UAV-capable
+hardware is required.
+
 ## Notes / next step
 
 - The unmodified dumped compute PSOs are rejected by the Agility 1.608.2

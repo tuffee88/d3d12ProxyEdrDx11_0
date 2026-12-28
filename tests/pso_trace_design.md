@@ -150,30 +150,46 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
   null), and root-signature identity (`root_sig_node_mask`, hash, bytes,
   relative file or null when not captured). Graphics entries include full
   blend state (all 8 render targets), rasterizer state, depth/stencil state,
-  strip cut, topology, RTV/DSV formats, sample desc/mask, and stream-output
-  declaration/strides; compute entries include CS stage, flags, node mask and
-  cached PSO. All descriptor fields needed to recreate the failed PSO are
-  present. Dump files are local diagnostic evidence and must not be committed.
+  strip cut, topology, RTV/DSV formats, sample desc/mask, stream-output
+  declaration/strides, and input layout (`input_layout.num_elements` plus
+  `elements[]` with semantic name/index, format, input slot, aligned byte
+  offset, slot class, instance data step rate; SEH-guarded copy, capped at 64
+  elements, included in the graphics shape key); compute entries include CS
+  stage, flags, node mask and cached PSO. All descriptor fields needed to
+  recreate the failed PSO are present. Dump files are local diagnostic evidence
+  and must not be committed.
 
 ## Offline failed-PSO replay testcase
 
 - `tests/run_pso_replay.bat [bin-dir] <manifest> [options]` drives the
   probe-only `real_pso_dump_replay` testcase in `tests/overlay_test.cpp`.
   - Default selection: the failed compute shape with the most calls (tie-break:
-    retries). `--shape-id <n>` selects a specific shape, `--expect-hr <hex>`
-    sets the expected PSO HRESULT (default `0x80070057` / `E_INVALIDARG`).
-  - Validates the manifest JSON, requires the selected compute shape to have
-    `cached_pso_bytes == 0`, an unfaulted `CS` stage with a captured file, and
-    a captured root signature; checks blob sizes/hashes against the manifest
-    before touching the GPU.
+    retries). `--shape-id <n>` selects a specific shape, `--all` replays every
+    compute and graphics shape in manifest order (mutually exclusive with
+    `--shape-id`), and `--expect-hr <hex>` sets the expected PSO HRESULT
+    (default `0x80070057` / `E_INVALIDARG`).
+  - Validates the manifest JSON, requires the selected shape to have
+    `cached_pso_bytes == 0`, unfaulted captured stage blobs, and a captured
+    root signature; checks blob sizes/hashes against the manifest before
+    touching the GPU.
   - Recreates the root signature with `CreateRootSignature(root_sig_node_mask,
-    blob, bytes, ...)`, builds `D3D12_COMPUTE_PIPELINE_STATE_DESC` from the
-    dumped CS blob, `flags`, `node_mask`, and `root_sig`, then calls
-    `CreateComputePipelineState`. Clears `ID3D12InfoQueue` before the call and
-    prints all stored debug-layer messages afterward when `--debug on`.
-    Checks the PSO HRESULT against the expected value and that
-    `GetDeviceRemovedReason()` stays `S_OK`. Exit 0 only on full pass;
-    mismatch/check failure is 1, harness/manifest/setup error is 2.
+    blob, bytes, ...)`, then builds either
+    `D3D12_COMPUTE_PIPELINE_STATE_DESC` from the dumped CS blob or
+    `D3D12_GRAPHICS_PIPELINE_STATE_DESC` from the dumped VS/PS/DS/HS/GS blobs
+    and the manifest's blend/rasterizer/depth-stencil/stream-output/input-layout
+    fields, `flags`, `node_mask`, and `root_sig`. Calls
+    `CreateComputePipelineState` or `CreateGraphicsPipelineState`. Clears
+    `ID3D12InfoQueue` immediately before each PSO call and prints all stored
+    debug-layer messages afterward when `--debug on`, so messages are attributed
+    per shape. Checks the PSO HRESULT against the expected value and that
+    `GetDeviceRemovedReason()` stays `S_OK`. In `--all` mode a mismatch does not
+    abort the sweep; a `replay-summary: shapes=N matched=N mismatched=N
+    errors=N` line is printed. Exit 0 only on full pass; mismatch/check failure
+    is 1, harness/manifest/setup error is 2.
+  - Older manifests without `input_layout` (for example the R&C A/B manifest)
+    replay graphics shapes with an empty input layout and print an explicit
+    `manifest has no input_layout; replaying with empty input layout` note.
+    New manifests capture the layout so replay is faithful.
   - Adapter selection: `--luid <hex>` (64-bit adapter LUID) or
     `--vendor <hex>` / `--device <hex>` select the DXGI adapter. Required on
     multi-GPU systems to replay on the same adapter the game used; the
@@ -217,8 +233,9 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
     and compute failed shapes produce content-addressed blobs (bytes and names
     checked), identical blobs stored once across stages/shapes/retries,
     retries counted without new shapes, manifest has one entry per unique shape
-    with descriptor fields, HRESULT/timestamps, retry counts, shader files and
-    root-signature file, and PSO return values/output unchanged.
+    with descriptor fields (including the captured input layout), HRESULT/
+    timestamps, retry counts, shader files and root-signature file, and PSO
+    return values/output unchanged.
   - `pso_dump_disabled`: `PsoDump=1` with `PsoTrace=0` warns, disables dumping,
     does not hook slots, and creates no directory.
   - `pso_dump_dir_fail`: dump dir blocked by a file logs `WARN`, disables
@@ -231,8 +248,8 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
   - Existing `real_pso_trace` behavior unchanged.
   - `real_pso_dump_replay`: manifest JSON parsing/validation, blob size/hash
     checks, selected shape summary, optional DXGI adapter filter, root
-    signature recreate, replayed compute PSO HRESULT check, optional debug
-    layer message dump, device-removed check.
+    signature recreate, replayed compute/graphics PSO HRESULT check, optional
+    debug layer message dump, device-removed check; `--all` sweep mode.
 - `tests/run_caps_overlay.bat`: mock `pso_trace`/`pso_dump`/
   `pso_dump_disabled`/`pso_dump_dir_fail` fixtures, real `pso_trace` and
   `pso_dump` profiles, invalid `PsoTrace`/`PsoDump` lines in the invalid

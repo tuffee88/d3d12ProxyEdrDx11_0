@@ -46,6 +46,21 @@ overlay/regression tests, and offline replay testcase
       real `pso_dump` reruns.
     - `default_adapter\replay_output.txt` - negative control on the default
       Intel adapter (`pso_hr=0x00000000`, expected replay failure).
+    - `all_shapes\replay_output.txt`, `all_shapes_debug_on\replay_output.txt` -
+      full 30-shape sweep (compute + graphics) on K6000 with the game Agility
+      core, debug off/on, both `30/30` matched `E_INVALIDARG`.
+    - `all_shapes_console.txt`, `all_shapes_debug_on_console.txt` - console
+      copies of the sweep runs.
+    - `step1_single_debug_off\replay_output.txt`,
+      `step1_shape1_debug_on\replay_output.txt` - single-shape default and
+      graphics `shape_id=1` replay reruns after the sweep changes.
+    - `step1_regression_mock.txt`, `step1_overlay_mock.txt`,
+      `step1_overlay_real_pso_dump.txt` - post-change regression, mock phase and
+      real `pso_dump` profile reruns.
+    - `step1_mock_fixtures/`, `step1_mock_results/`,
+      `step1_real_pso_dump_fixtures/`, `step1_real_pso_dump_results/` - kept
+      fixtures/manifests proving `input_layout` capture (mock has one POSITION
+      element; real empty-descriptor run records `num_elements=0`).
 
 Commands:
 
@@ -72,6 +87,18 @@ tests\run_pso_replay.bat build\bin\Release ^
   --debug on --luid 0x00000000000135C1 ^
   --sdklayers build\pso_replay_results\sdk_layers_1.608.2\d3d12SDKLayers.dll ^
   --results-root build\pso_replay_results\debug_on
+rem Full 30-shape sweep from the durable manifest, debug off/on:
+tests\run_pso_replay.bat build\bin\Release ^
+  build\rnc_ab_full\failed_pso_20261228_180136_426.json ^
+  --all --debug off --luid 0x00000000000135C1 ^
+  --d3d12core "C:\Program Files (x86)\Steam\steamapps\common\Ratchet & Clank - Rift Apart\D3D12\D3D12Core.dll" ^
+  --results-root build\pso_replay_results\all_shapes
+tests\run_pso_replay.bat build\bin\Release ^
+  build\rnc_ab_full\failed_pso_20261228_180136_426.json ^
+  --all --debug on --luid 0x00000000000135C1 ^
+  --d3d12core "C:\Program Files (x86)\Steam\steamapps\common\Ratchet & Clank - Rift Apart\D3D12\D3D12Core.dll" ^
+  --sdklayers build\pso_replay_results\sdk_layers_1.608.2\d3d12SDKLayers.dll ^
+  --results-root build\pso_replay_results\all_shapes_debug_on
 ```
 
 ## Results
@@ -86,6 +113,10 @@ tests\run_pso_replay.bat build\bin\Release ^
 | Real K6000 `real_pso_dump` debug on | PASS |
 | R&C manifest replay K6000 debug off | PASS (`root_sig_hr=S_OK`, `pso_hr=E_INVALIDARG`) |
 | R&C manifest replay K6000 debug on | PASS (1 matching validation message) |
+| R&C full sweep K6000 debug off (`--all`) | PASS (30/30 shapes matched `E_INVALIDARG`) |
+| R&C full sweep K6000 debug on (`--all`) | PASS (30/30 matched; 27x typed-UAV + 3x DS/PS linkage) |
+| R&C `--shape-id 1` graphics replay debug on | PASS (`E_INVALIDARG`, DS/PS linkage messages) |
+| Post-sweep mock + real `pso_dump` reruns | PASS (11/11 mock, 2/2 real) |
 
 ### Opt-in / transparency
 
@@ -217,17 +248,45 @@ Pso trace: hooks installed (CreateGraphicsPipelineState, CreateComputePipelineSt
     the game's Agility core (`run_pso_replay.bat` stages both by default,
     except adapter selection which is explicit). Debug on needs matching
     `d3d12SDKLayers.dll`; the game folder ships only `D3D12Core.dll`.
+- Full 30-shape replay sweep (`--all`, K6000, game Agility 1.608.2):
+  - Debug off and debug on both matched `E_INVALIDARG` on all 30 shapes
+    (`replay-summary: shapes=30 matched=30 mismatched=0 errors=0`); every root
+    signature recreation returned `S_OK`, every PSO call failed as expected, and
+    `GetDeviceRemovedReason()` stayed `S_OK` after every shape.
+  - 27/27 compute shapes each produced exactly one debug-layer message:
+    severity=1, category=5, id=622, the same typed-UAV-load
+    (`TypedUavLoadAdditionalFormats`) capability validation message as the
+    dominant shape. No other compute validation message appeared.
+  - 3/3 graphics shapes (VS|PS|DS|HS, shared root signature) each produced 8
+    stored debug-layer messages, all severity=1, category=5, and all Domain
+    Shader -> Pixel Shader linkage errors: ids 660/662/664 report `TEXCOORD`
+    hardware-register/component-mask mismatches and an output semantic never
+    written by the upstream stage, and id 660 reports `SV_RenderTargetArrayIndex`
+    defined for mismatched hardware registers. No typed-UAV message and no
+    viewport/RT-array-index capability message appeared.
+  - Consequence: the graphics failures are a separate root cause (the dumped
+    DS/PS pair is inherently signature-incompatible; the DS `SFI0 0x2000` flag
+    did not surface as the reported validation error), whereas all 27 compute
+    failures share the single typed-UAV capability cause. Graphics failures are
+    rare (4 calls, 3 shapes) compared with 649 compute failures.
+  - The R&C manifest predates `input_layout` capture, so graphics replay used an
+    empty input layout and printed the explicit fallback note; the VS input
+    signature uses only `SV_VertexID`/`SV_InstanceID`, and the reported errors
+    are DS->PS linkage, so this did not affect the failure reason. New manifests
+    now capture `input_layout` (verified in mock and real `pso_dump` reruns).
+- `PsoDump` manifests do not include adapter LUID/vendor/device; the replay
+  script still takes explicit filters.
 
 ## Notes / next step
 
-- The unmodified dumped compute PSO is rejected by the Agility 1.608.2
+- The unmodified dumped compute PSOs are rejected by the Agility 1.608.2
   runtime on the real K6000 with the typed-UAV capability validation message,
   proving the failure is native runtime/device validation, not a proxy or
-  manifest issue. Spoofed caps do not change it. Next experiment is a
-  separate SFI0-`0x800` strip/translation prototype and replay comparison;
-  that is outside this testcase, which intentionally replays unmodified blobs.
-- `PsoDump` manifests do not currently include adapter LUID/vendor/device; the
-  replay script takes explicit filters. Adding adapter identity to future
-  manifests would remove that manual step.
+  manifest issue. Spoofed caps do not change it.
+- Next step (step 2): static audit of all 33 unique dumped shader blobs to see
+  whether the `SFI0 0x800` compute flags are genuine additional-format typed UAV
+  loads or over-marked, and which subsystems the failing compute shaders belong
+  to. The graphics linkage errors are tracked separately; they are not the same
+  capability gate.
 - No game files, game registry, or game-side behavior were modified; the
   earlier dummy-tile POC and default proxy behavior remain unchanged.

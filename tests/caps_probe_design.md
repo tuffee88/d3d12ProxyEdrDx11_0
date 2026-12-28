@@ -57,6 +57,7 @@ results under `build/caps_results/` (see "Crash resilience").
 | `tiled_t2_minmax` | opt-in Tier 2 / FL 12_0: plain PS with linear control + Min/Max static samplers; linear = (96,96,128)/255, min = (0,0,128)/255, max = (192,192,128)/255; accepted-but-wrong -> `OK_INCORRECT` |
 | `tiled_t2_formats_arrays` | opt-in Tier 2: 3 representative formats (R8G8B8A8_UNORM, R16G16B16A16_FLOAT, R32G32B32A32_FLOAT) corner/center samples, 2-slice mapped array content, and array status shader; setup vs status rejections separated |
 | `tiled_*` functional matrix | opt-in (default schedule unchanged) via `--tiled-functional`; see `tests/caps_probe_tiled_design.md` and `tests/caps_probe_tiled_findings.md` |
+| `tiled_t2_dummy_poc` | opt-in probe-only NULL-range dummy-tile substitution POC: harness maps would-be NULL ranges to zero-filled dummy tile(s) via NONE ranges; sampled reads, remap-after-unmap, shared dummy alias, packed/separate mip tiling; `OK_CORRECT` expected on Tier 1+; see `tests/caps_probe_tiled_dummy_poc_design.md` and `tests/caps_probe_tiled_dummy_poc_findings.md` |
 | `fl12_uav_forced_samples` | opt-in FL 11_0/12_0: graphics PSO with no RTV/DSV, SampleDesc.Count=1, UAV-only PS writing `SV_Coverage`; ForcedSampleCount 0/1/4/8/16 must report masks `0x1/0x1/0xF/0xFF/0xFFFF` on all 16 pixels; mandatory max is 8 at FL 11_0 and 16 at FL 12_0 (`REJECT_PSO` at 16 on FL 12_0 -> `CONTRADICTS_REPORT`) |
 | `fl12_tir` | opt-in FL 11_1/12_0: single-sampled R32_UINT RTV, no DSV, depth disabled; ForcedSampleCount 0/1/4/8/16 must produce full mask and (for FSC >= 4) a nonzero strict-subset mask for a 45% sub-pixel strip; mandatory at FL 11_1+ (`OK_INCORRECT`/`REJECT_PSO` -> `CONTRADICTS_REPORT`), observational at FL 11_0 |
 | `fl12_*` probe matrix | opt-in (default schedule unchanged) via `--fl12-raster`; naming either case with `--case` auto-enables it; see `tests/caps_probe_fl12_raster_design.md` and `tests/caps_probe_fl12_raster_findings.md` |
@@ -81,6 +82,8 @@ results under `build/caps_results/` (see "Crash resilience").
 - `tests/caps_probe_hoist_fl12_findings.md` - FL 12_0 mandatory sub-32-bit hoist POC findings.
 - `tests/caps_probe_tiled_design.md` - functional Tiled Resources Tier 1 / Tier 2 probe design (`--tiled-functional`).
 - `tests/caps_probe_tiled_findings.md` - functional Tiled Resources Tier 1 / Tier 2 findings (K6000, Intel control, E2 overlay).
+- `tests/caps_probe_tiled_dummy_poc_design.md` - probe-only NULL-range dummy-tile substitution POC design (`--tiled-dummy-poc`).
+- `tests/caps_probe_tiled_dummy_poc_findings.md` - probe-only NULL-range dummy-tile substitution POC findings (K6000, Intel control, E2 overlay).
 - `tests/caps_probe_fl12_raster_design.md` - FL 12_0 UAV-only forced sample count and target-independent rasterization probe design (`--fl12-raster`).
 - `tests/caps_probe_fl12_raster_findings.md` - FL 12_0 UAV-only forced sample count and TIR findings (K6000, Intel control, E2 overlay).
 - `tests/triangle_demo_design.md`, `tests/triangle_demo_findings.md` - standalone canonical VS/PS triangle demo (modes original / SFI0 strip+rehash / hoisted scalar R32) that visualizes the three findings; not part of the probe matrix.

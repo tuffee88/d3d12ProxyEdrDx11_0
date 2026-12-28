@@ -55,12 +55,19 @@ FeatureLevel=auto
 LogEnabled=1
 ; relative paths are resolved against the DLL directory
 LogFile=d3d12_proxy.log
+; 1 = attach Microsoft PIX capture support when installed (default), 0 = never load PIX
+; (D3D12_PROXY_DISABLE_PIX=1 also disables PIX)
+PixAttach=1
 ; Stage 0 tiled-resource tracing (trace-only, opt-in): 1 = log tiled-resource creation/mapping calls
 TiledTrace=0
+; E2 capability overlay keys are documented in the sample d3d12_proxy.ini
+; (OverrideFeatureLevel, OverrideTypedUavLoad, OverrideTypedUavLoadFormats,
+;  OverrideTiledResourcesTier, OverrideMinPrecision, CapsTrace).
 ```
 
 - `FeatureLevel=auto` reproduces the old behaviour on 11_0 GPUs but gives better results if your hardware supports a higher level.
 - Pin a level (for example `FeatureLevel=11_0`) to skip capability probing entirely and always request exactly that level.
+- `PixAttach=0` prevents the proxy from loading `WinPixGpuCapturer.dll` regardless of how the game was launched; `D3D12_PROXY_DISABLE_PIX=1` still works as an environment-variable fallback.
 - `TiledTrace=1` enables opt-in, trace-only `[tiled_trace]` logging for tiled-resource creation and mapping calls (plus `CheckFeatureSupport` tracing); it does not change behavior.
 
 # Logging

@@ -58,6 +58,12 @@ std::wstring GetLatestWinPixGpuCapturerPath(bool* status)
 /* Helper function to be called by from main file to enable Pix runtime attachement support*/
 void enablePixRuntimeAttach()
 {
+    if (!ProxyGetConfig().pixAttach)
+    {
+        ProxyLog(L"INFO", L"D3D12CreateDevice - DEBUG: PIX runtime attach disabled via PixAttach=0 in d3d12_proxy.ini");
+        return;
+    }
+
     wchar_t disableValue[16] = {};
     const DWORD disableLength = GetEnvironmentVariableW(L"D3D12_PROXY_DISABLE_PIX", disableValue, _countof(disableValue));
     if (disableLength > 0 && _wcsicmp(disableValue, L"0") != 0)

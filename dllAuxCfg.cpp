@@ -457,6 +457,25 @@ void ProxyConfigInit(HMODULE hModule)
             nullptr);
     }
 
+    /*PixAttach*/
+    wchar_t pixAttachBuffer[64] = {};
+    GetPrivateProfileStringW(L"Proxy", L"PixAttach", L"1", pixAttachBuffer, _countof(pixAttachBuffer), iniPath);
+    std::wstring pixAttachValue(pixAttachBuffer);
+    TrimWhitespace(pixAttachValue);
+    if (!pixAttachValue.empty())
+    {
+        bool parsedBool = false;
+        if (ParseBoolText(pixAttachValue, &parsedBool))
+        {
+            g_config.pixAttach = parsedBool;
+        }
+        else
+        {
+            AppendWarning(initWarnings,
+                L"Invalid PixAttach '" + pixAttachValue + L"' in d3d12_proxy.ini; using 1");
+        }
+    }
+
     CapsOverrideConfig& caps = g_config.caps;
 
     /*OverrideFeatureLevel*/
@@ -682,12 +701,13 @@ void ProxyConfigInit(HMODULE hModule)
 
     ProxyLog(
         L"INFO",
-        L"Proxy config: ini=%s (%s), FeatureLevel=%s, LogEnabled=%d, LogFile=%s",
+        L"Proxy config: ini=%s (%s), FeatureLevel=%s, LogEnabled=%d, LogFile=%s, PixAttach=%d",
         g_config.configPath.c_str(),
         iniExists ? L"found" : L"not found, using defaults",
         modeText,
         g_config.logEnabled ? 1 : 0,
-        g_config.logFilePath.c_str());
+        g_config.logFilePath.c_str(),
+        g_config.pixAttach ? 1 : 0);
 
     const std::wstring overrideFeatureText = caps.featureLevelOverrideEnabled
         ? std::wstring(ProxyFeatureLevelName(caps.featureLevelOverride))

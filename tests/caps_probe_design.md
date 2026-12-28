@@ -73,9 +73,13 @@ diagnostic spike. It hooks `ID3D12Device` slots 10/11/37
 (`CreateGraphicsPipelineState`, `CreateComputePipelineState`,
 `GetDeviceRemovedReason`) in place, logs `[pso_trace]` HRESULT/descriptor/
 shader-blob metadata and device-removed queries, and does not change behavior
-or capability reporting. Default is off; it installs independently of
-`CapsTrace`/`TiledTrace`/capability overrides. See
-`tests/pso_trace_design.md` and `tests/pso_trace_findings.md`.
+or capability reporting. Optional `PsoDump=1` (requires `PsoTrace=1`, default
+off) additionally dumps deduplicated shader/root-signature blobs and a per-run
+manifest only for failed PSO creations; `PsoDumpDir` defaults to `pso_dump`
+under the proxy DLL directory. Default is off; it installs independently of
+`CapsTrace`/`TiledTrace`/capability overrides. `CapsTrace=1` logs all
+`D3D12_OPTIONS` fields. See `tests/pso_trace_design.md` and
+`tests/pso_trace_findings.md`.
 
 ## Files
 

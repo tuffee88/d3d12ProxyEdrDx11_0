@@ -1,20 +1,30 @@
 # Proxy PSO and device-removed trace logging (design)
 
-Opt-in, trace-only diagnostic logging added to the proxy for the Valhalla and
-Ratchet & Clank: Rift Apart FL 12_0 feasibility spike. It records PSO creation
-results/descriptors/shader-blob metadata and device-removed-reason queries
-without changing behavior, return values, capabilities, or COM identity.
+Opt-in, trace-only diagnostic logging and failing-PSO evidence dumps added to
+the proxy for the Valhalla and Ratchet & Clank: Rift Apart FL 12_0 feasibility
+spike. It records PSO creation results/descriptors/shader-blob metadata,
+device-removed-reason queries, and (when explicitly enabled) dumps blobs
+referenced by failed PSO creations without changing behavior, return values,
+capabilities, or COM identity.
 
 ## Scope
 
-- New proxy module `dllAuxPso.cpp` / `dllAuxPso.h`.
-- New INI key under `[Proxy]`: `PsoTrace` (default `0`; boolean `0/1`,
-  `true/false`, etc. using the existing parser; invalid values warn and fall
-  back to `0`). Included in the `Proxy caps config:` summary line.
+- Proxy module `dllAuxPso.cpp` / `dllAuxPso.h`; config in
+  `dllAuxCfg.cpp/.h`; install in `dllmain.cpp`.
+- INI keys under `[Proxy]` (all default off; boolean `0/1`, `true/false`, etc.
+  using the existing parser; invalid values warn and fall back to `0`):
+  - `PsoTrace` (default `0`) - enables `[pso_trace]` logging.
+  - `PsoDump` (default `0`) - enables failed-PSO blob/manifest dumping; requires
+    `PsoTrace=1` (otherwise logs a warning and disables dumping).
+  - `PsoDumpDir` (default `pso_dump`) - dump root; relative paths resolve
+    against the proxy DLL directory (same resolution as `LogFile`), absolute
+    paths are accepted for evidence collection.
+  All values are included in the `Proxy caps config:` summary line.
 - Hooked `ID3D12Device` vtable slots in place, per-vtable original lookup and
   uninstall, matching the existing `dllAuxTiled.cpp` pattern:
   - slot 10 `CreateGraphicsPipelineState`
   - slot 11 `CreateComputePipelineState`
+  - slot 16 `CreateRootSignature` (only when `PsoDump=1` and `PsoTrace=1`)
   - slot 37 `GetDeviceRemovedReason`
 - Installed in `Proxy_D3D12CreateDevice` only when `SUCCEEDED(hD)`,
   `ppDevice != nullptr`, `*ppDevice != nullptr`, and `config.caps.psoTrace` is
@@ -33,10 +43,17 @@ call is made on a failed PSO (a subsequent game `GetDeviceRemovedReason` call
 is captured by the slot 37 hook). A null PSO descriptor is logged safely
 without dereferencing it.
 
+Hook install line includes device identity and adapter LUID (queried via
+`ID3D12Device::GetAdapterLuid()` under SEH):
+
+```text
+[pso_trace] device=<ptr> adapter_luid=0x<high><low> nodes=<n> root_sig_hook=<0/1>
+```
+
 Graphics PSO line (`[pso_trace]`):
 
 ```text
-api=CreateGraphicsPipelineState call=<n> hr=0x<hr> hr_name=<label> pso=<ptr>
+api=CreateGraphicsPipelineState call=<n> device=<ptr> hr=0x<hr> hr_name=<label> pso=<ptr>
 root_sig=<ptr> flags=0x<hex> node_mask=<n> cached_pso_bytes=<n>
 sample_count=<n> sample_quality=<n> sample_mask=0x<hex>
 alpha_to_coverage=<0/1> independent_blend=<0/1>
@@ -51,7 +68,7 @@ stages=<VS|PS|DS|HS|GS|none>
 Compute PSO line:
 
 ```text
-api=CreateComputePipelineState call=<n> hr=0x<hr> hr_name=<label> pso=<ptr>
+api=CreateComputePipelineState call=<n> device=<ptr> hr=0x<hr> hr_name=<label> pso=<ptr>
 root_sig=<ptr> flags=0x<hex> node_mask=<n> cached_pso_bytes=<n>
 stages=<CS|none>
 ```
@@ -60,49 +77,117 @@ stages=<CS|none>
   `RasterizerState`. ROV support is not a field of
   `D3D12_GRAPHICS_PIPELINE_STATE_DESC` (it is a device capability queried via
   `CheckFeatureSupport`; use `CapsTrace=1` alongside `PsoTrace=1` to capture
-  it).
+  it; `CapsTrace=1` logs all `D3D12_OPTIONS` fields including double precision,
+  output-merger logic op, resource binding tier, PS stencil ref, ROVs,
+  conservative tier, GPU VA bits, standard swizzle, cross-node/cross-adapter,
+  viewport/RT array index without GS, and resource heap tier).
 - Per-stage shader line (logged for each present stage):
 
 ```text
-shader call=<n> api=<PSO api> stage=<VS|PS|DS|HS|GS|CS>
+shader call=<n> device=<ptr> api=<PSO api> stage=<VS|PS|DS|HS|GS|CS>
 bytes=<n> hash=0x<16 hex> container=<DXBC|DXBC+DXIL|other>
 dxil=<0/1> sfi0=<0/1> sfi0_flags=0x<hex>
 typed_uav_additional_sfi0=<0/1> chunks=<comma-separated FourCCs>
-fault=<0/1>
+fault=<0/1> sfi0_bits=<comma-separated labels>
+signatures=<chunk=semantic[,semantic...][;chunk=...]|none>
 ```
 
   Hash is FNV-1a 64-bit over the bytecode. For a DXBC container the header and
   chunk table are bounds-checked; the full chunk FourCC list is logged;
-  `SFI0` bit `0x800` (`TYPED_UAV_LOAD_ADDITIONAL_FORMATS`) is read from the
-  first DWORD of the SFI0 payload, matching `tests/dxbc_strip.h`
-  `ReadSfi0Info`. Blob inspection is wrapped in SEH: a malformed/bogus blob
-  pointer yields `fault=1` and no crash.
+  `SFI0` bit `0x800` (`TypedUavLoadAdditionalFormats`) is read from the first
+  DWORD of the SFI0 payload, matching `tests/dxbc_strip.h` `ReadSfi0Info`;
+  `sfi0_bits` names all known SFI0 bits (and reports `unknown_0x...` for any
+  unlabelled bits). Input/output signature chunks `ISGN`/`OSGN`/`PCSG`
+  (24-byte elements), `OSG5` (28-byte elements), and
+  `ISG1`/`OSG1`/`PSG1` (32-byte elements) are parsed for semantic-name and
+  semantic-index hints, bounds-checked and capped at 64 elements. Blob
+  inspection is wrapped in SEH: a malformed/bogus blob pointer yields `fault=1`
+  and no crash.
 - Device-removed reason line:
 
 ```text
-api=GetDeviceRemovedReason call=<n> hr=0x<hr> hr_name=<label>
+api=GetDeviceRemovedReason call=<n> hr=0x<hr> hr_name=<label> device=<ptr>
 ```
 
 Call sequence counters are per-process, per-hook (`psoCallSequence`,
 `deviceRemovedCallSequence`). `LogEnabled=0` still emits to
 `OutputDebugString` per existing `ProxyLog` behavior, but writes no log file.
 
+## Failing-PSO dump (`PsoDump=1`)
+
+- Opt-in, trace-only, active only after a PSO creation call returns a failure
+  HRESULT. Descriptors, pointers and return values are never modified; blobs
+  are copied only after the original call returned. `PsoDump=1` without
+  `PsoTrace=1` warns and stays disabled.
+- On first dump use the dump root and `shaders\`/`rootsigs\` subdirectories are
+  created recursively on demand. Creation failure logs `WARN`, disables
+  dumping, and does not affect PSO calls or return values. `PsoDumpDir`
+  relative paths resolve against the DLL directory; default
+  `<DLL dir>\pso_dump`.
+- Content-addressed dedup: shader blobs are stored once by FNV-1a-64 hash and
+  byte length as `shaders\<hash>_<bytes>.dxbc` (`.bin` for non-DXBC); captured
+  root-signature blobs are stored once as `rootsigs\<hash>_<bytes>.bin`.
+  Files are created with `CREATE_NEW`; existing files are reused across
+  retries and runs. Retries of an already-recorded failed PSO shape update
+  in-memory counters only (no per-retry disk I/O); the manifest is rewritten
+  when a new unique shape is recorded and on detach.
+- Root signature capture: slot 16 `CreateRootSignature` maps the returned
+  root-signature pointer to a copied blob keyed by the resulting pointer,
+  bounded (max 4096 captures / 64 MB). Refcounts and returned objects are
+  untouched. Captured blobs are written to disk only when a failed PSO
+  references that pointer.
+- SEH guards wrap blob copies/hashes/log field reads; blobs that are null,
+  zero length, larger than 16 MB, or fault on access are skipped with a log
+  note and not dumped.
+- Per-run manifest `<PsoDumpDir>\failed_pso_<timestamp>.json` (UTF-8, one per
+  process launch; suffix `_N` if the same timestamp name exists) contains one
+  entry per unique failed PSO shape keyed by API, device, root-signature
+  pointer, flags, node mask, cached-PSO hash, full graphics/compute descriptor
+  fields, and shader stage hashes/bytes/faults. Each entry records shape id,
+  first/last call sequence, first/last timestamp, first/last HRESULT (bits and
+  name), call count, retry count, `shader_stages` (stage, bytes, hash,
+  container, DXIL, SFI0 flags/labels, signature hints, fault, relative file or
+  null), and root-signature identity (`root_sig_node_mask`, hash, bytes,
+  relative file or null when not captured). Graphics entries include full
+  blend state (all 8 render targets), rasterizer state, depth/stencil state,
+  strip cut, topology, RTV/DSV formats, sample desc/mask, and stream-output
+  declaration/strides; compute entries include CS stage, flags, node mask and
+  cached PSO. All descriptor fields needed to recreate the failed PSO are
+  present. Dump files are local diagnostic evidence and must not be committed.
+
 ## Tests
 
 - `tests/overlay_test.cpp`:
-  - `transparent` / `data_size_unknown`: default config leaves slots 10/11/37
-    and `CheckFeatureSupport` unhooked.
-  - `config_warnings`: invalid `PsoTrace=maybe` warns, falls back to
-    `PsoTrace=0`, and leaves `[pso_trace]` disabled.
-  - `pso_trace` (mock fake device): slots hooked, config/hook-install logged,
-    graphics/compute PSO HRESULT/descriptor/shader blob logged, null desc
+  - `transparent` / `data_size_unknown`: default config leaves slots 10/11/37,
+    16, and `CheckFeatureSupport` unhooked.
+  - `config_warnings`: invalid `PsoTrace=maybe`/`PsoDump=maybe` warn, fall back
+    to `0`, and leave `[pso_trace]` and dumping disabled.
+  - `pso_trace` (mock fake device): slots 10/11/37 hooked without slot 13/16,
+    no `pso_dump` directory, config/hook-install with device identity/adapter
+    LUID logged, graphics/compute PSO HRESULT/descriptor/shader blob logged
+    with SFI0 bit labels and ISGN/OSGN/OSG5/PSG1 semantic hints, null desc
     logged safely, `GetDeviceRemovedReason` HRESULT logged, refcount valid.
-  - `real_pso_trace` (real proxy device, debug off/on): slots hooked without
-    hooking slot 13, config/hook-install logged, healthy
-    `GetDeviceRemovedReason` returns `S_OK` and logs, invalid graphics/compute
-    PSO failures logged, QI identity and refcount balanced.
-- `tests/run_caps_overlay.bat`: mock `pso_trace` fixture and real `pso_trace`
-  profile (plus invalid `PsoTrace` line in the invalid fixture).
+  - `pso_dump` (mock fake device): default `pso_dump` dirs created on demand,
+    slot 16 captured but not dumped until a failed PSO references it, graphics
+    and compute failed shapes produce content-addressed blobs (bytes and names
+    checked), identical blobs stored once across stages/shapes/retries,
+    retries counted without new shapes, manifest has one entry per unique shape
+    with descriptor fields, HRESULT/timestamps, retry counts, shader files and
+    root-signature file, and PSO return values/output unchanged.
+  - `pso_dump_disabled`: `PsoDump=1` with `PsoTrace=0` warns, disables dumping,
+    does not hook slots, and creates no directory.
+  - `pso_dump_dir_fail`: dump dir blocked by a file logs `WARN`, disables
+    dumping, keeps `[pso_trace]` and PSO return values unchanged, writes
+    nothing.
+  - `real_pso_dump` (real proxy device, debug off/on): absolute `PsoDumpDir`
+    created on demand, slots 10/11/16 hooked, invalid real graphics/compute
+    PSO failures recorded in one manifest with `E_INVALIDARG`/null root
+    signature/no blobs, QI identity/refcount balanced.
+  - Existing `real_pso_trace` behavior unchanged.
+- `tests/run_caps_overlay.bat`: mock `pso_trace`/`pso_dump`/
+  `pso_dump_disabled`/`pso_dump_dir_fail` fixtures, real `pso_trace` and
+  `pso_dump` profiles, invalid `PsoTrace`/`PsoDump` lines in the invalid
+  fixture.
 
 ## Non-goals
 
@@ -110,4 +195,7 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
 - Tracking PSOs/resources, wrapping COM objects, or intercepting draw/dispatch.
 - Calling `GetDeviceRemovedReason` internally on PSO failure (would add a
   driver query the application did not make).
+- Dumping successful PSOs or writing dump files when no failure occurs.
+- Offline replay tooling for the dumped manifest (probe-only, never links
+  `d3d12.lib`).
 - Game files, game registry, INI edits, anti-debug/DRM/anti-cheat work.

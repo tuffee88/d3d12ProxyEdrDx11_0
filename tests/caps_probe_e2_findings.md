@@ -236,3 +236,6 @@ in `tests/caps_probe_fl12_raster_findings.md`.
   lowering and Min/Max handling), or instrumentation proving a game never uses
   those paths.
 - `CapsTrace=1` is ready for future game-side tracing (`d3d12_proxy.log`).
+  Stage 0 adds opt-in `TiledTrace=1` trace-only tiled-resource/API logging for
+  real-game profiling (see `tests/stage0_tiled_trace_design.md` and
+  `tests/stage0_tiled_trace_findings.md`).

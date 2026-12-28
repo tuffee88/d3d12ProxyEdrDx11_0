@@ -4,8 +4,10 @@ Design: `tests/pso_trace_design.md`. Implementation: `dllAuxPso.cpp/.h`,
 `dllAuxCfg.cpp/.h` (`PsoTrace`, `PsoDump`, `PsoDumpDir`),
 `dllAuxCaps.cpp` (remaining `D3D12_OPTIONS` fields), `dllmain.cpp`
 (install/uninstall), `d3d12_proxy.ini`, `README.md`, mock device,
-overlay/regression tests, and offline replay testcase
-(`tests/run_pso_replay.bat`, `tests/CMakeLists.txt` `pso_replay_host`).
+overlay/regression tests, offline replay testcase
+(`tests/run_pso_replay.bat`, `tests/CMakeLists.txt` `pso_replay_host`), and
+offline DXBC audit tool (`tests/dxbc_inspect.cpp`, `tests/mini_json.h`,
+`tests/CMakeLists.txt` `dxbc_inspect`).
 
 ## Setup
 
@@ -61,6 +63,25 @@ overlay/regression tests, and offline replay testcase
       `step1_real_pso_dump_fixtures/`, `step1_real_pso_dump_results/` - kept
       fixtures/manifests proving `input_layout` capture (mock has one POSITION
       element; real empty-descriptor run records `num_elements=0`).
+    - `dxbc_audit\dxbc_audit.txt` - step-2 `dxbc_inspect` audit of all 33
+      unique blobs referenced by the durable R&C manifest, plus `shapes:` and
+      `summary:` sections (759 lines, `audit: PASS`).
+    - `dxbc_audit\dxbc_audit_negative_strip0x800.txt` and
+      `dxbc_audit\negatives\840D5690ABD30F29_2264_strip0x800_rehash.dxbc` -
+      negative control: a copy of the shape-8 cs_5_0 blob with only SFI0
+      `0x800` cleared and the DXBC checksum recomputed at
+      `build\pso_replay_results\dxbc_audit\negatives\`; the tool reports
+      `checksum: valid`, `sfi0: flags=0x00000000`, `notes: none`,
+      `verdict: missing-flag` and exits 1.
+    - `dxbc_audit\dxbc_audit_real_dump_manifest.txt` - audit of the post-step-1
+      real `pso_dump` manifest (2 invalid empty-descriptor shapes, 0 blobs);
+      PASS confirms the tool handles manifests with no `shader_stages`.
+    - `step2_regression_mock.txt`, `step2_overlay_mock.txt`,
+      `step2_overlay_real_pso_dump.txt`, `step2_single_default.txt` - post-
+      `mini_json.h` extraction regression, mock phase, real `pso_dump`
+      profile, and default single-shape replay (still selects `shape_id=8`,
+      `calls=623`/`retries=622`, `E_INVALIDARG`); outputs kept under
+      `step2_mock_*`, `step2_real_pso_dump_*`, `step2_single_default\`.
 
 Commands:
 
@@ -99,6 +120,14 @@ tests\run_pso_replay.bat build\bin\Release ^
   --d3d12core "C:\Program Files (x86)\Steam\steamapps\common\Ratchet & Clank - Rift Apart\D3D12\D3D12Core.dll" ^
   --sdklayers build\pso_replay_results\sdk_layers_1.608.2\d3d12SDKLayers.dll ^
   --results-root build\pso_replay_results\all_shapes_debug_on
+rem Step-2 static audit of every unique blob in the durable manifest:
+build\bin\Release\dxbc_inspect.exe ^
+  --manifest build\rnc_ab_full\failed_pso_20261228_180136_426.json ^
+  --out build\pso_replay_results\dxbc_audit\dxbc_audit.txt
+rem Negative control: strip 0x800 + recompute checksum, audit single blob:
+build\bin\Release\dxbc_inspect.exe ^
+  build\pso_replay_results\dxbc_audit\negatives\840D5690ABD30F29_2264_strip0x800_rehash.dxbc ^
+  --out build\pso_replay_results\dxbc_audit\dxbc_audit_negative_strip0x800.txt
 ```
 
 ## Results
@@ -117,6 +146,9 @@ tests\run_pso_replay.bat build\bin\Release ^
 | R&C full sweep K6000 debug on (`--all`) | PASS (30/30 matched; 27x typed-UAV + 3x DS/PS linkage) |
 | R&C `--shape-id 1` graphics replay debug on | PASS (`E_INVALIDARG`, DS/PS linkage messages) |
 | Post-sweep mock + real `pso_dump` reruns | PASS (11/11 mock, 2/2 real) |
+| Step-2 `dxbc_inspect` audit of durable R&C manifest | PASS (33/33 blobs, 27/27 compute genuine, 0 over-marked/missing, 3/3 DS/PS linkage mismatches) |
+| Step-2 negative control (strip `0x800`, rehash, reuse blob) | FINDINGS (exit 1, `missing-flag`, checksum valid) |
+| Post-`mini_json.h` regression, mock, real `pso_dump`, default replay | PASS (10/10, 11/11, 2/2, shape 8 `E_INVALIDARG`) |
 
 ### Opt-in / transparency
 
@@ -277,16 +309,91 @@ Pso trace: hooks installed (CreateGraphicsPipelineState, CreateComputePipelineSt
 - `PsoDump` manifests do not include adapter LUID/vendor/device; the replay
   script still takes explicit filters.
 
+### Step 2: static DXBC audit (`dxbc_inspect`)
+
+- Tool: `build\bin\Release\dxbc_inspect.exe` (Release build clean; dynamically
+  loads `%SystemRoot%\System32\D3DCompiler_47.dll!D3DDisassemble`, never links
+  `d3d12.lib`, read-only on manifest/blobs). Manifest run:
+  `dxbc_inspect: manifest=build\rnc_ab_full\failed_pso_20261228_180136_426.json
+  shapes=30 blobs=33`, exit 0, `audit: PASS`.
+- Container/integrity: 33/33 DXBC checksums valid, 0 disassembly failures;
+  27 `cs_5_0`, 3 `ds_5_0`, 1 `ps_5_0`, 1 `vs_5_0`, 1 `hs_5_0` (6 graphics
+  blobs across 3 shapes); SFI0 absent on VS/PS/HS, present on all 27 CS and
+  all 3 DS blobs. Manifest cross-check over all 39 stage references: 0
+  `sfi0_flags` mismatches, 0 `bytes` mismatches, 0 stage mismatches (absent
+  manifest SFI0 matches absent chunk = 0). SFI0-to-disassembler-note
+  cross-check: 33/33 consistent.
+- SFI0 flags observed on compute: `0x800` x19, `0x808` x7, `0x818` x1 - i.e.
+  all 27 compute blobs carry `0x800` (`TypedUavLoadAdditionalFormats`); only
+  known bits appear (`0x8` 64 UAV slots, `0x10` minimum-precision data types,
+  `0x800`, `0x2000`), no unknown bits. DS blobs carry only `0x2000`
+  (`ViewportAndRtArrayIndexFromAnyShaderFeedingRasterizer`).
+- Typed-UAV verdict: 168 `ld_uav_typed*` instructions across the 27 CS blobs;
+  every compute blob loads from at least one non-baseline (non-`float`/`uint`/
+  `sint`) UAV format, resolved through the Resource Bindings table
+  (`uint2`, `uint4`, `float2`, `float3`, `float4`, `unorm`, ...), so
+  **27/27 compute blobs are `genuine`, 0 `over-marked`, 0 `missing-flag`, 0
+  `unknown`**. No compute blob is over-marked; the `0x800` requirement is
+  real shader content, not stale/tool-inflated flags.
+- Compute subsystem families (blobs / shapes calls):
+  - `vfx-bitonic-sort`: 3 blobs, 625 calls: shape 8
+    (`840D5690ABD30F29_2264`, blob[10]) reads `uint2` from `g_PreSortOutput`
+    and is the dominant 623-call shape; shape 9 (`B50249819920E3E7_1268`,
+    blob[11]); shape 7 (`D91F7D09C0B33C20_1960`, blob[9]).
+  - `vfx-index-pair-sort`: 3 blobs, 3 calls (shapes 25/26/27, e.g. shape 25
+    reads `uint` and `uint2` from `g_VFXIndexPairsOutput`).
+  - `terrain-paint`: 7 blobs, 7 calls (shapes 14, 15, 17, 18, 19, 20, 22).
+  - `terrain-procedural`: 4 blobs, 4 calls (shapes 16, 21, 23, 24; some also
+    carry `0x808`).
+  - `terrain-clipmap-splat`: 1 blob, 1 call (shape 13).
+  - `skin-fuzz`: 2 blobs, 2 calls (shapes 10/11; `float3`/`float2`/`unorm`).
+  - `voxel-cone-trace`: 2 blobs, 2 calls (shapes 28/29; `float4`).
+  - `bc-compress`: 2 blobs, 2 calls (shapes 5/6; `uint4`).
+  - `volumetric-clouds`: 1 blob, 1 call (shape 12).
+  - `texture-copy`: 1 blob, 1 call (shape 4; `float4`).
+  - `spd-downsample`: 1 blob, 1 call (shape 30; `float4` 2D-array, SFI0
+    `0x818` with minimum-precision `0x10`).
+- Negative control: clearing only SFI0 `0x800` in the shape-8 blob and
+  recomputing the DXBC checksum produced `checksum: valid`,
+  `sfi0=0x00000000`, `notes: none`, `verdict: missing-flag` (still 2 typed
+  load instructions), exit 1, `audit: FINDINGS (1)`. The disassembler notes are
+  derived from SFI0 (they disappear with the bit), so the instruction-level
+  verdict is the independent check and works in both directions.
+- Graphics (`shape 1/2/3`, VS|PS|DS|HS): DS blobs each carry `SFI0 0x2000`
+  (`9A642B4F0BED67AF_7988`, `ECE86C2ED3551DEA_7976`, `4D9C175E59D429C8_7976`),
+  all three `genuine` because each contains
+  `dcl_output_siv o1.x, rendertarget_array_index`; this flag is not the
+  reported validation failure. Linkage: `VS->HS` 5/5 rows OK and `HS->DS` 5/5
+  OK for all 3 shapes; `DS->PS` mismatches 6 of 7 PS input rows for all 3
+  shapes (`1/7` matched). DS writes `SV_POSITION` reg 0, `SV_RenderTargetArrayIndex`
+  reg 1 and `TEXCOORD0..7` regs 2..9 (TEXCOORD4..7 declared, `Used` empty),
+  while PS expects `SV_POSITION` reg 0, `TEXCOORD0..4` regs 1..5 (used) and
+  `SV_RenderTargetArrayIndex` reg 6 (unused): TEXCOORD0..4 are shifted by one
+  register (and TEXCOORD1.z / TEXCOORD4.xy are read downstream but never
+  written upstream), and `SV_RenderTargetArrayIndex` is at input reg 6 vs
+  output reg 1. This is an inherent DS/PS signature incompatibility, matching
+  the replay debug-layer messages 660/662/664, separate from the compute
+  typed-UAV gate.
+- `mini_json.h` extraction: post-refactor `tests\run_tests.bat` 10/10, mock
+  overlay 11/11, real `pso_dump` profile 2/2, and default single-shape replay
+  still selects `shape_id=8` (`calls=623`, `retries=622`) and matches
+  `E_INVALIDARG` on K6000 with Agility 1.608.2; all PASS.
+
 ## Notes / next step
 
 - The unmodified dumped compute PSOs are rejected by the Agility 1.608.2
   runtime on the real K6000 with the typed-UAV capability validation message,
   proving the failure is native runtime/device validation, not a proxy or
   manifest issue. Spoofed caps do not change it.
-- Next step (step 2): static audit of all 33 unique dumped shader blobs to see
-  whether the `SFI0 0x800` compute flags are genuine additional-format typed UAV
-  loads or over-marked, and which subsystems the failing compute shaders belong
-  to. The graphics linkage errors are tracked separately; they are not the same
-  capability gate.
+- Step 2 static audit confirms every one of the 27 compute failures genuinely
+  needs `SFI0 0x800` (168 typed loads from non-baseline formats, 27/27
+  `genuine`, 0 over-marked), dominated by VFX bitonic sort (625 calls) and
+  terrain paint/procedural shaders. This is real shader content, so the proxy
+  cannot honestly satisfy the K6000's `TypedUAVLoadAdditionalFormats=0` gate for
+  these shaders without capability hardware/runtime actually supports; any
+  shader-level workaround would be a separate diagnostic experiment.
+- The graphics failures are a separate inherent DS/PS signature linkage
+  mismatch (3 shapes, 6/7 rows mismatched; DS `0x2000` itself is genuine and
+  not the failure), tracked separately from the compute capability gate.
 - No game files, game registry, or game-side behavior were modified; the
   earlier dummy-tile POC and default proxy behavior remain unchanged.

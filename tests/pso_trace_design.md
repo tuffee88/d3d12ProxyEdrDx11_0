@@ -216,6 +216,72 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
     `replay_output.txt`). The source `failed_pso_*.json`, `shaders\*`,
     `rootsigs\*` are read-only inputs.
 
+## Offline DXBC audit tool (`dxbc_inspect`)
+
+- `dxbc_inspect [--manifest <failed_pso.json>] [--dump-dir <dir>]
+  [--out <file>] [<blob.dxbc> ...]` is a standalone, probe-only executable for
+  step 2 of the post-replay diagnostic plan. It never links `d3d12.lib` and
+  treats manifests and shader blobs as read-only inputs.
+  - Manifest mode walks `failed_pso[].shader_stages[]` in manifest order,
+    resolves `file` relative to the manifest directory (or `--dump-dir`), and
+    dedupes by the manifest `file` string in first-appearance order. Positional
+    blobs are appended after manifest blobs. `--out` writes the same report to a
+    file while still printing it to stdout.
+  - Per blob: byte size, chunk list, DXBC checksum validity via
+    `tests/dxbc_strip.h` (`ReadSfi0Info`), disassembled stage (`cs_5_0`,
+    `ds_5_0`, ...), SFI0 presence/flags decoded to the known validation bits
+    (`0x8` 64 UAV slots, `0x10` minimum precision, `0x800` typed UAV additional
+    formats, `0x2000` RTA/viewport index from any shader; any other bit is
+    reported as `unknown_bits`), required-feature notes, shape/stage/call/retry
+    references, inferred subsystem family, cbuffers, UAV table rows (slot,
+    format, dimension, baseline/additional/structured class), typed
+    `ld_uav_typed*` load instructions (opcode, destination components, UAV slot
+    and resolved binding), and RTA/viewport output declarations.
+  - Disassembly is obtained by dynamically loading `D3DDisassemble` from
+    `%SystemRoot%\System32\D3DCompiler_47.dll` (`D3DDisassemble` flags `0`,
+    matching `fxc /dumpbin /Fc` comments, bindings and signatures). The
+    disassembler is not part of the build; no D3DCompiler import library is
+    linked.
+  - SFI0 bits are cross-checked in both directions against the
+    disassembler's `// Note: shader requires additional functionality:` lines.
+    Because those notes are themselves emitted from the SFI0 chunk, the verdict
+    is derived independently from the instruction stream: parse each
+    `ld_uav_typed*` instruction, take the destination swizzle component count
+    and the resource UAV slot, map the slot to the `Resource Bindings` table
+    `Format` column, and treat exactly `float`, `uint`, `sint` as the baseline
+    R32 formats; any wider/packed/unorm format is an additional format.
+    `struct`/`mixed`/unbound targets are not typed-format evidence.
+  - Verdicts: `genuine` (every present `0x800`/`0x2000` bit is required by an
+    instruction/declaration and no required bit is absent), `over-marked`
+    (bit present without supporting instruction), `missing-flag` (supporting
+    instruction without bit), `unknown` (typed load targets an unresolved
+    binding/format), `not-applicable` (neither applies). For compute blobs
+    `genuine`/`not-applicable` pass; `over-marked`/`missing-flag`/`unknown`
+    are findings. For graphics blobs the same verdict applies to `0x2000` and
+    RTA/viewport outputs.
+  - Manifest cross-checks for every stage reference: manifest `sfi0_flags`
+    (absent treated as `0`) vs blob SFI0, `bytes` vs file size, and manifest
+    stage (`VS`/`PS`/`DS`/`HS`/`CS`) vs disassembled shader model stage.
+    Checksum failures, disassembly failures, SFI0/note mismatches, manifest
+    mismatches and compute verdict findings are reported in a `findings[]` list
+    and fail the audit.
+  - Graphics shapes print every stage's blob/verdict/SFI0/family plus
+    adjacent-stage signature linkage: `VS->HS`, `HS->DS`, `DS->PS` (or
+    `VS->PS` when there is no HS/DS). Rows are matched by semantic name+index;
+    missing semantics, register mismatches and downstream-`Used` components not
+    written upstream are reported. DS->PS mismatches are printed as
+    observations (the captured graphics failures are inherent DS/PS linkage
+    mismatches), not as audit findings; the audit summary counts them.
+  - Subsystem family labels come from cbuffer/UAV names and input signatures:
+    `vfx-bitonic-sort`, `vfx-index-pair-sort`, `skin-fuzz`,
+    `terrain-clipmap-splat`, `terrain-paint`, `terrain-procedural`,
+    `voxel-cone-trace`, `volumetric-clouds`, `bc-compress`, `texture-copy`,
+    `spd-downsample`, `water-tessellation`, else `other`.
+  - Exit codes: 0 audit PASS (`audit: PASS`), 1 audit findings
+    (`audit: FINDINGS (n)`), 2 usage/IO/disassembler/manifest setup error.
+  - Uses the shared C++14 `tests/mini_json.h` JSON reader extracted from
+    `tests/overlay_test.cpp`; no WinRT, no `std::filesystem`.
+
 ## Tests
 
 - `tests/overlay_test.cpp`:
@@ -254,9 +320,12 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
   `pso_dump_disabled`/`pso_dump_dir_fail` fixtures, real `pso_trace` and
   `pso_dump` profiles, invalid `PsoTrace`/`PsoDump` lines in the invalid
   fixture.
+- `tests/mini_json.h`: minimal C++14 JSON reader shared by `overlay_test.cpp`
+  and `dxbc_inspect.cpp` (no WinRT; string/number/integer/hex field helpers).
+- `tests/dxbc_inspect.cpp`: offline DXBC audit tool described above.
 - `tests/CMakeLists.txt`: adds `pso_replay_host` target (same source as
-  `overlay_test.cpp` with `PSO_REPLAY_HOST=1`); neither target links
-  `d3d12.lib`.
+  `overlay_test.cpp` with `PSO_REPLAY_HOST=1`) and `dxbc_inspect`; none of the
+  targets links `d3d12.lib`.
 - `tests/run_pso_replay.bat`: standalone replay fixture driver (CRLF).
 
 ## Non-goals

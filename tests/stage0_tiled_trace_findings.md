@@ -404,3 +404,79 @@ Running on hardware with native Tier 2+ (or the Intel UHD 630's native Tier 3,
 accepting slow iGPU performance and rendering errors) is the working path today.
 After capturing the evidence, the K6000 INI and the two registry GPU preferences
 (`GpuPreference=2;`) were restored.
+
+## Step 3 diagnostic mapping-substitution POC (aborted)
+
+Status: **aborted and reverted**; the working tree returned to the `f9c49a3`
+committed state. No proxy code or config surface was kept. The prototype diff
+is saved outside the tree at `build/stage3_tiled_dummy_map_poc.diff`.
+
+### Prototype scope
+
+The small POC added a default-off `TiledDummyMap=0` key (requiring
+`TiledTrace=1`) and extended the already-installed `UpdateTileMappings` hook.
+For a narrow pattern (single region, single `NONE` range, no box, BC 2D tiled
+resource whose mapping starts in the packed tail), it re-issued the completed
+call as one range per standard mip with
+`D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE`, aliasing every standard tile to the
+packed-tail heap offset from the original call, and logged `[tiled_dummy]`
+lines. It did not create a proxy-owned, zero-filled dummy tile pool.
+
+### Probe check
+
+On K6000 (`build/step3_dummy_map_fixture_k6000`,
+`build/step3_dummy_map_probe_k6000.log`), `tiled_t2_bc_nevermapped_mip` debug
+off/on both classified `OK_INCORRECT` (`explicit_null=0 tail_mapped_ok=1
+sample_zero_ok=0 load_zero_ok=0 tail_mode=packed`). With the prototype active
+the high-resolution mip 0 sample and load returned the packed-tail color
+`r=0.2510 g=0 b=0 a=1` instead of zero (`sample_zero_ok=0`, `load_zero_ok=0`).
+The substitution therefore aliases standard mips to the game's mapped
+packed-tail tile, not to a zeroed dummy tile; it does not reproduce the
+zero-filled-data path validated by the dummy-mapped BC fixture
+(`tiled_t2_bc_dummy_mapped_mip`).
+
+Config gating was checked separately: with `TiledTrace=0` and
+`TiledDummyMap=1`, the proxy logged
+`TiledDummyMap=1 requires TiledTrace=1; tiled dummy mapping POC disabled` and
+reported `TiledDummyMap=0`.
+
+### DeathLoop K6000 second-loading runs
+
+All runs used `OverrideFeatureLevel=12_0`, `OverrideTiledResourcesTier=2`,
+`PixAttach=0`, and the release proxy built from the working tree. Config,
+launch records, and logs are under `build/stage3_deathloop_*`.
+
+- **POC active (`TiledDummyMap=1`, `TiledTrace=1`)**: three Steam launches
+  (`23:43:17`, `23:48:14`, `23:49:51`; run4 additionally had `PsoTrace=1`)
+  each reached 1,799 `[tiled_dummy]` substitutions and logs ended around
+  sequence 7271 with the same loading-time caps/tiled trace burst. Each process
+  vanished abruptly ~58-60 s after launch, shortly after the last tiled line;
+  no `rollup`/`DLL_PROCESS_DETACH` lines were emitted, and no Display 4101 TDR
+  event, WER crash report, or Application Error was recorded for these runs. A
+  direct `Deathloop.exe` launch while Steam was not active exited with code 1
+  before D3D activity and was not a valid test. The exact cause of the abrupt
+  exits (GPU fault without a logged TDR vs. a game-side exit/crash) was not
+  captured; these runs are not a pass and do not demonstrate title-level
+  mitigation.
+- **Control (`TiledDummyMap=0`, `TiledTrace=1`)**: the clean control launch
+  (`23:46:43`) reproduced the Display 4101 TDR at `23:47:34.584` with a
+  `D3DDRED2` report (`DeviceRemovedReason=0x887A0006`). The POC run's 45 s
+  screenshot shows the DeathLoop title splash at 504 FPS
+  (`build/stage3_poc_run5_45s.png`).
+
+### Why aborted
+
+The shortcut prototype does not implement the tested mitigation: a real
+zero-filled dummy pool needs proxy-owned heap/resource creation and
+initialization plus mapping-range decomposition (game heap and dummy heap in
+separate calls) and lifetime/threading handling around `UpdateTileMappings`.
+That is a significant proxy surface change, beyond the agreed small POC. The
+simplified alias-to-tail variant also changes tile contents to the game's
+packed tail rather than zero and did not resolve DeathLoop. Per the step 3 stop
+rule, the experiment was recorded and the edits were reverted.
+
+Game files were restored from `build/stage3_game_before/` and match the
+pre-step3 backup hashes: `d3d12.dll` SHA-256
+`89A9BDDA649D4CC6FCBF94E76900925CE602BD0CE1B14AC5BEAE8990241066A8`,
+`d3d12_proxy.ini` SHA-256
+`6DCC75FA6810DA2BA06231B869468720979C77A2FB7F38CF3EFB10182E549626`.

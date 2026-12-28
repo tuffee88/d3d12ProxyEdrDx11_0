@@ -3,8 +3,9 @@
 Design: `tests/pso_trace_design.md`. Implementation: `dllAuxPso.cpp/.h`,
 `dllAuxCfg.cpp/.h` (`PsoTrace`, `PsoDump`, `PsoDumpDir`),
 `dllAuxCaps.cpp` (remaining `D3D12_OPTIONS` fields), `dllmain.cpp`
-(install/uninstall), `d3d12_proxy.ini`, `README.md`, mock device, and
-overlay/regression tests.
+(install/uninstall), `d3d12_proxy.ini`, `README.md`, mock device,
+overlay/regression tests, and offline replay testcase
+(`tests/run_pso_replay.bat`, `tests/CMakeLists.txt` `pso_replay_host`).
 
 ## Setup
 
@@ -31,6 +32,20 @@ overlay/regression tests.
     `real_results/` - kept fixtures, `overlay_test` outputs, proxy logs and
     the real `abs_dump/failed_pso_*.json` manifest
     (`real_fixtures/real/pso_dump/abs_dump/`).
+  - `build/rnc_ab_full/` - durable copy of the R&C FL 12_0 full-override
+    `pso_dump_ab_full/` manifest and 35 blobs (30 unique failed shapes).
+  - `build/pso_replay_results/` - replay outputs/logs:
+    - root `replay_output.txt`, `fixture\d3d12_proxy.log` - K6000 debug off.
+    - `debug_on\replay_output.txt`, `debug_on\fixture\d3d12_proxy.log` - K6000
+      debug on with matching SDK layers.
+    - `sdk_layers_1.608.2\d3d12SDKLayers.dll` - official Microsoft
+      `Microsoft.Direct3D.D3D12` 1.608.2 x64 debug layer extracted from NuGet
+      package (not committed; matches `R&C\D3D12\D3D12Core.dll` file version).
+    - `regression_mock.txt`, `overlay_mock.txt`,
+      `overlay_real_pso_dump_after_replay.txt` - post-change regression/mock/
+      real `pso_dump` reruns.
+    - `default_adapter\replay_output.txt` - negative control on the default
+      Intel adapter (`pso_hr=0x00000000`, expected replay failure).
 
 Commands:
 
@@ -47,6 +62,16 @@ tests\run_caps_overlay.bat build\bin\Release --phase real --profile pso_dump ^
   --vendor 0x10DE --device 0x103A ^
   --fixtures-root build\pso_dump_results\real_fixtures ^
   --results-root build\pso_dump_results\real_results
+rem Replay of the full-override R&C manifest on K6000, debug off:
+tests\run_pso_replay.bat build\bin\Release ^
+  "C:\Program Files (x86)\Steam\steamapps\common\Ratchet & Clank - Rift Apart\pso_dump_ab_full\failed_pso_20261228_180136_426.json" ^
+  --debug off --luid 0x00000000000135C1
+rem Same replay with matching 1.608.2 debug layer:
+tests\run_pso_replay.bat build\bin\Release ^
+  "C:\Program Files (x86)\Steam\steamapps\common\Ratchet & Clank - Rift Apart\pso_dump_ab_full\failed_pso_20261228_180136_426.json" ^
+  --debug on --luid 0x00000000000135C1 ^
+  --sdklayers build\pso_replay_results\sdk_layers_1.608.2\d3d12SDKLayers.dll ^
+  --results-root build\pso_replay_results\debug_on
 ```
 
 ## Results
@@ -59,6 +84,8 @@ tests\run_caps_overlay.bat build\bin\Release --phase real --profile pso_dump ^
 | Real K6000 `real_pso_trace` debug on | PASS |
 | Real K6000 `real_pso_dump` debug off | PASS |
 | Real K6000 `real_pso_dump` debug on | PASS |
+| R&C manifest replay K6000 debug off | PASS (`root_sig_hr=S_OK`, `pso_hr=E_INVALIDARG`) |
+| R&C manifest replay K6000 debug on | PASS (1 matching validation message) |
 
 ### Opt-in / transparency
 
@@ -148,15 +175,59 @@ Pso trace: hooks installed (CreateGraphicsPipelineState, CreateComputePipelineSt
   "none"`, empty `shader_stages`, `root_sig_file:null`; no unreferenced
   shaders/root signatures were written. QI identity/refcount balanced.
 
+### R&C FL 12_0 full-override A/B and replay results
+
+- The game-side A/B run enabled the full override set (`OverrideFeatureLevel=12_0`,
+  `OverrideTypedUavLoad=1`, `OverrideTypedUavLoadFormats=set`,
+  `OverrideTiledResourcesTier=2`, `OverrideMinPrecision=16bit`) plus
+  `PsoTrace=1`, `PsoDump=1`, `CapsTrace=1`. Visual result was unchanged.
+- Log/manifest evidence (`build/rnc_ab_full/`, 115 MB log in the game folder):
+  - Overrides active: `typed_uav_additional=1`, `tiled_tier=2`,
+    `min_precision=2`, FL label `12_0` - but device still real FL `11_0`.
+  - Graphics: 14,938 calls, 14,934 `S_OK`, 4 `E_INVALIDARG` -> 3 unique failed
+    shapes (VS|PS|DS|HS, DS `SFI0=0x2000`). Compute: 957 calls, 308 `S_OK`,
+    649 `E_INVALIDARG`; all 649 failures have CS `SFI0=0x800`
+    (`TypedUavLoadAdditionalFormats`), zero `0x800` compute PSOs succeeded.
+  - Dominant compute failure: 2,264-byte shader `0x840D5690ABD30F29` (623
+    calls, 622 retries) plus 26 one-off compute shapes = same 27 unique compute
+    failure shapes as transparent baseline. `GetDeviceRemovedReason` was
+    `S_OK` on all 385,793 calls.
+  - Manifest: 30 unique shapes, 33 shader blobs, 2 root-signature blobs; no
+    dump warnings; finalized on normal detach. EOF at 18:02:19.
+- Offline replay (`real_pso_dump_replay`):
+  - Selected dominant shape: `shape_id=8`, `calls=623`, `retries=622`,
+    `flags=0x0`, `node_mask=0`, `root_sig_node_mask=0`; root-signature and CS
+    blob sizes/hashes matched the manifest.
+  - Adapter `[1] NVIDIA Quadro K6000 vendor=0x10DE device=0x103A
+    luid=0x00000000000135C1`; runtime
+    `D3D12Core=...\fixture\D3D12\D3D12Core.dll` (game Agility SDK 1.608.2,
+    selected via `pso_replay_host.exe` exports `D3D12SDKVersion=608`,
+    `D3D12SDKPath=".\\D3D12\\"`). Root signature recreation `S_OK`.
+  - Debug off: `pso_hr=0x80070057` (`E_INVALIDARG`) matched expected exactly;
+    `GetDeviceRemovedReason` stayed `S_OK`.
+  - Debug on (matching 1.608.2 `d3d12SDKLayers.dll`): one stored message,
+    severity=1, category=5, id=622:
+    `ID3D12Device::CreateComputeShader: Shader uses new Typed UAV Load formats,
+    but the device does not support this. To check for support, check device
+    caps via the CheckFeatureSupport() API`.
+  - Negative controls during test development: passing no adapter filter chose
+    the default Intel UHD 630 and PSO creation returned `S_OK`; running the
+    same K6000 shape on the inbox OS runtime also returned `S_OK`. Therefore
+    replay must select the game adapter (`--luid`/`--vendor`/`--device`) and
+    the game's Agility core (`run_pso_replay.bat` stages both by default,
+    except adapter selection which is explicit). Debug on needs matching
+    `d3d12SDKLayers.dll`; the game folder ships only `D3D12Core.dll`.
+
 ## Notes / next step
 
-- Game evidence for Valhalla and Ratchet & Clank: Rift Apart is not collected
-  in this change (both titles require spoofed/proxied FL 12_0 and
-  debugging-friendly builds are being installed). Enable `LogEnabled=1` and
-  `PsoTrace=1` (optionally `CapsTrace=1`) in the fixture/game-side proxy INI
-  and collect `[pso_trace]`/`[caps_trace]` logs to attribute failures to
-  mandatory FL 12_0 gaps (Tiled Tier 2, typed UAV additional formats, Min/Max,
-  forced sample count/TIR) versus optional features (conservative raster/ROV,
-  etc.).
+- The unmodified dumped compute PSO is rejected by the Agility 1.608.2
+  runtime on the real K6000 with the typed-UAV capability validation message,
+  proving the failure is native runtime/device validation, not a proxy or
+  manifest issue. Spoofed caps do not change it. Next experiment is a
+  separate SFI0-`0x800` strip/translation prototype and replay comparison;
+  that is outside this testcase, which intentionally replays unmodified blobs.
+- `PsoDump` manifests do not currently include adapter LUID/vendor/device; the
+  replay script takes explicit filters. Adding adapter identity to future
+  manifests would remove that manual step.
 - No game files, game registry, or game-side behavior were modified; the
   earlier dummy-tile POC and default proxy behavior remain unchanged.

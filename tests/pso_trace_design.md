@@ -155,6 +155,51 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
   cached PSO. All descriptor fields needed to recreate the failed PSO are
   present. Dump files are local diagnostic evidence and must not be committed.
 
+## Offline failed-PSO replay testcase
+
+- `tests/run_pso_replay.bat [bin-dir] <manifest> [options]` drives the
+  probe-only `real_pso_dump_replay` testcase in `tests/overlay_test.cpp`.
+  - Default selection: the failed compute shape with the most calls (tie-break:
+    retries). `--shape-id <n>` selects a specific shape, `--expect-hr <hex>`
+    sets the expected PSO HRESULT (default `0x80070057` / `E_INVALIDARG`).
+  - Validates the manifest JSON, requires the selected compute shape to have
+    `cached_pso_bytes == 0`, an unfaulted `CS` stage with a captured file, and
+    a captured root signature; checks blob sizes/hashes against the manifest
+    before touching the GPU.
+  - Recreates the root signature with `CreateRootSignature(root_sig_node_mask,
+    blob, bytes, ...)`, builds `D3D12_COMPUTE_PIPELINE_STATE_DESC` from the
+    dumped CS blob, `flags`, `node_mask`, and `root_sig`, then calls
+    `CreateComputePipelineState`. Clears `ID3D12InfoQueue` before the call and
+    prints all stored debug-layer messages afterward when `--debug on`.
+    Checks the PSO HRESULT against the expected value and that
+    `GetDeviceRemovedReason()` stays `S_OK`. Exit 0 only on full pass;
+    mismatch/check failure is 1, harness/manifest/setup error is 2.
+  - Adapter selection: `--luid <hex>` (64-bit adapter LUID) or
+    `--vendor <hex>` / `--device <hex>` select the DXGI adapter. Required on
+    multi-GPU systems to replay on the same adapter the game used; the
+    manifest does not currently carry adapter identity, so take the LUID from
+    the matching `[pso_trace] device=<ptr> adapter_luid=...` line in the game
+    log (the manifest `device` pointer identifies the line).
+  - Runtime staging: the game uses an application-local Agility
+    `D3D12\D3D12Core.dll` via the executable's `D3D12SDKVersion`/
+    `D3D12SDKPath` exports. `pso_replay_host.exe` (same source compiled with
+    `PSO_REPLAY_HOST=1`) exports `D3D12SDKVersion=608` (overridable with
+    `--sdk-version`) and `D3D12SDKPath=".\\D3D12\\"`. `overlay_test.exe` keeps
+    no such exports so existing real-device tests still use the inbox runtime.
+    The script stages the manifest-adjacent game `D3D12\D3D12Core.dll` by
+    default (override `--d3d12core <path>`), the inbox system `d3d12.dll` as
+    `d3d12_original.dll`, and the proxy `d3d12.dll`, with a fresh fixture INI
+    (`PsoTrace=0`, `PsoDump=0`, `LogEnabled=1`) under
+    `<results-root>\fixture` (default `build\pso_replay_results\fixture`).
+  - Debug layer: `--debug on` needs a `d3d12SDKLayers.dll` matching the
+    staged `D3D12Core.dll` version. Stage it with `--sdklayers <path>` (or
+    place it beside the selected `D3D12Core.dll` / set
+    `PSO_REPLAY_SDKLAYERS`). The game folder ships only `D3D12Core.dll`.
+  - Never links `d3d12.lib`, never modifies the source manifest or dump files,
+    and writes only under the results root (`fixture\*`,
+    `replay_output.txt`). The source `failed_pso_*.json`, `shaders\*`,
+    `rootsigs\*` are read-only inputs.
+
 ## Tests
 
 - `tests/overlay_test.cpp`:
@@ -184,10 +229,18 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
     PSO failures recorded in one manifest with `E_INVALIDARG`/null root
     signature/no blobs, QI identity/refcount balanced.
   - Existing `real_pso_trace` behavior unchanged.
+  - `real_pso_dump_replay`: manifest JSON parsing/validation, blob size/hash
+    checks, selected shape summary, optional DXGI adapter filter, root
+    signature recreate, replayed compute PSO HRESULT check, optional debug
+    layer message dump, device-removed check.
 - `tests/run_caps_overlay.bat`: mock `pso_trace`/`pso_dump`/
   `pso_dump_disabled`/`pso_dump_dir_fail` fixtures, real `pso_trace` and
   `pso_dump` profiles, invalid `PsoTrace`/`PsoDump` lines in the invalid
   fixture.
+- `tests/CMakeLists.txt`: adds `pso_replay_host` target (same source as
+  `overlay_test.cpp` with `PSO_REPLAY_HOST=1`); neither target links
+  `d3d12.lib`.
+- `tests/run_pso_replay.bat`: standalone replay fixture driver (CRLF).
 
 ## Non-goals
 
@@ -196,6 +249,9 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
 - Calling `GetDeviceRemovedReason` internally on PSO failure (would add a
   driver query the application did not make).
 - Dumping successful PSOs or writing dump files when no failure occurs.
-- Offline replay tooling for the dumped manifest (probe-only, never links
-  `d3d12.lib`).
+- Automatic adapter selection from the manifest (manifest entries do not yet
+  contain adapter LUID/vendor/device; replay takes explicit adapter filters)
+  or downloading Agility SDK runtime/layer binaries.
+- Shader rewriting/SFI0 stripping in the replay testcase (separate diagnostic
+  experiment; replay first proves the unmodified dumped shape result).
 - Game files, game registry, INI edits, anti-debug/DRM/anti-cheat work.

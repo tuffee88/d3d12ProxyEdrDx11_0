@@ -722,6 +722,84 @@ header, `RunMatrix` header, address list and output-format comments) and in
 `tests/run_typed_uav_raw_probe.bat`, so future work does not have to re-derive
 them from this document.
 
+### Structured-UAV paired-rewrite POC (shape 8, K6000 + iGPU, Agility 1.608.2)
+
+Follow-up to the closed raw-lowering investigation: change **both** the
+descriptor and the shader for shape 8. View `R32G32_UINT` (typed,
+`FirstElement=F`, `NumElements=N`, stride 0) becomes structured
+`DXGI_FORMAT_UNKNOWN` stride 8 (`FirstElement=F`, `NumElements=N` unchanged);
+shader `RWBuffer<uint2> u0` becomes `RWStructuredBuffer<uint2> u0` with the
+same element indices, same `u0` register and same root-signature layout. POC:
+`tests\structured_uav_pair_probe.cpp` via
+`tests\run_structured_uav_pair_probe.bat`, fixture staged with the same Agility
+1.608.2 `D3D12Core.dll` and matching debug layers, `--sdk-version 608`.
+
+Compiled shader evidence (run time `D3DCompile`, `cs_5_0`, shape-8 bitonic-sort
+body reconstructed from the dumped disassembly; 256 threads, 512-element
+groupshared sort ascending by component `.y`, 512-element group clamp):
+
+- typed reconstruction: 2116 bytes, checksum valid, SFI0 `0x00000800`
+  (`typed_uav_additional=1`), disassembly has `dcl_uav_typed_buffer=1`,
+  `ld_uav_typed_indexable=2`, `store_uav_typed=2`.
+- structured counterpart: 2244 bytes, checksum valid, **SFI0 absent**,
+  disassembly has `dcl_uav_structured=1`, `ld_uav_typed_indexable=0`,
+  `store_uav_typed=0`; all typed buffer UAV instructions are gone.
+- The probe asserts those SFI0 conditions before device creation. Shader blobs
+  are written to `shaders\typed_cs.dxbc` / `shaders\structured_cs.dxbc` under
+  each results directory.
+
+Test setup: one 1100-element `uint2` buffer (three dispatch groups, the last
+partial with 76 elements), unique deterministic input pairs, and views for
+full coverage (`FirstElement=0`, `NumElements=1100`) plus non-zero offset
+coverage (`FirstElement=16`, `NumElements=600`, two groups with the last
+partial at 88; sentinel elements outside the view must stay untouched). Six
+cases per run: original typed-on-typed, paired structured-on-structured, the
+two mismatched negative controls (shader-only structured-on-typed and
+descriptor-only typed-on-structured), and typed/structured offset pairings.
+
+Stored evidence (gitignored) under
+`build\pso_replay_results\structured_uav_pair_probe\`:
+`{k6000,igpu}_debug_{off,on}\probe_output.txt` plus each run's `shaders\*`.
+All four runs exited 0 with `RESULT: PASS`, no device removal
+(`GetDeviceRemovedReason()==S_OK`), and identical behavior debug off vs on.
+
+| Adapter / debug | typed-on-typed full + offset | structured-on-structured full + offset | structured-on-typed (shader-only) | typed-on-structured (descriptor-only) |
+| --- | --- | --- | --- | --- |
+| K6000, debug off | `E_INVALIDARG` at PSO | `S_OK`, correct sorted output, 0 msg | wrong-output (all readback zeros, no writes landed) | `E_INVALIDARG` at PSO |
+| K6000, debug on | `E_INVALIDARG` at PSO, debug id=622 (typed-UAV capability), 1 message | `S_OK`, correct sorted output, **0 messages** | wrong-output (all zeros), **0 messages** | `E_INVALIDARG` at PSO, debug id=622, 1 message |
+| UHD 630, debug off | `S_OK`, correct output | `S_OK`, correct output, 0 msg | wrong-output (all zeros) | wrong-output (first element untouched) |
+| UHD 630, debug on | `S_OK`, correct output, 0 messages | `S_OK`, correct output, **0 messages** | wrong-output (all zeros), **0 messages** | wrong-output (first element untouched), 0 messages |
+
+Interpretation / decision:
+
+- **Paired structured rewrite works on the K6000.** The structured shader has
+  no `SFI0 0x800` and creates a compute PSO with `S_OK` despite
+  `TypedUAVLoadAdditionalFormats=0`; dispatch, wait and readback succeed with
+  zero debug messages, and the result is bit-exact against the expected
+  per-group sort. The non-zero `FirstElement`/shorter-view pairing also matches
+  bit-exactly with sentinels preserved, so keeping `FirstElement` and
+  `NumElements` unchanged across the typed->structured view conversion is
+  correct for the tested shape.
+- **Semantic equivalence to the original typed path is confirmed on the
+  iGPU.** With the same initial data, typed-on-typed and
+  structured-on-structured produce bit-identical sorted output on both full
+  and offset views. The paired conversion changes only the descriptor format/
+  stride and shader declaration, not the sorted data.
+- **Pairing is required; mismatches are not benign.** Structured shader on a
+  typed view silently leaves the buffer zeroed on both vendors with **zero**
+  debug messages even with debug on (wrong output, no validation error).
+  Typed shader on a structured view is wrong-output on the UHD 630 and still
+  rejected on the K6000 because its SFI0 `0x800` metadata is unchanged. A
+  descriptor-only or shader-only game patch would therefore not be safe.
+- **Scope/caveat:** this POC validates the paired semantics and descriptor math
+  using a synthetic shape-8-equivalent HLSL shader compiled at run time; it is
+  not an automatic binary DXBC rewriter for the dumped 2264-byte shape-8 blob
+  and is not integrated into the proxy. A game-side version would still need
+  the matching executable rewrite for all `uint2` shaders under a consistent
+  rule (6 blobs / 628 calls, shapes 8 and 25-27) or a controlled replay path,
+  plus descriptor-copy/table/aliasing validation before scaling. The `u0`
+  binding and root signature need no changes for shape 8.
+
 ## Notes / next step
 
 - The unmodified dumped compute PSOs are rejected by the Agility 1.608.2
@@ -754,5 +832,12 @@ them from this document.
   still fail. Remaining compute work on K6000 would require typed-UAV-capable
   hardware or a separate shader-rewriting experiment; graphics work would need
   to determine whether the game tolerates the 3 failed shapes via fallback.
+- The structured paired-rewrite POC now shows the K6000 accepts and correctly
+  executes a shape-8-equivalent structured shader with SFI0 `0x800` absent
+  against an UNKNOWN stride-8 UAV view (debug off/on, zero debug messages,
+  full and offset views), and produces bit-identical output to the original
+  typed path on the UHD 630. If pursued further, the next step is a real
+  binary DXBC counterpart/proxy hook under one consistent format-scoped rule;
+  no proxy or game code was changed for this POC.
 - No game files, game registry, or game-side behavior were modified; the
   earlier dummy-tile POC and default proxy behavior remain unchanged.

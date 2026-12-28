@@ -414,6 +414,101 @@ proxy, game or runtime files.
     summarized. Total 1170 ops per run. Exit codes match the probe (0 matrix
     completed, 1 execution/setup failure, 2 usage).
 
+## Structured-UAV paired-rewrite POC (`structured_uav_pair_probe`)
+
+Standalone diagnostic proof-of-concept for changing **both** sides of the
+shape-8 typed buffer UAV: the descriptor and the shader. The raw-lowering
+probe closed shader-only lowering against an app-created typed view; this POC
+tests the paired invariant instead:
+
+- descriptor: `R32G32_UINT` typed buffer UAV (`FirstElement=F`,
+  `NumElements=N`, stride 0) -> `DXGI_FORMAT_UNKNOWN` structured buffer UAV
+  (`FirstElement=F`, `NumElements=N`, `StructureByteStride=8`);
+- shader: `RWBuffer<uint2> u0` -> `RWStructuredBuffer<uint2> u0`, preserving
+  element indices and the `u0` register/root-signature layout.
+
+Shape 8 is the first target because it is the dominant `uint2` offender (623
+of 628 calls, one typed buffer UAV, two typed loads, two typed stores, no
+atomics). Structured UAVs carry no `SFI0 0x800` typed-UAV capability
+requirement.
+
+- `tests/structured_uav_pair_probe.cpp`: dynamically resolves
+  `D3D12CreateDevice`, `D3D12GetDebugInterface` and
+  `D3D12SerializeRootSignature` from the loaded `d3d12.dll`,
+  `CreateDXGIFactory1` from `dxgi.dll`, and loads `D3DCompile`/
+  `D3DDisassemble` from `%SystemRoot%\System32\D3DCompiler_47.dll`. Never
+  links `d3d12.lib`, `dxgi.lib` or `d3dcompiler.lib`. Exports
+  `D3D12SDKVersion` (default `608`, `--sdk-version`) and `D3D12SDKPath`
+  (`.\D3D12\`) so the fixture-local Agility `D3D12Core.dll` is selected.
+- HLSL compiled at run time as `cs_5_0` (`CSMain`, `u0`, `b5`): a
+  reconstruction of the shape-8 bitonic sort body (256 threads, 512-element
+  groupshared bitonic sort ascending by the second component,
+  `g_JobParams.w` group clamp, one 512-element window per dispatch group,
+  partial trailing window) emitted with two declarations:
+  - typed: `RWBuffer<uint2> g_PreSortOutput` -> `dcl_uav_typed_buffer`,
+    two `ld_uav_typed_indexable`, two `store_uav_typed`, SFI0 `0x800`;
+  - structured: `RWStructuredBuffer<uint2> g_PreSortOutput` ->
+    `dcl_uav_structured u0, 8`, two structured UAV loads, two structured UAV
+    stores, SFI0 absent.
+  The probe asserts that the typed blob carries SFI0 `0x800` and the
+  structured blob does not; prints size, checksum validity, SFI0 flags and
+  opcode counts; optionally writes `typed_cs.dxbc`/`structured_cs.dxbc` to
+  `--shader-dir`.
+- Resource/views: one 1100-element `uint2` (8800-byte) DEFAULT buffer with
+  `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` (three dispatch groups, the
+  last with 76 elements) plus upload/readback staging. Root signature: four
+  root 32-bit constants at `b5` (`g_JobParams`, `.w` = window count) and one
+  UAV descriptor table at `u0`. Four descriptors:
+  - typed full (`R32G32_UINT`, `FirstElement=0`, `NumElements=1100`);
+  - structured full (`UNKNOWN`, stride 8, `FirstElement=0`, `NumElements=1100`);
+  - typed offset (`R32G32_UINT`, `FirstElement=16`, `NumElements=600`);
+  - structured offset (`UNKNOWN`, stride 8, `FirstElement=16`, `NumElements=600`).
+  Initial elements are unique deterministic pairs `(0x50000000+i,
+  (i*2654435761)^0x9E3779B9)`, so expected output is deterministic and
+  sort-order-sensitive.
+- Expected output is computed per 512-element dispatch window inside the view
+  (a partial trailing window is sorted by its clamped count); elements outside
+  an offset view remain sentinels. Full-buffer byte comparison therefore also
+  checks view bounds and `FirstElement` preservation.
+- Six cases per run:
+  1. `typed-on-typed(full)` - original pairing control; on K6000
+     `TypedUAVLoadAdditionalFormats=0` it must be rejected at PSO, on a
+     typed-capable adapter it must execute with correct output and zero debug
+     messages.
+  2. `structured-on-structured(full)` - POC target; must create, execute,
+     match the expected readback bit-exactly and emit zero debug messages on
+     every adapter.
+  3. `structured-on-typed(full)` - shader-only negative control
+     (observational, not gated).
+  4. `typed-on-structured(full)` - descriptor-only negative control
+     (observational, not gated).
+  5. `typed-on-typed(offset16)` - original offset control, same expectation
+     rule as case 1.
+  6. `structured-on-structured(offset16)` - paired offset target, must match
+     the per-window sorted view and preserve sentinels.
+- Per-case output mirrors the raw probe: `pso_hr`, record/signal/wait,
+  `GetDeviceRemovedReason`, readback match or first mismatch element, drained
+  debug-layer messages, and verdict (`supported`,
+  `supported-with-debug-errors`, `wrong-output`, `runtime-error`,
+  `rejected-at-pso`). A summary table prints PASS/FAIL for gated cases and
+  marks the two mismatch controls observational.
+- Options: `--debug on|off`, `--vendor/--device/--luid`, `--d3d12 <path>`,
+  `--sdk-version <n>`, `--shader-dir <dir>`. Exit codes: 0 required cases
+  passed, 1 shader/device/execution/expectation failure, 2 usage/setup error.
+- `tests/run_structured_uav_pair_probe.bat` (CRLF): mirrors
+  `run_typed_uav_raw_probe.bat` staging. Copies
+  `build\bin\Release\structured_uav_pair_probe.exe`, the inbox
+  `%SystemRoot%\System32\d3d12.dll`, the selected Agility `D3D12Core.dll` and
+  optional matching `d3d12SDKLayers.dll` into
+  `<results-root>\fixture\`, runs the probe with `--shader-dir
+  <results-root>\shaders`, and captures stdout/stderr to
+  `<results-root>\probe_output.txt`. Supports `--d3d12core`, `--sdklayers`
+  (or env `STRUCTURED_UAV_PAIR_D3D12CORE`/`STRUCTURED_UAV_PAIR_SDKLAYERS`,
+  falling back to `PSO_REPLAY_*`), `--sdk-version`, `--debug`,
+  `--luid`/`--vendor`/`--device`, `--results-root`, and an optional
+  `<bin-dir>` positional argument. Writes only under the results root; default
+  root is `build\pso_replay_results\structured_uav_pair_probe`.
+
 ## Tests
 
 - `tests/overlay_test.cpp`:
@@ -456,13 +551,18 @@ proxy, game or runtime files.
   and `dxbc_inspect.cpp` (no WinRT; string/number/integer/hex field helpers).
 - `tests/dxbc_inspect.cpp`: offline DXBC audit tool described above.
 - `tests/CMakeLists.txt`: adds `pso_replay_host` target (same source as
-  `overlay_test.cpp` with `PSO_REPLAY_HOST=1`), `dxbc_inspect` and
-  `typed_uav_raw_probe`; none of the targets links `d3d12.lib`.
+  `overlay_test.cpp` with `PSO_REPLAY_HOST=1`), `dxbc_inspect`,
+  `typed_uav_raw_probe` and `structured_uav_pair_probe`; none of the targets
+  links `d3d12.lib`.
 - `tests/run_pso_replay.bat`: standalone replay fixture driver (CRLF).
 - `tests/typed_uav_raw_probe.cpp`: raw-shader-on-typed-UAV-view capability
   probe described above.
 - `tests/run_typed_uav_raw_probe.bat`: standalone fixture driver for
   `typed_uav_raw_probe` (CRLF).
+- `tests/structured_uav_pair_probe.cpp`: structured-view + structured-shader
+  paired-rewrite POC for the shape-8 typed-UAV bitonic sort described above.
+- `tests/run_structured_uav_pair_probe.bat`: standalone fixture driver for
+  `structured_uav_pair_probe` (CRLF).
 
 ## Non-goals
 
@@ -479,6 +579,10 @@ proxy, game or runtime files.
   stripped-SFI0 gate probe uses a separately staged manifest copy under the
   results root, never modifies source inputs, and only measures acceptance,
   not execution correctness. The raw-lowering capability probe
-  (`typed_uav_raw_probe`) is likewise a standalone diagnostic fixture under
-  the results root, not a proxy/game/runtime shader rewrite path.
+  (`typed_uav_raw_probe`) and the structured paired-rewrite POC
+  (`structured_uav_pair_probe`) are likewise standalone diagnostic fixtures
+  under the results root, not proxy/game/runtime shader rewrite paths. The
+  paired POC validates structured-view/shader semantics on synthetic
+  shape-8-equivalent HLSL; it does not implement an automatic binary DXBC
+  rewriter or descriptor/PSO hooks.
 - Game files, game registry, INI edits, anti-debug/DRM/anti-cheat work.

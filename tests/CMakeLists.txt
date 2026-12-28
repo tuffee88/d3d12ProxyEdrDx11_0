@@ -86,3 +86,21 @@ target_compile_definitions(overlay_test PRIVATE
 )
 
 target_compile_options(overlay_test PRIVATE /W3 /permissive-)
+
+# Replay host used by run_pso_replay.bat. Same probe-only test binary, but it
+# opts into an application-local D3D12Core.dll (Agility SDK) via the
+# D3D12SDKVersion/D3D12SDKPath exports that the game executable also exports.
+# overlay_test.exe stays without these exports so existing real tests keep
+# using the inbox runtime.
+add_executable(pso_replay_host
+    overlay_test.cpp
+)
+
+target_compile_definitions(pso_replay_host PRIVATE
+    UNICODE
+    _UNICODE
+    WIN32
+    PSO_REPLAY_HOST=1
+)
+
+target_compile_options(pso_replay_host PRIVATE /W3 /permissive-)

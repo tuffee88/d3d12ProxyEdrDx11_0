@@ -9,12 +9,15 @@
  */
 
 #include <Windows.h>
+#include <dxgi.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
 #include <d3d12shader.h>
 #include <d3dcommon.h>
 #include <wrl/client.h>
 
+#include <errno.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,9 +25,24 @@
 #include <wchar.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
+
+#ifdef PSO_REPLAY_HOST
+/*The replay host deliberately opts into the application-local D3D12Core.dll
+ * (Agility SDK) layout used by the game. The shipped game executable exports
+ * the same two symbols (D3D12SDKVersion=608, D3D12SDKPath=".\\D3D12\\"), so
+ * the inbox d3d12.dll loader picks the game's D3D12Core.dll from the fixture.
+ * overlay_test.exe itself does not export these symbols and keeps using the
+ * inbox runtime, so existing real-device tests are unaffected.*/
+extern "C"
+{
+    __declspec(dllexport) UINT D3D12SDKVersion = 608;
+    __declspec(dllexport) const char* D3D12SDKPath = ".\\D3D12\\";
+}
+#endif
 
 namespace
 {
@@ -42,6 +60,15 @@ namespace
         std::wstring proxyDir;
         bool debug = false;
         std::wstring testName;
+        std::wstring manifestPath;
+        int shapeId = 0;
+        HRESULT expectedHr = E_INVALIDARG;
+        bool haveAdapterLuid = false;
+        LUID adapterLuid = {};
+        bool haveAdapterVendor = false;
+        UINT adapterVendor = 0;
+        bool haveAdapterDevice = false;
+        UINT adapterDevice = 0;
         int failures = 0;
     };
 
@@ -213,6 +240,562 @@ namespace
         return buffer;
     }
 
+    std::wstring ParentDirectory(const std::wstring& path)
+    {
+        const size_t pos = path.find_last_of(L"\\/");
+        return pos == std::wstring::npos ? std::wstring(L".") : path.substr(0, pos);
+    }
+
+    std::wstring JoinRelativePath(const std::wstring& root, const std::string& relative)
+    {
+        std::wstring result = root + L"\\";
+        for (const char character : relative)
+        {
+            const unsigned char byte = static_cast<unsigned char>(character);
+            if (character == '/')
+            {
+                result += L'\\';
+            }
+            else
+            {
+                result += byte < 0x80 ? static_cast<wchar_t>(byte) : L'?';
+            }
+        }
+        return result;
+    }
+
+    /*Minimal recursive-descent JSON reader used only by the offline dump replay
+     *testcase. Keeping it dependency-free avoids pulling JSON/WinRT headers
+     *into the probe-only test binary.*/
+    struct JsonValue
+    {
+        enum class Kind
+        {
+            Null,
+            Bool,
+            Number,
+            String,
+            Array,
+            Object
+        };
+
+        Kind kind = Kind::Null;
+        bool boolValue = false;
+        double numberValue = 0.0;
+        std::string stringValue;
+        std::vector<JsonValue> arrayValue;
+        std::vector<std::pair<std::string, JsonValue>> objectValue;
+
+        const JsonValue* Find(const char* key) const
+        {
+            if (kind != Kind::Object)
+            {
+                return nullptr;
+            }
+            for (const auto& entry : objectValue)
+            {
+                if (entry.first == key)
+                {
+                    return &entry.second;
+                }
+            }
+            return nullptr;
+        }
+    };
+
+    class JsonParser
+    {
+    public:
+        explicit JsonParser(const std::string& text) : text_(text) {}
+
+        bool Parse(JsonValue& out, std::string& error)
+        {
+            SkipWhitespace();
+            if (!ParseValue(out, error, 0))
+            {
+                return false;
+            }
+            SkipWhitespace();
+            if (position_ != text_.size())
+            {
+                error = "trailing data after JSON document";
+                return false;
+            }
+            return true;
+        }
+
+    private:
+        void SkipWhitespace()
+        {
+            while (position_ < text_.size())
+            {
+                const char c = text_[position_];
+                if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+                {
+                    break;
+                }
+                ++position_;
+            }
+        }
+
+        bool ParseValue(JsonValue& out, std::string& error, int depth)
+        {
+            if (depth > 64)
+            {
+                error = "JSON nesting too deep";
+                return false;
+            }
+            SkipWhitespace();
+            if (position_ >= text_.size())
+            {
+                error = "unexpected end of JSON";
+                return false;
+            }
+            const char c = text_[position_];
+            if (c == '{')
+            {
+                return ParseObject(out, error, depth);
+            }
+            if (c == '[')
+            {
+                return ParseArray(out, error, depth);
+            }
+            if (c == '"')
+            {
+                out.kind = JsonValue::Kind::String;
+                return ParseString(out.stringValue, error);
+            }
+            if (c == 't')
+            {
+                return ParseLiteral("true", JsonValue::Kind::Bool, true, out, error);
+            }
+            if (c == 'f')
+            {
+                return ParseLiteral("false", JsonValue::Kind::Bool, false, out, error);
+            }
+            if (c == 'n')
+            {
+                return ParseLiteral("null", JsonValue::Kind::Null, false, out, error);
+            }
+            if (c == '-' || (c >= '0' && c <= '9'))
+            {
+                return ParseNumber(out, error);
+            }
+            error = "unexpected character in JSON";
+            return false;
+        }
+
+        bool ParseLiteral(const char* literal, JsonValue::Kind kind, bool boolValue,
+                          JsonValue& out, std::string& error)
+        {
+            const size_t length = strlen(literal);
+            if (text_.compare(position_, length, literal) != 0)
+            {
+                error = std::string("invalid literal, expected ") + literal;
+                return false;
+            }
+            position_ += length;
+            out.kind = kind;
+            out.boolValue = boolValue;
+            return true;
+        }
+
+        bool ParseNumber(JsonValue& out, std::string& error)
+        {
+            const size_t start = position_;
+            if (position_ < text_.size() && text_[position_] == '-')
+            {
+                ++position_;
+            }
+            size_t digits = 0;
+            while (position_ < text_.size() && text_[position_] >= '0' && text_[position_] <= '9')
+            {
+                ++position_;
+                ++digits;
+            }
+            if (digits == 0)
+            {
+                error = "invalid JSON number";
+                return false;
+            }
+            if (position_ < text_.size() && text_[position_] == '.')
+            {
+                ++position_;
+                size_t fractionDigits = 0;
+                while (position_ < text_.size() && text_[position_] >= '0' && text_[position_] <= '9')
+                {
+                    ++position_;
+                    ++fractionDigits;
+                }
+                if (fractionDigits == 0)
+                {
+                    error = "invalid JSON fraction";
+                    return false;
+                }
+            }
+            if (position_ < text_.size() && (text_[position_] == 'e' || text_[position_] == 'E'))
+            {
+                ++position_;
+                if (position_ < text_.size() && (text_[position_] == '+' || text_[position_] == '-'))
+                {
+                    ++position_;
+                }
+                size_t exponentDigits = 0;
+                while (position_ < text_.size() && text_[position_] >= '0' && text_[position_] <= '9')
+                {
+                    ++position_;
+                    ++exponentDigits;
+                }
+                if (exponentDigits == 0)
+                {
+                    error = "invalid JSON exponent";
+                    return false;
+                }
+            }
+            const std::string numberText = text_.substr(start, position_ - start);
+            char* end = nullptr;
+            out.kind = JsonValue::Kind::Number;
+            out.numberValue = strtod(numberText.c_str(), &end);
+            if (end == nullptr || *end != '\0')
+            {
+                error = "failed to parse JSON number";
+                return false;
+            }
+            return true;
+        }
+
+        static void AppendUtf8(std::string& out, unsigned int codePoint)
+        {
+            if (codePoint <= 0x7Fu)
+            {
+                out += static_cast<char>(codePoint);
+            }
+            else if (codePoint <= 0x7FFu)
+            {
+                out += static_cast<char>(0xC0u | (codePoint >> 6));
+                out += static_cast<char>(0x80u | (codePoint & 0x3Fu));
+            }
+            else if (codePoint <= 0xFFFFu)
+            {
+                out += static_cast<char>(0xE0u | (codePoint >> 12));
+                out += static_cast<char>(0x80u | ((codePoint >> 6) & 0x3Fu));
+                out += static_cast<char>(0x80u | (codePoint & 0x3Fu));
+            }
+            else
+            {
+                out += static_cast<char>(0xF0u | (codePoint >> 18));
+                out += static_cast<char>(0x80u | ((codePoint >> 12) & 0x3Fu));
+                out += static_cast<char>(0x80u | ((codePoint >> 6) & 0x3Fu));
+                out += static_cast<char>(0x80u | (codePoint & 0x3Fu));
+            }
+        }
+
+        bool ParseHex4(unsigned int& out)
+        {
+            if (position_ + 4 > text_.size())
+            {
+                return false;
+            }
+            out = 0;
+            for (int i = 0; i < 4; ++i)
+            {
+                const char c = text_[position_++];
+                out <<= 4;
+                if (c >= '0' && c <= '9')
+                {
+                    out |= static_cast<unsigned int>(c - '0');
+                }
+                else if (c >= 'a' && c <= 'f')
+                {
+                    out |= static_cast<unsigned int>(c - 'a' + 10);
+                }
+                else if (c >= 'A' && c <= 'F')
+                {
+                    out |= static_cast<unsigned int>(c - 'A' + 10);
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool ParseString(std::string& out, std::string& error)
+        {
+            out.clear();
+            if (position_ >= text_.size() || text_[position_] != '"')
+            {
+                error = "expected JSON string";
+                return false;
+            }
+            ++position_;
+            while (position_ < text_.size())
+            {
+                const unsigned char c = static_cast<unsigned char>(text_[position_++]);
+                if (c == '"')
+                {
+                    return true;
+                }
+                if (c < 0x20)
+                {
+                    error = "control character in JSON string";
+                    return false;
+                }
+                if (c != '\\')
+                {
+                    out += static_cast<char>(c);
+                    continue;
+                }
+                if (position_ >= text_.size())
+                {
+                    error = "unterminated JSON escape";
+                    return false;
+                }
+                const char escape = text_[position_++];
+                switch (escape)
+                {
+                case '"': out += '"'; break;
+                case '\\': out += '\\'; break;
+                case '/': out += '/'; break;
+                case 'b': out += '\b'; break;
+                case 'f': out += '\f'; break;
+                case 'n': out += '\n'; break;
+                case 'r': out += '\r'; break;
+                case 't': out += '\t'; break;
+                case 'u':
+                {
+                    unsigned int codePoint = 0;
+                    if (!ParseHex4(codePoint))
+                    {
+                        error = "invalid JSON \\u escape";
+                        return false;
+                    }
+                    if (codePoint >= 0xD800u && codePoint <= 0xDBFFu &&
+                        position_ + 2 <= text_.size() && text_[position_] == '\\' &&
+                        text_[position_ + 1] == 'u')
+                    {
+                        const size_t saved = position_;
+                        position_ += 2;
+                        unsigned int low = 0;
+                        if (ParseHex4(low) && low >= 0xDC00u && low <= 0xDFFFu)
+                        {
+                            codePoint = 0x10000u + ((codePoint - 0xD800u) << 10) + (low - 0xDC00u);
+                        }
+                        else
+                        {
+                            position_ = saved;
+                        }
+                    }
+                    AppendUtf8(out, codePoint);
+                    break;
+                }
+                default:
+                    error = "invalid JSON escape";
+                    return false;
+                }
+            }
+            error = "unterminated JSON string";
+            return false;
+        }
+
+        bool ParseObject(JsonValue& out, std::string& error, int depth)
+        {
+            out.kind = JsonValue::Kind::Object;
+            out.objectValue.clear();
+            ++position_;
+            SkipWhitespace();
+            if (position_ < text_.size() && text_[position_] == '}')
+            {
+                ++position_;
+                return true;
+            }
+            for (;;)
+            {
+                SkipWhitespace();
+                std::string key;
+                if (!ParseString(key, error))
+                {
+                    return false;
+                }
+                SkipWhitespace();
+                if (position_ >= text_.size() || text_[position_] != ':')
+                {
+                    error = "expected ':' in JSON object";
+                    return false;
+                }
+                ++position_;
+                JsonValue value;
+                if (!ParseValue(value, error, depth + 1))
+                {
+                    return false;
+                }
+                out.objectValue.emplace_back(std::move(key), std::move(value));
+                SkipWhitespace();
+                if (position_ < text_.size() && text_[position_] == ',')
+                {
+                    ++position_;
+                    continue;
+                }
+                if (position_ < text_.size() && text_[position_] == '}')
+                {
+                    ++position_;
+                    return true;
+                }
+                error = "expected ',' or '}' in JSON object";
+                return false;
+            }
+        }
+
+        bool ParseArray(JsonValue& out, std::string& error, int depth)
+        {
+            out.kind = JsonValue::Kind::Array;
+            out.arrayValue.clear();
+            ++position_;
+            SkipWhitespace();
+            if (position_ < text_.size() && text_[position_] == ']')
+            {
+                ++position_;
+                return true;
+            }
+            for (;;)
+            {
+                JsonValue value;
+                if (!ParseValue(value, error, depth + 1))
+                {
+                    return false;
+                }
+                out.arrayValue.push_back(std::move(value));
+                SkipWhitespace();
+                if (position_ < text_.size() && text_[position_] == ',')
+                {
+                    ++position_;
+                    continue;
+                }
+                if (position_ < text_.size() && text_[position_] == ']')
+                {
+                    ++position_;
+                    return true;
+                }
+                error = "expected ',' or ']' in JSON array";
+                return false;
+            }
+        }
+
+        const std::string& text_;
+        size_t position_ = 0;
+    };
+
+    bool JsonNumber(const JsonValue* value, long long* out)
+    {
+        if (value == nullptr || value->kind != JsonValue::Kind::Number || out == nullptr)
+        {
+            return false;
+        }
+        double integral = 0.0;
+        if (modf(value->numberValue, &integral) != 0.0)
+        {
+            return false;
+        }
+        *out = static_cast<long long>(integral);
+        return true;
+    }
+
+    bool JsonString(const JsonValue* value, std::string* out)
+    {
+        if (value == nullptr || value->kind != JsonValue::Kind::String || out == nullptr)
+        {
+            return false;
+        }
+        *out = value->stringValue;
+        return true;
+    }
+
+    bool ParseHexString(const std::string& text, unsigned long long* out)
+    {
+        if (out == nullptr)
+        {
+            return false;
+        }
+        const char* cursor = text.c_str();
+        if (cursor[0] == '0' && (cursor[1] == 'x' || cursor[1] == 'X'))
+        {
+            cursor += 2;
+        }
+        if (*cursor == '\0')
+        {
+            return false;
+        }
+        errno = 0;
+        char* end = nullptr;
+        const unsigned long long value = strtoull(cursor, &end, 16);
+        if (errno != 0 || end == cursor || *end != '\0')
+        {
+            return false;
+        }
+        *out = value;
+        return true;
+    }
+
+    bool JsonHex(const JsonValue* value, unsigned long long* out)
+    {
+        std::string text;
+        return JsonString(value, &text) && ParseHexString(text, out);
+    }
+
+    bool ParseWideHex(const wchar_t* text, unsigned long long* out)
+    {
+        if (text == nullptr || out == nullptr)
+        {
+            return false;
+        }
+        if (text[0] == L'0' && (text[1] == L'x' || text[1] == L'X'))
+        {
+            text += 2;
+        }
+        if (*text == L'\0')
+        {
+            return false;
+        }
+        errno = 0;
+        wchar_t* end = nullptr;
+        const unsigned long long value = wcstoull(text, &end, 16);
+        if (errno != 0 || end == text || *end != L'\0')
+        {
+            return false;
+        }
+        *out = value;
+        return true;
+    }
+
+    void PrintDebugLayerMessages(ID3D12InfoQueue* queue, TestContext& ctx)
+    {
+        const UINT64 count = queue != nullptr ? queue->GetNumStoredMessages() : 0;
+        Print(L"  [debug] stored messages after replay: %llu\n", static_cast<unsigned long long>(count));
+        const UINT64 limit = count < 64 ? count : 64;
+        for (UINT64 i = 0; i < limit; ++i)
+        {
+            SIZE_T messageLength = 0;
+            if (FAILED(queue->GetMessage(i, nullptr, &messageLength)) || messageLength == 0)
+            {
+                continue;
+            }
+            std::vector<BYTE> storage(messageLength);
+            D3D12_MESSAGE* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+            if (SUCCEEDED(queue->GetMessage(i, message, &messageLength)))
+            {
+                Print(L"  [debug] severity=%d category=%d id=%d: %hs\n",
+                    static_cast<int>(message->Severity), static_cast<int>(message->Category),
+                    static_cast<int>(message->ID), message->pDescription);
+            }
+        }
+        if (count > limit)
+        {
+            Print(L"  [debug] ... %llu additional message(s) not printed\n",
+                static_cast<unsigned long long>(count - limit));
+        }
+    }
+
     struct Api
     {
         HMODULE module = nullptr;
@@ -263,15 +846,85 @@ namespace
     }
 
     HRESULT CreateDevice(const TestContext& ctx, const Api& api, D3D_FEATURE_LEVEL level,
-        ComPtr<ID3D12Device>& device)
+        ComPtr<ID3D12Device>& device, IUnknown* adapter = nullptr)
     {
         const HRESULT debugHr = EnableDebugIfRequested(ctx, api);
         if (FAILED(debugHr))
         {
             return debugHr;
         }
-        return api.createDevice(nullptr, level, __uuidof(ID3D12Device),
+        return api.createDevice(adapter, level, __uuidof(ID3D12Device),
             reinterpret_cast<void**>(device.GetAddressOf()));
+    }
+
+    bool FindReplayAdapter(TestContext& ctx, ComPtr<IUnknown>& adapter)
+    {
+        HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+        if (dxgi == nullptr)
+        {
+            Print(L"harness: could not load dxgi.dll (GetLastError=%lu)\n", GetLastError());
+            return false;
+        }
+        typedef HRESULT(WINAPI* PFN_CreateDXGIFactory1)(REFIID, void**);
+        const auto createFactory1 = reinterpret_cast<PFN_CreateDXGIFactory1>(
+            GetProcAddress(dxgi, "CreateDXGIFactory1"));
+        if (createFactory1 == nullptr)
+        {
+            Print(L"harness: CreateDXGIFactory1 missing from dxgi.dll\n");
+            return false;
+        }
+        ComPtr<IDXGIFactory1> factory;
+        const HRESULT factoryHr = createFactory1(__uuidof(IDXGIFactory1),
+            reinterpret_cast<void**>(factory.GetAddressOf()));
+        if (FAILED(factoryHr) || factory == nullptr)
+        {
+            Print(L"harness: CreateDXGIFactory1 failed: 0x%08lX\n",
+                static_cast<unsigned long>(factoryHr));
+            return false;
+        }
+        for (UINT index = 0;; ++index)
+        {
+            ComPtr<IDXGIAdapter1> candidate;
+            const HRESULT enumHr = factory->EnumAdapters1(index, candidate.GetAddressOf());
+            if (enumHr == DXGI_ERROR_NOT_FOUND)
+            {
+                break;
+            }
+            if (FAILED(enumHr) || candidate == nullptr)
+            {
+                break;
+            }
+            DXGI_ADAPTER_DESC1 desc = {};
+            if (FAILED(candidate->GetDesc1(&desc)))
+            {
+                continue;
+            }
+            bool matches = true;
+            if (ctx.haveAdapterLuid)
+            {
+                matches = matches && desc.AdapterLuid.LowPart == ctx.adapterLuid.LowPart &&
+                    desc.AdapterLuid.HighPart == ctx.adapterLuid.HighPart;
+            }
+            if (ctx.haveAdapterVendor)
+            {
+                matches = matches && desc.VendorId == ctx.adapterVendor;
+            }
+            if (ctx.haveAdapterDevice)
+            {
+                matches = matches && desc.DeviceId == ctx.adapterDevice;
+            }
+            if (matches)
+            {
+                Print(L"  adapter: [%u] %ls vendor=0x%04X device=0x%04X luid=0x%08lX%08lX\n",
+                    index, desc.Description, desc.VendorId, desc.DeviceId,
+                    static_cast<unsigned long>(desc.AdapterLuid.HighPart),
+                    static_cast<unsigned long>(desc.AdapterLuid.LowPart));
+                adapter = candidate;
+                return true;
+            }
+        }
+        Print(L"harness: no DXGI adapter matched the requested filter\n");
+        return false;
     }
 
     bool IsSlotInProxySlot(const TestContext& ctx, ID3D12Device* device, size_t slot)
@@ -1519,6 +2172,289 @@ namespace
         return 0;
     }
 
+    int TestRealPsoDumpReplay(TestContext& ctx, const Api& api)
+    {
+        if (ctx.manifestPath.empty())
+        {
+            Print(L"harness: --manifest is required for real_pso_dump_replay\n");
+            return 2;
+        }
+        std::string manifestText;
+        if (!ReadAllBytes(ctx.manifestPath, manifestText))
+        {
+            Print(L"harness: could not read manifest %s (GetLastError=%lu)\n",
+                ctx.manifestPath.c_str(), GetLastError());
+            return 2;
+        }
+
+        JsonValue root;
+        std::string parseError;
+        JsonParser parser(manifestText);
+        if (!parser.Parse(root, parseError))
+        {
+            Print(L"harness: manifest JSON parse failed: %hs\n", parseError.c_str());
+            return 2;
+        }
+        const JsonValue* failedList = root.Find("failed_pso");
+        if (failedList == nullptr || failedList->kind != JsonValue::Kind::Array)
+        {
+            Print(L"harness: manifest has no failed_pso array\n");
+            return 2;
+        }
+
+        const JsonValue* selected = nullptr;
+        long long bestCalls = -1;
+        long long bestRetries = -1;
+        for (const JsonValue& candidate : failedList->arrayValue)
+        {
+            long long shapeId = 0;
+            if (!JsonNumber(candidate.Find("shape_id"), &shapeId))
+            {
+                continue;
+            }
+            std::string apiName;
+            JsonString(candidate.Find("api"), &apiName);
+            if (ctx.shapeId > 0)
+            {
+                if (shapeId == ctx.shapeId)
+                {
+                    selected = &candidate;
+                    break;
+                }
+            }
+            else if (apiName == "CreateComputePipelineState")
+            {
+                long long calls = 0;
+                long long retries = 0;
+                JsonNumber(candidate.Find("calls"), &calls);
+                JsonNumber(candidate.Find("retries"), &retries);
+                if (selected == nullptr || calls > bestCalls ||
+                    (calls == bestCalls && retries > bestRetries))
+                {
+                    selected = &candidate;
+                    bestCalls = calls;
+                    bestRetries = retries;
+                }
+            }
+        }
+        if (selected == nullptr)
+        {
+            if (ctx.shapeId > 0)
+            {
+                Print(L"harness: shape_id %d not found in manifest\n", ctx.shapeId);
+            }
+            else
+            {
+                Print(L"harness: manifest contains no failed compute PSO shapes\n");
+            }
+            return 2;
+        }
+
+        std::string apiName;
+        if (!JsonString(selected->Find("api"), &apiName) || apiName != "CreateComputePipelineState")
+        {
+            Print(L"harness: selected shape is not a failed compute PSO (%hs)\n",
+                apiName.empty() ? "missing api" : apiName.c_str());
+            return 2;
+        }
+        long long shapeId = 0;
+        long long calls = 0;
+        long long retries = 0;
+        long long nodeMask = 0;
+        long long rootSigNodeMask = 0;
+        long long cachedBytes = 0;
+        long long rootSigBytes = 0;
+        if (!JsonNumber(selected->Find("shape_id"), &shapeId) ||
+            !JsonNumber(selected->Find("calls"), &calls) ||
+            !JsonNumber(selected->Find("retries"), &retries) ||
+            !JsonNumber(selected->Find("node_mask"), &nodeMask) ||
+            !JsonNumber(selected->Find("root_sig_node_mask"), &rootSigNodeMask) ||
+            !JsonNumber(selected->Find("cached_pso_bytes"), &cachedBytes) ||
+            !JsonNumber(selected->Find("root_sig_bytes"), &rootSigBytes))
+        {
+            Print(L"harness: selected shape is missing numeric descriptor fields\n");
+            return 2;
+        }
+        unsigned long long flags = 0;
+        if (!JsonHex(selected->Find("flags"), &flags))
+        {
+            Print(L"harness: selected shape has invalid flags\n");
+            return 2;
+        }
+        if (cachedBytes != 0)
+        {
+            Print(L"harness: selected shape has a cached PSO blob (%lld bytes); replay supports uncached shapes only\n",
+                cachedBytes);
+            return 2;
+        }
+        if (nodeMask < 0 || nodeMask > 0xFFFFFFFFLL ||
+            rootSigNodeMask < 0 || rootSigNodeMask > 0xFFFFFFFFLL ||
+            rootSigBytes <= 0 || flags > 0xFFFFFFFFULL)
+        {
+            Print(L"harness: selected shape descriptor values are out of range\n");
+            return 2;
+        }
+
+        std::string rootSigFile;
+        if (!JsonString(selected->Find("root_sig_file"), &rootSigFile) || rootSigFile.empty())
+        {
+            Print(L"harness: selected shape has no captured root signature file\n");
+            return 2;
+        }
+        const std::wstring manifestDir = ParentDirectory(ctx.manifestPath);
+        const std::wstring rootSigPath = JoinRelativePath(manifestDir, rootSigFile);
+        std::string rootSigBlob;
+        if (!ReadAllBytes(rootSigPath, rootSigBlob))
+        {
+            Print(L"harness: could not read root signature blob %s (GetLastError=%lu)\n",
+                rootSigPath.c_str(), GetLastError());
+            return 2;
+        }
+        Check(ctx, rootSigBlob.size() == static_cast<size_t>(rootSigBytes),
+            L"root signature blob size matches manifest");
+        const std::vector<BYTE> rootSigBytesForHash(rootSigBlob.begin(), rootSigBlob.end());
+        unsigned long long rootSigHash = 0;
+        if (JsonHex(selected->Find("root_sig_hash"), &rootSigHash))
+        {
+            Check(ctx, rootSigHash == Fnv1a64(rootSigBytesForHash),
+                L"root signature blob hash matches manifest");
+        }
+
+        const JsonValue* stages = selected->Find("shader_stages");
+        if (stages == nullptr || stages->kind != JsonValue::Kind::Array)
+        {
+            Print(L"harness: selected shape has no shader_stages array\n");
+            return 2;
+        }
+        const JsonValue* csStage = nullptr;
+        for (const JsonValue& stage : stages->arrayValue)
+        {
+            std::string stageName;
+            if (JsonString(stage.Find("stage"), &stageName) && stageName == "CS")
+            {
+                csStage = &stage;
+                break;
+            }
+        }
+        if (csStage == nullptr)
+        {
+            Print(L"harness: selected compute shape has no CS shader stage\n");
+            return 2;
+        }
+        long long shaderBytes = 0;
+        long long shaderFault = 0;
+        if (!JsonNumber(csStage->Find("bytes"), &shaderBytes) ||
+            !JsonNumber(csStage->Find("fault"), &shaderFault) || shaderBytes <= 0)
+        {
+            Print(L"harness: CS shader stage has invalid bytes/fault fields\n");
+            return 2;
+        }
+        if (shaderFault != 0)
+        {
+            Print(L"harness: CS shader blob was faulted during dump; cannot replay\n");
+            return 2;
+        }
+        std::string shaderFile;
+        if (!JsonString(csStage->Find("file"), &shaderFile) || shaderFile.empty())
+        {
+            Print(L"harness: CS shader stage has no captured shader file\n");
+            return 2;
+        }
+        const std::wstring shaderPath = JoinRelativePath(manifestDir, shaderFile);
+        std::string shaderBlob;
+        if (!ReadAllBytes(shaderPath, shaderBlob))
+        {
+            Print(L"harness: could not read CS shader blob %s (GetLastError=%lu)\n",
+                shaderPath.c_str(), GetLastError());
+            return 2;
+        }
+        Check(ctx, shaderBlob.size() == static_cast<size_t>(shaderBytes),
+            L"CS shader blob size matches manifest");
+        const std::vector<BYTE> shaderBytesForHash(shaderBlob.begin(), shaderBlob.end());
+        unsigned long long shaderHash = 0;
+        if (JsonHex(csStage->Find("hash"), &shaderHash))
+        {
+            Check(ctx, shaderHash == Fnv1a64(shaderBytesForHash),
+                L"CS shader blob hash matches manifest");
+        }
+
+        ComPtr<IUnknown> adapter;
+        if (ctx.haveAdapterLuid || ctx.haveAdapterVendor || ctx.haveAdapterDevice)
+        {
+            if (!FindReplayAdapter(ctx, adapter))
+            {
+                return 2;
+            }
+        }
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device, adapter.Get()), S_OK,
+            L"real device created via proxy for replay");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, DebugLayerActive(device.Get()) == ctx.debug,
+            ctx.debug ? L"debug layer active (as requested)" : L"debug layer off (as requested)");
+        {
+            wchar_t corePath[MAX_PATH] = {};
+            const HMODULE core = GetModuleHandleW(L"D3D12Core.dll");
+            if (core != nullptr)
+            {
+                GetModuleFileNameW(core, corePath, _countof(corePath));
+            }
+            Print(L"  runtime: D3D12Core=%s\n", core != nullptr ? corePath : L"<not loaded>");
+        }
+
+        ComPtr<ID3D12RootSignature> rootSignature;
+        const HRESULT rootSigHr = device->CreateRootSignature(static_cast<UINT>(rootSigNodeMask),
+            rootSigBlob.data(), rootSigBlob.size(), __uuidof(ID3D12RootSignature),
+            reinterpret_cast<void**>(rootSignature.GetAddressOf()));
+        CheckHr(ctx, rootSigHr, S_OK, L"dumped root signature recreated on device");
+        if (rootSignature == nullptr)
+        {
+            Print(L"  replay: root signature creation failed; cannot replay compute PSO\n");
+            return 1;
+        }
+
+        ComPtr<ID3D12InfoQueue> infoQueue;
+        if (ctx.debug)
+        {
+            const HRESULT iqHr = device->QueryInterface(__uuidof(ID3D12InfoQueue),
+                reinterpret_cast<void**>(infoQueue.GetAddressOf()));
+            Check(ctx, SUCCEEDED(iqHr) && infoQueue != nullptr,
+                L"ID3D12InfoQueue available for replay");
+            if (infoQueue != nullptr)
+            {
+                infoQueue->ClearStoredMessages();
+            }
+        }
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
+        desc.pRootSignature = rootSignature.Get();
+        desc.CS.pShaderBytecode = shaderBlob.data();
+        desc.CS.BytecodeLength = shaderBlob.size();
+        desc.NodeMask = static_cast<UINT>(nodeMask);
+        desc.Flags = static_cast<D3D12_PIPELINE_STATE_FLAGS>(flags);
+        desc.CachedPSO.pCachedBlob = nullptr;
+        desc.CachedPSO.CachedBlobSizeInBytes = 0;
+
+        ComPtr<ID3D12PipelineState> pso;
+        const HRESULT psoHr = device->CreateComputePipelineState(&desc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(pso.GetAddressOf()));
+        Print(L"  replay: shape_id=%lld calls=%lld retries=%lld flags=0x%llX node_mask=%lld root_sig_node_mask=%lld\n",
+            shapeId, calls, retries, flags, nodeMask, rootSigNodeMask);
+        Print(L"  replay: root_sig_hr=0x%08lX pso_hr=0x%08lX expected_hr=0x%08lX\n",
+            static_cast<unsigned long>(rootSigHr), static_cast<unsigned long>(psoHr),
+            static_cast<unsigned long>(ctx.expectedHr));
+        CheckHr(ctx, psoHr, ctx.expectedHr, L"replayed compute PSO HRESULT matches expected");
+        if (ctx.debug && infoQueue != nullptr)
+        {
+            PrintDebugLayerMessages(infoQueue.Get(), ctx);
+        }
+        CheckHr(ctx, device->GetDeviceRemovedReason(), S_OK, L"device not removed after replay");
+        return 0;
+    }
+
     int TestRealOverrides(TestContext& ctx, const Api& api)
     {
         ComPtr<ID3D12Device> device;
@@ -1587,9 +2523,79 @@ int wmain(int argc, wchar_t** argv)
             const std::wstring v = argv[++i];
             ctx.debug = EqualsNoCase(v, L"on");
         }
+        else if (_wcsicmp(arg.c_str(), L"--manifest") == 0 && i + 1 < argc)
+        {
+            ctx.manifestPath = argv[++i];
+        }
+        else if (_wcsicmp(arg.c_str(), L"--shape-id") == 0 && i + 1 < argc)
+        {
+            const wchar_t* text = argv[++i];
+            wchar_t* end = nullptr;
+            errno = 0;
+            const long value = wcstol(text, &end, 10);
+            if (errno != 0 || end == text || *end != L'\0' || value <= 0)
+            {
+                fwprintf(stderr, L"--shape-id requires a positive integer\n");
+                return 2;
+            }
+            ctx.shapeId = static_cast<int>(value);
+        }
+        else if (_wcsicmp(arg.c_str(), L"--expect-hr") == 0 && i + 1 < argc)
+        {
+            const wchar_t* text = argv[++i];
+            if (text[0] == L'0' && (text[1] == L'x' || text[1] == L'X'))
+            {
+                text += 2;
+            }
+            wchar_t* end = nullptr;
+            errno = 0;
+            const unsigned long value = wcstoul(text, &end, 16);
+            if (errno != 0 || end == text || *end != L'\0' || value > 0xFFFFFFFFUL)
+            {
+                fwprintf(stderr, L"--expect-hr requires a 32-bit hex HRESULT\n");
+                return 2;
+            }
+            ctx.expectedHr = static_cast<HRESULT>(value);
+        }
+        else if (_wcsicmp(arg.c_str(), L"--luid") == 0 && i + 1 < argc)
+        {
+            unsigned long long value = 0;
+            if (!ParseWideHex(argv[++i], &value))
+            {
+                fwprintf(stderr, L"--luid requires a 64-bit hex adapter LUID\n");
+                return 2;
+            }
+            ctx.adapterLuid.LowPart = static_cast<DWORD>(value & 0xFFFFFFFFULL);
+            ctx.adapterLuid.HighPart = static_cast<LONG>(value >> 32);
+            ctx.haveAdapterLuid = true;
+        }
+        else if (_wcsicmp(arg.c_str(), L"--vendor") == 0 && i + 1 < argc)
+        {
+            unsigned long long value = 0;
+            if (!ParseWideHex(argv[++i], &value) || value > 0xFFFFULL)
+            {
+                fwprintf(stderr, L"--vendor requires a 16-bit hex adapter vendor id\n");
+                return 2;
+            }
+            ctx.adapterVendor = static_cast<UINT>(value);
+            ctx.haveAdapterVendor = true;
+        }
+        else if (_wcsicmp(arg.c_str(), L"--device") == 0 && i + 1 < argc)
+        {
+            unsigned long long value = 0;
+            if (!ParseWideHex(argv[++i], &value) || value > 0xFFFFULL)
+            {
+                fwprintf(stderr, L"--device requires a 16-bit hex adapter device id\n");
+                return 2;
+            }
+            ctx.adapterDevice = static_cast<UINT>(value);
+            ctx.haveAdapterDevice = true;
+        }
         else
         {
-            fwprintf(stderr, L"usage: overlay_test --proxy-dir <dir> --test <name> [--debug off|on]\n");
+            fwprintf(stderr, L"usage: overlay_test --proxy-dir <dir> --test <name> [--debug off|on]\n"
+                L"                    [--manifest <path>] [--shape-id <n>] [--expect-hr <hex>]\n"
+                L"                    [--luid <hex>] [--vendor <hex>] [--device <hex>]\n");
             return 2;
         }
     }
@@ -1599,14 +2605,39 @@ int wmain(int argc, wchar_t** argv)
         return 2;
     }
 
+#ifdef PSO_REPLAY_HOST
+    {
+        wchar_t envVersion[32] = {};
+        const DWORD envLength = GetEnvironmentVariableW(
+            L"PSO_REPLAY_SDK_VERSION", envVersion, _countof(envVersion));
+        if (envLength > 0)
+        {
+            wchar_t* end = nullptr;
+            errno = 0;
+            const unsigned long value = wcstoul(envVersion, &end, 10);
+            if (errno != 0 || end == envVersion || *end != L'\0' || value == 0 || value > 0xFFFFUL)
+            {
+                fwprintf(stderr, L"invalid PSO_REPLAY_SDK_VERSION value\n");
+                return 2;
+            }
+            D3D12SDKVersion = static_cast<UINT>(value);
+        }
+    }
+#endif
+
     Api api;
     if (!LoadProxy(ctx, api))
     {
         return 2;
     }
 
+#ifdef PSO_REPLAY_HOST
+    Print(L"pso_replay_host: test=%s debug=%s proxy=%s\n", ctx.testName.c_str(),
+        ctx.debug ? L"on" : L"off", ctx.proxyDir.c_str());
+#else
     Print(L"overlay_test: test=%s debug=%s proxy=%s\n", ctx.testName.c_str(),
         ctx.debug ? L"on" : L"off", ctx.proxyDir.c_str());
+#endif
 
     int result = 0;
     if (ctx.testName == L"transparent" || ctx.testName == L"data_size_unknown") result = TestTransparent(ctx, api);
@@ -1623,6 +2654,7 @@ int wmain(int argc, wchar_t** argv)
     else if (ctx.testName == L"real_command_list") result = TestRealCommandList(ctx, api);
     else if (ctx.testName == L"real_pso_trace") result = TestRealPsoTrace(ctx, api);
     else if (ctx.testName == L"real_pso_dump") result = TestRealPsoDump(ctx, api);
+    else if (ctx.testName == L"real_pso_dump_replay") result = TestRealPsoDumpReplay(ctx, api);
     else if (ctx.testName == L"real_overrides") result = TestRealOverrides(ctx, api);
     else
     {

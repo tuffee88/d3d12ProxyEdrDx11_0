@@ -242,6 +242,28 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
     matching `fxc /dumpbin /Fc` comments, bindings and signatures). The
     disassembler is not part of the build; no D3DCompiler import library is
     linked.
+  - RDEF cross-check: the tool also parses the DXBC `RDEF` chunk (28-byte SM5
+    header, 32-byte resource records, bounds-checked names), derives the
+    disassembler-style format token from `D3D_RESOURCE_RETURN_TYPE` plus
+    `D3D_SIF_TEXTURE_COMPONENTS` (`((flags >> 2) & 3) + 1` components), and
+    matches every `Resource Bindings` row by name and register. A mismatch or
+    unmatched binding is an audit finding. Derived DXGI mapping is exact for
+    32-bit `float`/`uint`/`sint` component counts (`R32*`); `unorm`/`snorm`
+    report the component count and bit-width ambiguity (`R8_*` or `R16_*`)
+    because RDEF does not encode component bit width.
+  - UAV access accounting: `ld_uav_typed*` loads, `store_uav_typed*` stores,
+    and `atomic_*`/`imm_atomic_*` instructions with a `u#` register operand are
+    parsed and resolved to their UAV binding, with per-UAV load/store/atomic
+    counts in the `uavs:` row and blob-level `typed_stores:`/`uav_atomics:`
+    counts. Structured UAV atomics are reported but are not non-baseline typed
+    format evidence for the `0x800` verdict.
+  - Manifest mode adds a `typed-load-matrix:` section: one row per
+    compute-shape/UAV binding with at least one typed load/store/atomic
+    (shape api/calls/retries, family, blob/stage/verdict/SFI0, UAV/binding,
+    disassembler format, RDEF format, DXGI mapping, class, and load/store/
+    atomic counts), plus a per-format summary (unique blobs/shapes/calls,
+    totals, families). The summary prints `rdef-crosscheck` counts and
+    compute `typed_store_instructions`/`uav_atomic_instructions` totals.
   - SFI0 bits are cross-checked in both directions against the
     disassembler's `// Note: shader requires additional functionality:` lines.
     Because those notes are themselves emitted from the SFI0 chunk, the verdict
@@ -262,9 +284,9 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
   - Manifest cross-checks for every stage reference: manifest `sfi0_flags`
     (absent treated as `0`) vs blob SFI0, `bytes` vs file size, and manifest
     stage (`VS`/`PS`/`DS`/`HS`/`CS`) vs disassembled shader model stage.
-    Checksum failures, disassembly failures, SFI0/note mismatches, manifest
-    mismatches and compute verdict findings are reported in a `findings[]` list
-    and fail the audit.
+    Checksum failures, disassembly failures, SFI0/note mismatches, RDEF
+    mismatches, manifest mismatches and compute verdict findings are reported
+    in a `findings[]` list and fail the audit.
   - Graphics shapes print every stage's blob/verdict/SFI0/family plus
     adjacent-stage signature linkage: `VS->HS`, `HS->DS`, `DS->PS` (or
     `VS->PS` when there is no HS/DS). Rows are matched by semantic name+index;
@@ -339,5 +361,8 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
   contain adapter LUID/vendor/device; replay takes explicit adapter filters)
   or downloading Agility SDK runtime/layer binaries.
 - Shader rewriting/SFI0 stripping in the replay testcase (separate diagnostic
-  experiment; replay first proves the unmodified dumped shape result).
+  experiment; replay first proves the unmodified dumped shape result). Any
+  stripped-SFI0 gate probe uses a separately staged manifest copy under the
+  results root, never modifies source inputs, and only measures acceptance,
+  not execution correctness.
 - Game files, game registry, INI edits, anti-debug/DRM/anti-cheat work.

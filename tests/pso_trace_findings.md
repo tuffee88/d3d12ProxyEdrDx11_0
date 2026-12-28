@@ -76,6 +76,29 @@ offline DXBC audit tool (`tests/dxbc_inspect.cpp`, `tests/mini_json.h`,
     - `dxbc_audit\dxbc_audit_real_dump_manifest.txt` - audit of the post-step-1
       real `pso_dump` manifest (2 invalid empty-descriptor shapes, 0 blobs);
       PASS confirms the tool handles manifests with no `shader_stages`.
+    - `dxbc_audit\typed_load_matrix.txt` - extended step-2 `dxbc_inspect`
+      audit of the durable R&C manifest (913 lines, `audit: PASS`): adds RDEF
+      parsing/cross-check, per-UAV typed store/atomic counts, and the
+      `typed-load-matrix` section (79 shape/UAV rows, 9 format-summary rows).
+    - `dxbc_audit\typed_load_matrix_negative_strip0x800.txt` - rerun of the
+      stripped-`0x800` negative control with the extended tool: `checksum:
+      valid`, RDEF matched (`uint2` -> `R32G32_UINT`), still `missing-flag`,
+      exit 1, `audit: FINDINGS (1)`.
+    - `sfi0_gate_probe\manifest\failed_pso_20261228_180136_426.json` - staged
+      copy of the durable manifest whose shape-8 stage points at the
+      strip-`0x800`/rehash blob (manifest hash `0x350E288E40D4E379`,
+      `sfi0_flags=0x0`, `sfi0_bits=none`); source manifest/blobs untouched.
+    - `sfi0_gate_probe\k6000_debug_off\replay_output.txt`,
+      `sfi0_gate_probe\k6000_debug_off_console.txt` - K6000 replay of the
+      stripped shape 8 with the original `E_INVALIDARG` expectation: PSO
+      returned `S_OK` (`pso_hr=0x00000000`), so only the old expectation failed.
+    - `sfi0_gate_probe\k6000_debug_off_accept\replay_output.txt`,
+      `sfi0_gate_probe\k6000_debug_off_accept_console.txt` - same K6000 replay
+      with `--expect-hr 0x00000000`: PASS, exit 0.
+    - `sfi0_gate_probe\k6000_debug_on\replay_output.txt`,
+      `sfi0_gate_probe\k6000_debug_on_console.txt` - same replay with matching
+      1.608.2 debug layers: `pso_hr=0x00000000`, `stored messages after replay:
+      0`, PASS, exit 0.
     - `step2_regression_mock.txt`, `step2_overlay_mock.txt`,
       `step2_overlay_real_pso_dump.txt`, `step2_single_default.txt` - post-
       `mini_json.h` extraction regression, mock phase, real `pso_dump`
@@ -156,6 +179,33 @@ rem Negative control: strip 0x800 + recompute checksum, audit single blob:
 build\bin\Release\dxbc_inspect.exe ^
   build\pso_replay_results\dxbc_audit\negatives\840D5690ABD30F29_2264_strip0x800_rehash.dxbc ^
   --out build\pso_replay_results\dxbc_audit\dxbc_audit_negative_strip0x800.txt
+rem Extended audit with RDEF cross-check + typed-load matrix:
+build\bin\Release\dxbc_inspect.exe ^
+  --manifest build\rnc_ab_full\failed_pso_20261228_180136_426.json ^
+  --out build\pso_replay_results\dxbc_audit\typed_load_matrix.txt
+build\bin\Release\dxbc_inspect.exe ^
+  build\pso_replay_results\dxbc_audit\negatives\840D5690ABD30F29_2264_strip0x800_rehash.dxbc ^
+  --out build\pso_replay_results\dxbc_audit\typed_load_matrix_negative_strip0x800.txt
+rem SFI0 gate probe (staged manifest copy, shape 8 only, K6000, Agility 1.608.2):
+tests\run_pso_replay.bat build\bin\Release ^
+  build\pso_replay_results\sfi0_gate_probe\manifest\failed_pso_20261228_180136_426.json ^
+  --shape-id 8 --debug off --vendor 0x10DE --device 0x103A ^
+  --expect-hr 0x80070057 ^
+  --d3d12core "C:\Program Files (x86)\Steam\steamapps\common\Ratchet & Clank - Rift Apart\D3D12\D3D12Core.dll" ^
+  --results-root build\pso_replay_results\sfi0_gate_probe\k6000_debug_off
+tests\run_pso_replay.bat build\bin\Release ^
+  build\pso_replay_results\sfi0_gate_probe\manifest\failed_pso_20261228_180136_426.json ^
+  --shape-id 8 --debug off --vendor 0x10DE --device 0x103A ^
+  --expect-hr 0x00000000 ^
+  --d3d12core "C:\Program Files (x86)\Steam\steamapps\common\Ratchet & Clank - Rift Apart\D3D12\D3D12Core.dll" ^
+  --results-root build\pso_replay_results\sfi0_gate_probe\k6000_debug_off_accept
+tests\run_pso_replay.bat build\bin\Release ^
+  build\pso_replay_results\sfi0_gate_probe\manifest\failed_pso_20261228_180136_426.json ^
+  --shape-id 8 --debug on --vendor 0x10DE --device 0x103A ^
+  --expect-hr 0x00000000 ^
+  --d3d12core "C:\Program Files (x86)\Steam\steamapps\common\Ratchet & Clank - Rift Apart\D3D12\D3D12Core.dll" ^
+  --sdklayers build\pso_replay_results\sdk_layers_1.608.2\d3d12SDKLayers.dll ^
+  --results-root build\pso_replay_results\sfi0_gate_probe\k6000_debug_on
 ```
 
 ## Results
@@ -180,6 +230,11 @@ build\bin\Release\dxbc_inspect.exe ^
 | R&C full sweep iGPU Intel UHD 630 debug off (`--all`, `--expect-hr 0`) | 27/27 compute `S_OK`; 3/3 graphics `E_INVALIDARG`; 0 errors |
 | R&C full sweep iGPU debug on (`--all`, `--expect-hr 0`) | 27/27 compute `S_OK` with 0 messages; 3/3 graphics `E_INVALIDARG` with 8 DS/PS messages each |
 | iGPU default single-shape replay (`--expect-hr 0`) | PASS (shape 8, `S_OK`) |
+| Extended step-2 audit + RDEF cross-check + typed-load matrix | PASS (79 rows, 277/277 bindings matched, 0 format mismatches, 168 loads / 77 stores / 1 UAV atomic) |
+| Extended negative control on stripped-`0x800` blob | FINDINGS (exit 1, `missing-flag`, RDEF matched) |
+| Stripped-SFI0 shape-8 gate probe K6000 debug off (old `E_INVALIDARG` expectation) | PSO `S_OK` (`0x00000000`); only old expectation mismatched |
+| Stripped-SFI0 shape-8 gate probe K6000 debug off (`--expect-hr 0`) | PASS (exit 0, device not removed) |
+| Stripped-SFI0 shape-8 gate probe K6000 debug on (`--expect-hr 0`) | PASS (exit 0, 0 stored debug messages) |
 
 ### Opt-in / transparency
 
@@ -440,6 +495,98 @@ Pso trace: hooks installed (CreateGraphicsPipelineState, CreateComputePipelineSt
   are a hardware-independent DS/PS shader-signature mismatch, not the
   `0x2000` capability gate and not a K6000-only issue.
 
+### Step-1/Step-2 follow-up: typed-load requirement matrix (`dxbc_inspect`)
+
+- `dxbc_inspect` now parses the DXBC `RDEF` chunk (28-byte SM5 header,
+  32-byte resource records, bounds-checked names) and derives the
+  disassembler-style format token from `D3D_RESOURCE_RETURN_TYPE` plus the
+  `D3D_SIF_TEXTURE_COMPONENTS` bits (`((flags >> 2) & 3) + 1` components).
+  Across all 33 blobs, all 277 `Resource Bindings` rows matched RDEF by name
+  and register: **277 matched, 0 format mismatches, 0 unmatched**. This
+  validates the audit's format assumptions instead of trusting the
+  disassembler token alone.
+- DXGI mapping: the RDEF-validated 32-bit formats map directly to
+  `float`->`R32_FLOAT`, `float2`->`R32G32_FLOAT`, `float3`->`R32G32B32_FLOAT`,
+  `float4`->`R32G32B32A32_FLOAT`, `uint`->`R32_UINT`, `uint2`->`R32G32_UINT`,
+  `uint4`->`R32G32B32A32_UINT`. `unorm` resolves to a 1-component UNORM
+  (`R8_UNORM` or `R16_UNORM`); RDEF does not encode component bit width, so
+  the exact width requires the bound UAV view. The single `unorm` case is
+  shape 11 `g_SkinFuzzMaskOutput` (u1).
+- Static instruction totals on compute: 168 typed loads, 77 typed stores,
+  and 1 UAV atomic across 27 blobs. The only UAV atomic is shape 30
+  `imm_atomic_iadd` on structured `spdGlobalAtomic` (u1, RDEF
+  `struct`/`r/w`, stride 24); it is structured-buffer content, not typed-UAV
+  format evidence. (`atomic_or g0` is groupshared, not a UAV.) No typed
+  UAV atomics exist.
+- Per-format matrix (compute shape/UAV rows; `calls` is unique shape calls
+  within that format, so rows with multiple formats per shape are not
+  additive; the 27 non-baseline-load shapes total 649 calls):
+
+  | Format | RDEF / DXGI | Class | Rows | Blobs | Shapes | Calls | Loads | Stores | Atomics | Families |
+  |---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+  | `float` | `R32_FLOAT` | baseline | 2 | 1 | 1 | 1 | 0 | 2 | 0 | voxel-cone-trace |
+  | `float2` | `R32G32_FLOAT` | additional | 1 | 1 | 1 | 1 | 1 | 1 | 0 | skin-fuzz |
+  | `float3` | `R32G32B32_FLOAT` | additional | 2 | 2 | 2 | 2 | 2 | 2 | 0 | skin-fuzz |
+  | `float4` | `R32G32B32A32_FLOAT` | additional | 61 | 17 | 17 | 17 | 146 | 54 | 0 | texture-copy, volumetric-clouds, terrain-clipmap-splat, terrain-paint, terrain-procedural, voxel-cone-trace, spd-downsample |
+  | `struct` | `n/a(structured/raw)` | structured | 1 | 1 | 1 | 1 | 0 | 0 | 1 | spd-downsample |
+  | `uint` | `R32_UINT` | baseline | 3 | 3 | 3 | 3 | 3 | 0 | 0 | vfx-index-pair-sort |
+  | `uint2` | `R32G32_UINT` | additional | 6 | 6 | 6 | 628 | 12 | 12 | 0 | vfx-bitonic-sort, vfx-index-pair-sort |
+  | `uint4` | `R32G32B32A32_UINT` | additional | 2 | 2 | 2 | 2 | 3 | 5 | 0 | bc-compress |
+  | `unorm` | `UNORM1(R8_UNORM or R16_UNORM)` | additional | 1 | 1 | 1 | 1 | 1 | 1 | 0 | skin-fuzz |
+
+- Call-weighted priority is unchanged and even more concentrated once
+  validated: `uint2` covers 628 calls (625 `vfx-bitonic-sort` including the
+  623-call shape 8, plus 3 `vfx-index-pair-sort`), and every non-baseline
+  load-required format also has typed stores (77 stores total). Baseline
+  `float`/`uint` accesses exist alongside the non-baseline ones and do not
+  require `0x800` by themselves.
+- Other SFI0 bits: 19 compute blobs carry only `0x800`; 7 carry `0x808`
+  (shapes 15, 16, 19, 21, 22, 23, 24, all terrain paint/procedural,
+  adding `64UavSlots`); shape 30 carries `0x818` (also
+  `MinimumPrecisionDataTypes`). Every matrix row records its blob's exact
+  SFI0 word, and the audit still reports 27/27 `genuine` with PASS.
+- Caveats for ad-hoc patching: the matrix is static instruction presence,
+  not proof that every load executes at runtime; call counts are PSO-creation
+  attempts, not dispatches; `unorm` bit width is unresolved offline; typed
+  stores/atomics show the same UAVs are written as well as read. A correct
+  shader-level workaround would have to preserve both typed load and store
+  semantics (or rewrite the whole access pattern), not just clear a flag.
+
+### Stripped-SFI0 gate probe (shape 8, K6000, Agility 1.608.2)
+
+- Staged evidence: copied the durable R&C dump into
+  `build\pso_replay_results\sfi0_gate_probe\manifest`, replaced only the
+  shape-8 `shaders/840D5690ABD30F29_2264.dxbc` with the already-built
+  negative-control blob (SFI0 `0x00000000`, checksum valid, same 2264-byte
+  size, FNV-1a64 `0x840D5690ABD30F29` -> `0x350E288E40D4E379`), and updated
+  only that stage's manifest hash/`sfi0_flags`/`sfi0_bits`. The durable
+  manifest and source blobs were not modified.
+- K6000 debug off, `--shape-id 8` (calls=623, retries=622): root signature
+  recreated `S_OK`, `pso_hr=0x00000000`, `GetDeviceRemovedReason()` stayed
+  `S_OK`. Replaying with the original `--expect-hr 0x80070057` failed only
+  because the PSO now succeeded; `--expect-hr 0x00000000` gave PASS, exit 0.
+- K6000 debug on with matching 1.608.2 `d3d12SDKLayers.dll`: `pso_hr=
+  0x00000000`, `[debug] stored messages after replay: 0`,
+  `GetDeviceRemovedReason()` `S_OK`, PASS, exit 0.
+- Interpretation: for shape 8 on Agility 1.608.2, the typed-UAV
+  capability gate is enforced from the SFI0 metadata word (after the DXBC
+  container checksum validates), not by scanning the instruction stream,
+  and the debug layer does not cross-check the missing `0x800` against the
+  two non-baseline `uint2` typed loads. Metadata-only SFI0
+  strip+rehash is therefore sufficient for PSO **creation acceptance** on
+  the K6000 under this runtime.
+- That is not execution correctness: `tests/dxbc_strip.h` and the earlier
+  triangle demo already documented that a stripped blob is accepted and
+  executes the degraded raw-dword load path (first component raw, rest
+  0/0/1). Shape 8's `uint2` bitonic sort reads and writes two-component
+  pairs, so flag stripping alone would corrupt data. `dxbc_inspect` still
+  reports `missing-flag` for the stripped blob by design: its static audit
+  is intentionally stricter than this runtime's metadata-only validation.
+  Any usable ad-hoc patch would need real shader translation/rewrite (for
+  example scalarized R32/raw or structured replacements) in addition to
+  metadata handling, and should be re-probed against newer Agility versions
+  if the goal is maintainability across runtime updates.
+
 ## Notes / next step
 
 - The unmodified dumped compute PSOs are rejected by the Agility 1.608.2
@@ -449,10 +596,19 @@ Pso trace: hooks installed (CreateGraphicsPipelineState, CreateComputePipelineSt
 - Step 2 static audit confirms every one of the 27 compute failures genuinely
   needs `SFI0 0x800` (168 typed loads from non-baseline formats, 27/27
   `genuine`, 0 over-marked), dominated by VFX bitonic sort (625 calls) and
-  terrain paint/procedural shaders. This is real shader content, so the proxy
-  cannot honestly satisfy the K6000's `TypedUAVLoadAdditionalFormats=0` gate for
-  these shaders without capability hardware/runtime actually supports; any
-  shader-level workaround would be a separate diagnostic experiment.
+  terrain paint/procedural shaders. The RDEF-validated matrix adds 77 typed
+  stores and one structured UAV atomic, with `uint2` alone covering 628 calls
+  and `unorm` width still unresolved offline.
+- The stripped-SFI0 gate probe shows the current Agility 1.608.2 runtime
+  validates typed-UAV capability from SFI0 metadata rather than scanning
+  instructions (shape 8 accepted with `S_OK` and 0 debug messages). That makes
+  metadata-only PSO acceptance possible on the K6000, but execution correctness
+  still requires shader rewriting/translation; flag stripping alone is not a
+  shippable fix.
+- This is real shader content, so the proxy cannot honestly satisfy the K6000's
+  `TypedUAVLoadAdditionalFormats=0` gate for these shaders without capability
+  hardware/runtime actually supports; any shader-level workaround would be a
+  separate diagnostic experiment.
 - The graphics failures are a separate inherent DS/PS signature linkage
   mismatch (3 shapes, 6/7 rows mismatched; DS `0x2000` itself is genuine and
   not the failure), tracked separately from the compute capability gate.

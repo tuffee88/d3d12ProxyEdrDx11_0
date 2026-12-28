@@ -29,6 +29,9 @@ rem   --expect-hr <hex>    expected PSO HRESULT (default 0x80070057 E_INVALIDARG
 rem   --luid <hex>         select the DXGI adapter by 64-bit adapter LUID
 rem   --vendor <hex>       select the DXGI adapter by vendor id
 rem   --device <hex>       select the DXGI adapter by device id
+rem   --structured-uav-pair on|off
+rem                        write StructuredUavPair=<value> into the fixture ini
+rem                        (default: unset; proxy default is off)
 rem   --results-root <dir> output root (default <bin-dir>\..\..\pso_replay_results)
 rem
 rem On multi-GPU systems pass --luid or --vendor/--device matching the adapter
@@ -47,6 +50,7 @@ set "RESULTS_ROOT="
 set "D3D12CORE="
 set "SDKLAYERS="
 set "SDK_VERSION="
+set "STRUCTURED_UAV_PAIR="
 set "EXTRA_ARGS="
 
 :parse_args
@@ -117,6 +121,12 @@ if /I "%ARG%"=="--device" (
     shift
     goto :parse_args
 )
+if /I "%ARG%"=="--structured-uav-pair" (
+    set "STRUCTURED_UAV_PAIR=%~2"
+    shift
+    shift
+    goto :parse_args
+)
 if not defined BIN_DIR if exist "%~1\*" (
     set "BIN_DIR=%~1"
     shift
@@ -135,7 +145,7 @@ if not defined BIN_DIR set "BIN_DIR=%SCRIPT_DIR%..\build\bin\Release"
 for %%I in ("%BIN_DIR%") do set "BIN_DIR=%%~fI"
 if not defined MANIFEST (
     echo ERROR: manifest path is required
-    echo usage: run_pso_replay.bat [bin-dir] ^<manifest^> [--d3d12core ^<path^>] [--sdk-version ^<n^>] [--sdklayers ^<path^>] [--debug on^|off] [--shape-id ^<n^>^|--all] [--expect-hr ^<hex^>] [--luid ^<hex^>] [--vendor ^<hex^>] [--device ^<hex^>] [--results-root ^<dir^>]
+    echo usage: run_pso_replay.bat [bin-dir] ^<manifest^> [--d3d12core ^<path^>] [--sdk-version ^<n^>] [--sdklayers ^<path^>] [--debug on^|off] [--shape-id ^<n^>^|--all] [--expect-hr ^<hex^>] [--luid ^<hex^>] [--vendor ^<hex^>] [--device ^<hex^>] [--structured-uav-pair on^|off] [--results-root ^<dir^>]
     exit /b 2
 )
 if not exist "%MANIFEST%" (
@@ -229,6 +239,7 @@ echo FeatureLevel=auto
 echo LogEnabled=1
 echo PsoTrace=0
 echo PsoDump=0
+if defined STRUCTURED_UAV_PAIR echo StructuredUavPair=%STRUCTURED_UAV_PAIR%
 ) > "%FIXTURE_DIR%\d3d12_proxy.ini"
 
 set "D3D12_PROXY_DISABLE_PIX=1"

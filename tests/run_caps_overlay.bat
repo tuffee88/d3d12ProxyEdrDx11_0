@@ -263,6 +263,7 @@ echo OverrideMinPrecision=weird
 echo CapsTrace=maybe
 echo PsoTrace=maybe
 echo PsoDump=maybe
+echo StructuredUavPair=maybe
 ) > "%FIXTURE_ROOT%\mock\invalid\d3d12_proxy.ini"
 call :run_overlay_test "config_warnings" "%FIXTURE_ROOT%\mock\invalid" "config_warnings" "off"
 
@@ -310,6 +311,27 @@ echo PsoDumpDir=blocker.txt\pso_dump
 ) > "%FIXTURE_ROOT%\mock\pso_dump_dir_fail\d3d12_proxy.ini"
 > "%FIXTURE_ROOT%\mock\pso_dump_dir_fail\blocker.txt" echo blocked
 call :run_overlay_test "pso_dump_dir_fail" "%FIXTURE_ROOT%\mock\pso_dump_dir_fail" "pso_dump_dir_fail" "off"
+
+rem mock_structured_uav_pair: opt-in structured UAV pairing only.
+call :stage_mock "structured_uav_pair"
+(
+echo [Proxy]
+echo FeatureLevel=auto
+echo LogEnabled=1
+echo StructuredUavPair=1
+) > "%FIXTURE_ROOT%\mock\structured_uav_pair\d3d12_proxy.ini"
+call :run_overlay_test "structured_uav_pair" "%FIXTURE_ROOT%\mock\structured_uav_pair" "structured_uav_pair" "off"
+
+rem mock_structured_uav_pair_trace: structured UAV pairing coexists with PsoTrace.
+call :stage_mock "structured_uav_pair_trace"
+(
+echo [Proxy]
+echo FeatureLevel=auto
+echo LogEnabled=1
+echo StructuredUavPair=1
+echo PsoTrace=1
+) > "%FIXTURE_ROOT%\mock\structured_uav_pair_trace\d3d12_proxy.ini"
+call :run_overlay_test "structured_uav_pair_trace" "%FIXTURE_ROOT%\mock\structured_uav_pair_trace" "structured_uav_pair_trace" "off"
 
 set "MOCK_RETURN_DEVICE="
 set "MOCK_MAX_FEATURE_LEVEL="

@@ -746,6 +746,26 @@ void ProxyConfigInit(HMODULE hModule)
     }
     caps.psoDumpDir = ResolvePath(g_config.moduleDir, psoDumpDirName);
 
+    /*StructuredUavPair*/
+    wchar_t structuredUavPairBuffer[64] = {};
+    GetPrivateProfileStringW(L"Proxy", L"StructuredUavPair", L"0", structuredUavPairBuffer,
+        _countof(structuredUavPairBuffer), iniPath);
+    std::wstring structuredUavPairValue(structuredUavPairBuffer);
+    TrimWhitespace(structuredUavPairValue);
+    if (!structuredUavPairValue.empty())
+    {
+        bool parsedBool = false;
+        if (ParseBoolText(structuredUavPairValue, &parsedBool))
+        {
+            caps.structuredUavPair = parsedBool;
+        }
+        else
+        {
+            AppendWarning(initWarnings,
+                L"Invalid StructuredUavPair '" + structuredUavPairValue + L"' in d3d12_proxy.ini; using 0");
+        }
+    }
+
     if (caps.psoDump && !caps.psoTrace)
     {
         AppendWarning(initWarnings,
@@ -777,7 +797,7 @@ void ProxyConfigInit(HMODULE hModule)
     const std::wstring minPrecText = MinPrecisionSummary(caps);
     ProxyLog(
         L"INFO",
-        L"Proxy caps config: OverrideFeatureLevel=%s, OverrideTypedUavLoad=%s, OverrideTypedUavLoadFormats=%s (%zu format(s)), OverrideTiledResourcesTier=%s, OverrideMinPrecision=%s, CapsTrace=%d, TiledTrace=%d, PsoTrace=%d, PsoDump=%d, PsoDumpDir=%s",
+        L"Proxy caps config: OverrideFeatureLevel=%s, OverrideTypedUavLoad=%s, OverrideTypedUavLoadFormats=%s (%zu format(s)), OverrideTiledResourcesTier=%s, OverrideMinPrecision=%s, CapsTrace=%d, TiledTrace=%d, PsoTrace=%d, PsoDump=%d, PsoDumpDir=%s, StructuredUavPair=%d",
         overrideFeatureText.c_str(),
         TriStateText(caps.typedUavLoad),
         formatsText.c_str(),
@@ -788,7 +808,8 @@ void ProxyConfigInit(HMODULE hModule)
         caps.tiledTrace ? 1 : 0,
         caps.psoTrace ? 1 : 0,
         caps.psoDump ? 1 : 0,
-        caps.psoDumpDir.c_str());
+        caps.psoDumpDir.c_str(),
+        caps.structuredUavPair ? 1 : 0);
 
     for (const std::wstring& warning : initWarnings)
     {

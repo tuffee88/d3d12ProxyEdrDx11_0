@@ -40,6 +40,7 @@ struct CapsOverrideConfig
     bool psoTrace = false;
     bool psoDump = false;
     std::wstring psoDumpDir;
+    bool structuredUavPair = false;
 
     bool AnyOverride() const
     {

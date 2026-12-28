@@ -413,16 +413,31 @@ HRESULT Proxy_D3D12CreateDevice(
         }
     }
 
-    if (SUCCEEDED(hD) && ppDevice != nullptr && *ppDevice != nullptr && config.caps.psoTrace)
+    if (SUCCEEDED(hD) && ppDevice != nullptr && *ppDevice != nullptr &&
+        (config.caps.psoTrace || config.caps.structuredUavPair))
     {
         const bool psoHooked = ProxyPsoInstallDeviceHook(*ppDevice);
         if (psoHooked)
         {
-            ProxyLog(L"INFO", L"Pso trace: hooks installed (CreateGraphicsPipelineState, CreateComputePipelineState, GetDeviceRemovedReason)");
+            if (config.caps.psoTrace)
+            {
+                ProxyLog(L"INFO", L"Pso trace: hooks installed (CreateGraphicsPipelineState, CreateComputePipelineState, GetDeviceRemovedReason)");
+            }
+            if (config.caps.structuredUavPair)
+            {
+                ProxyLog(L"INFO", L"Structured-UAV pairing: hooks installed (CreateUnorderedAccessView, CreateComputePipelineState)");
+            }
         }
         else
         {
-            ProxyLog(L"WARN", L"Pso trace: could not install all PSO trace hooks (vtable patch failed)");
+            if (config.caps.psoTrace)
+            {
+                ProxyLog(L"WARN", L"Pso trace: could not install all PSO trace hooks (vtable patch failed)");
+            }
+            if (config.caps.structuredUavPair)
+            {
+                ProxyLog(L"WARN", L"Structured-UAV pairing: could not install all hooks (vtable patch failed)");
+            }
         }
     }
 

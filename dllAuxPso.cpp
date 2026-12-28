@@ -1,6 +1,7 @@
 #include "dllAuxPso.h"
 
 #include "dllAuxCfg.h"
+#include "tests/generated/structured_uav_counterparts_generated.h"
 
 #include <dxgi.h>
 #include <stdarg.h>
@@ -17,12 +18,15 @@ namespace
     /*ID3D12Device vtable layout: IUnknown(3) + ID3D12Object(4) + GetNodeCount
      *at slot 7. CreateGraphicsPipelineState/CreateComputePipelineState are
      *slots 10/11, CheckFeatureSupport is slot 13, CreateRootSignature is slot
-     *16, GetDeviceRemovedReason is slot 37, GetAdapterLuid is slot 43. Derived
-     *ID3D12DeviceN interfaces share this prefix on the same object. Everything
-     *else in this file is trace-only.*/
+     *16, CreateUnorderedAccessView is slot 19, GetDeviceRemovedReason is slot
+     *37, GetAdapterLuid is slot 43. Derived ID3D12DeviceN interfaces share this
+     *prefix on the same object. Slots 10/11/16/19/37 are patched only for the
+     *opt-in trace/dump or structured-UAV POC modes; everything else in this
+     *file is trace-only.*/
     const size_t kDeviceCreateGraphicsPipelineStateSlot = 10;
     const size_t kDeviceCreateComputePipelineStateSlot = 11;
     const size_t kDeviceCreateRootSignatureSlot = 16;
+    const size_t kDeviceCreateUnorderedAccessViewSlot = 19;
     const size_t kDeviceGetDeviceRemovedReasonSlot = 37;
     const size_t kDeviceGetAdapterLuidSlot = 43;
 
@@ -53,6 +57,13 @@ namespace
         REFIID riid,
         void** ppvRootSignature);
 
+    typedef void(STDMETHODCALLTYPE* CreateUnorderedAccessViewFn)(
+        void* self,
+        ID3D12Resource* pResource,
+        ID3D12Resource* pCounterResource,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* pDesc,
+        D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor);
+
     typedef HRESULT(STDMETHODCALLTYPE* GetDeviceRemovedReasonFn)(void* self);
 
     struct PatchedSlot
@@ -66,6 +77,12 @@ namespace
     SRWLOCK g_hookLock = SRWLOCK_INIT;
     volatile LONG g_psoCallSequence = 0;
     volatile LONG g_deviceRemovedCallSequence = 0;
+    volatile LONG g_structuredComputeCalls = 0;
+    volatile LONG g_structuredComputeMatches = 0;
+    volatile LONG g_structuredUavBufferViews = 0;
+    volatile LONG g_structuredUavRewrites = 0;
+    volatile LONG g_structuredUavNullDescs = 0;
+    volatile LONG g_structuredUavSkippedMatches = 0;
 
     /*Deduplicated failed-PSO dump state. All fields are guarded by
      *g_dumpLock. Dumping is active only when PsoTrace=1 and PsoDump=1.*/
@@ -240,6 +257,36 @@ namespace
             hash *= 1099511628211ULL;
         }
         return hash;
+    }
+
+    const structured_uav_counterparts::Entry* FindStructuredCounterpart(
+        const D3D12_SHADER_BYTECODE& cs,
+        unsigned long long* outHash)
+    {
+        if (outHash != nullptr)
+        {
+            *outHash = 0;
+        }
+        if (cs.pShaderBytecode == nullptr || cs.BytecodeLength == 0)
+        {
+            return nullptr;
+        }
+
+        const unsigned long long hash =
+            Fnv1a64(static_cast<const BYTE*>(cs.pShaderBytecode), cs.BytecodeLength);
+        if (outHash != nullptr)
+        {
+            *outHash = hash;
+        }
+        for (size_t i = 0; i < structured_uav_counterparts::kEntryCount; ++i)
+        {
+            const structured_uav_counterparts::Entry& entry = structured_uav_counterparts::kEntries[i];
+            if (entry.originalHash == hash && entry.originalSize == cs.BytecodeLength)
+            {
+                return &entry;
+            }
+        }
+        return nullptr;
     }
 
     bool IsSafeFourccByte(BYTE value)
@@ -2124,7 +2171,53 @@ namespace
             return E_FAIL;
         }
 
-        const HRESULT hr = original(self, desc, riid, ppPipelineState);
+        const CapsOverrideConfig& caps = ProxyGetConfig().caps;
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC* effectiveDesc = desc;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC substitutedDesc = {};
+        const structured_uav_counterparts::Entry* structuredMatch = nullptr;
+        unsigned long long originalCsHash = 0;
+
+        if (desc != nullptr && caps.structuredUavPair)
+        {
+            InterlockedIncrement(&g_structuredComputeCalls);
+            structuredMatch = FindStructuredCounterpart(desc->CS, &originalCsHash);
+            if (structuredMatch != nullptr)
+            {
+                substitutedDesc = *desc;
+                substitutedDesc.CS.pShaderBytecode = structuredMatch->replacement;
+                substitutedDesc.CS.BytecodeLength = structuredMatch->replacementSize;
+                effectiveDesc = &substitutedDesc;
+                const LONG matchCount = InterlockedIncrement(&g_structuredComputeMatches);
+                ProxyLog(
+                    L"INFO",
+                    L"[structured_uav_pair] compute PSO substitute n=%ld hash=0x%016llX orig_bytes=%zu repl_bytes=%zu family=%s source=%s",
+                    static_cast<long>(matchCount),
+                    originalCsHash,
+                    desc->CS.BytecodeLength,
+                    structuredMatch->replacementSize,
+                    structuredMatch->name,
+                    structuredMatch->source);
+            }
+        }
+
+        const HRESULT hr = original(self, effectiveDesc, riid, ppPipelineState);
+        if (structuredMatch != nullptr)
+        {
+            void* replacedPso = SUCCEEDED(hr) && ppPipelineState != nullptr ? *ppPipelineState : nullptr;
+            ProxyLog(
+                SUCCEEDED(hr) ? L"INFO" : L"WARN",
+                L"[structured_uav_pair] compute PSO result hash=0x%016llX hr=0x%08lX hr_name=%s pso=%p",
+                originalCsHash,
+                static_cast<unsigned long>(hr),
+                HResultLabel(hr),
+                replacedPso);
+        }
+
+        if (!caps.psoTrace)
+        {
+            return hr;
+        }
+
         const LONG call = static_cast<LONG>(InterlockedIncrement(&g_psoCallSequence));
         void* pso = SUCCEEDED(hr) && ppPipelineState != nullptr ? *ppPipelineState : nullptr;
         const unsigned long hrBits = static_cast<unsigned long>(hr);
@@ -2204,6 +2297,78 @@ namespace
         return hr;
     }
 
+    void STDMETHODCALLTYPE Hook_CreateUnorderedAccessView(
+        void* self,
+        ID3D12Resource* pResource,
+        ID3D12Resource* pCounterResource,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* pDesc,
+        D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
+    {
+        void** vtable = self != nullptr ? *reinterpret_cast<void***>(self) : nullptr;
+        CreateUnorderedAccessViewFn original = vtable != nullptr
+            ? reinterpret_cast<CreateUnorderedAccessViewFn>(
+                FindOriginal(vtable, kDeviceCreateUnorderedAccessViewSlot))
+            : nullptr;
+        if (original == nullptr)
+        {
+            return;
+        }
+
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* effectiveDesc = pDesc;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC rewrittenDesc = {};
+
+        if (ProxyGetConfig().caps.structuredUavPair)
+        {
+            if (pDesc == nullptr)
+            {
+                const LONG count = InterlockedIncrement(&g_structuredUavNullDescs);
+                if (count <= 8)
+                {
+                    ProxyLog(
+                        L"INFO",
+                        L"[structured_uav_pair] CreateUnorderedAccessView pDesc=null n=%ld (forwarded unchanged)",
+                        static_cast<long>(count));
+                }
+            }
+            else if (pDesc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER)
+            {
+                InterlockedIncrement(&g_structuredUavBufferViews);
+                if (pDesc->Format == DXGI_FORMAT_R32G32_UINT &&
+                    pDesc->Buffer.Flags == D3D12_BUFFER_UAV_FLAG_NONE &&
+                    pDesc->Buffer.StructureByteStride == 0)
+                {
+                    rewrittenDesc = *pDesc;
+                    rewrittenDesc.Format = DXGI_FORMAT_UNKNOWN;
+                    rewrittenDesc.Buffer.StructureByteStride = 8;
+                    effectiveDesc = &rewrittenDesc;
+                    const LONG count = InterlockedIncrement(&g_structuredUavRewrites);
+                    ProxyLog(
+                        L"INFO",
+                        L"[structured_uav_pair] CreateUnorderedAccessView rewrite n=%ld resource=%p format=R32G32_UINT->UNKNOWN stride=0->8 first=%u count=%u",
+                        static_cast<long>(count),
+                        pResource,
+                        pDesc->Buffer.FirstElement,
+                        pDesc->Buffer.NumElements);
+                }
+                else if (pDesc->Format == DXGI_FORMAT_R32G32_UINT)
+                {
+                    const LONG count = InterlockedIncrement(&g_structuredUavSkippedMatches);
+                    if (count <= 8)
+                    {
+                        ProxyLog(
+                            L"WARN",
+                            L"[structured_uav_pair] CreateUnorderedAccessView skipped n=%ld format=R32G32_UINT stride=%u flags=0x%X (forwarded unchanged)",
+                            static_cast<long>(count),
+                            pDesc->Buffer.StructureByteStride,
+                            static_cast<unsigned>(pDesc->Buffer.Flags));
+                    }
+                }
+            }
+        }
+
+        original(self, pResource, pCounterResource, effectiveDesc, DestDescriptor);
+    }
+
     HRESULT STDMETHODCALLTYPE Hook_GetDeviceRemovedReason(void* self)
     {
         void** vtable = self != nullptr ? *reinterpret_cast<void***>(self) : nullptr;
@@ -2242,20 +2407,29 @@ bool ProxyPsoInstallDeviceHook(void* device)
         return false;
     }
 
-    const bool gfxOk = PatchSlot(vtable, kDeviceCreateGraphicsPipelineStateSlot,
-        reinterpret_cast<void*>(&Hook_CreateGraphicsPipelineState));
-    const bool computeOk = PatchSlot(vtable, kDeviceCreateComputePipelineStateSlot,
-        reinterpret_cast<void*>(&Hook_CreateComputePipelineState));
-    const bool removedReasonOk = PatchSlot(vtable, kDeviceGetDeviceRemovedReasonSlot,
-        reinterpret_cast<void*>(&Hook_GetDeviceRemovedReason));
-
     const CapsOverrideConfig& caps = ProxyGetConfig().caps;
+    const bool gfxOk = caps.psoTrace
+        ? PatchSlot(vtable, kDeviceCreateGraphicsPipelineStateSlot,
+            reinterpret_cast<void*>(&Hook_CreateGraphicsPipelineState))
+        : true;
+    const bool computeOk = (caps.psoTrace || caps.structuredUavPair)
+        ? PatchSlot(vtable, kDeviceCreateComputePipelineStateSlot,
+            reinterpret_cast<void*>(&Hook_CreateComputePipelineState))
+        : true;
+    const bool removedReasonOk = caps.psoTrace
+        ? PatchSlot(vtable, kDeviceGetDeviceRemovedReasonSlot,
+            reinterpret_cast<void*>(&Hook_GetDeviceRemovedReason))
+        : true;
+    const bool uavOk = caps.structuredUavPair
+        ? PatchSlot(vtable, kDeviceCreateUnorderedAccessViewSlot,
+            reinterpret_cast<void*>(&Hook_CreateUnorderedAccessView))
+        : true;
     const bool rootSigOk = caps.psoDump
         ? PatchSlot(vtable, kDeviceCreateRootSignatureSlot,
             reinterpret_cast<void*>(&Hook_CreateRootSignature))
         : true;
 
-    if (!(gfxOk && computeOk && removedReasonOk && rootSigOk))
+    if (!(gfxOk && computeOk && removedReasonOk && uavOk && rootSigOk))
     {
         return false;
     }
@@ -2275,12 +2449,15 @@ bool ProxyPsoInstallDeviceHook(void* device)
     }
     ProxyLog(
         L"INFO",
-        L"[pso_trace] device=%p adapter_luid=0x%08lX%08lX nodes=%u root_sig_hook=%d",
+        L"[pso_trace] device=%p adapter_luid=0x%08lX%08lX nodes=%u root_sig_hook=%d compute_hook=%d uav_hook=%d structured_uav_pair=%d",
         device,
         static_cast<unsigned long>(adapterLuid.HighPart),
         static_cast<unsigned long>(adapterLuid.LowPart),
         nodeCount,
-        caps.psoDump ? 1 : 0);
+        caps.psoDump ? 1 : 0,
+        (caps.psoTrace || caps.structuredUavPair) ? 1 : 0,
+        caps.structuredUavPair ? 1 : 0,
+        caps.structuredUavPair ? 1 : 0);
 
     if (caps.psoDump)
     {
@@ -2293,6 +2470,19 @@ bool ProxyPsoInstallDeviceHook(void* device)
 
 void ProxyPsoUninstallAll()
 {
+    if (ProxyGetConfig().caps.structuredUavPair)
+    {
+        ProxyLog(
+            L"INFO",
+            L"Structured-UAV pairing summary: compute_calls=%ld compute_matches=%ld uav_buffer_views=%ld uav_rewrites=%ld uav_null_descs=%ld uav_skipped=%ld",
+            static_cast<long>(g_structuredComputeCalls),
+            static_cast<long>(g_structuredComputeMatches),
+            static_cast<long>(g_structuredUavBufferViews),
+            static_cast<long>(g_structuredUavRewrites),
+            static_cast<long>(g_structuredUavNullDescs),
+            static_cast<long>(g_structuredUavSkippedMatches));
+    }
+
     AcquireSRWLockExclusive(&g_hookLock);
     for (const PatchedSlot& entry : g_patchedSlots)
     {

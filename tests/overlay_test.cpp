@@ -57,6 +57,7 @@ namespace
     const size_t kCreateComputePipelineStateSlot = 11;
     const size_t kCheckFeatureSupportSlot = 13;
     const size_t kCreateRootSignatureSlot = 16;
+    const size_t kCreateUnorderedAccessViewSlot = 19;
     const size_t kGetDeviceRemovedReasonSlot = 37;
 
     struct TestContext
@@ -585,6 +586,8 @@ namespace
             L"CreateGraphicsPipelineState vtable slot is not hooked");
         Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kCreateComputePipelineStateSlot),
             L"CreateComputePipelineState vtable slot is not hooked");
+        Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kCreateUnorderedAccessViewSlot),
+            L"CreateUnorderedAccessView vtable slot is not hooked");
         Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kGetDeviceRemovedReasonSlot),
             L"GetDeviceRemovedReason vtable slot is not hooked");
         Check(ctx, !LogContains(ctx, "Caps overlay: CheckFeatureSupport hook installed"),
@@ -824,6 +827,8 @@ namespace
         Check(ctx, LogContains(ctx, "PsoTrace=0"), L"invalid PsoTrace falls back to off");
         Check(ctx, LogContains(ctx, "Invalid PsoDump"), L"warn invalid PsoDump");
         Check(ctx, LogContains(ctx, "PsoDump=0"), L"invalid PsoDump falls back to off");
+        Check(ctx, LogContains(ctx, "Invalid StructuredUavPair"), L"warn invalid StructuredUavPair");
+        Check(ctx, LogContains(ctx, "StructuredUavPair=0"), L"invalid StructuredUavPair falls back to off");
         Check(ctx, LogContains(ctx, "OverrideTypedUavLoadFormats is set but OverrideTypedUavLoad is not 1"),
             L"warn inconsistent formats-without-master");
 
@@ -956,6 +961,8 @@ namespace
             L"CheckFeatureSupport vtable slot not hooked by PsoTrace only");
         Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kCreateRootSignatureSlot),
             L"CreateRootSignature vtable slot not hooked by PsoTrace without PsoDump");
+        Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kCreateUnorderedAccessViewSlot),
+            L"CreateUnorderedAccessView vtable slot not hooked by PsoTrace alone");
         Check(ctx, !DirectoryExists(ctx.proxyDir + L"\\pso_dump"),
             L"PsoTrace without PsoDump creates no pso_dump directory");
         Check(ctx, LogContains(ctx, "PsoDump=0"), L"config summary logs PsoDump=0");
@@ -1307,6 +1314,126 @@ namespace
         Check(ctx, !DirectoryExists(ctx.proxyDir + L"\\pso_dump"),
             L"no dump directory created when PsoDump disabled");
         Check(ctx, !LogContains(ctx, "[pso_trace]"), L"no PSO trace lines when PsoDump disabled");
+        return 0;
+    }
+
+    int TestStructuredUavPair(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"fake device created");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateComputePipelineStateSlot),
+            L"CreateComputePipelineState vtable slot hooked by StructuredUavPair");
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateUnorderedAccessViewSlot),
+            L"CreateUnorderedAccessView vtable slot hooked by StructuredUavPair");
+        Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kCreateGraphicsPipelineStateSlot),
+            L"CreateGraphicsPipelineState not hooked without PsoTrace");
+        Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kCreateRootSignatureSlot),
+            L"CreateRootSignature not hooked without PsoDump");
+        Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kGetDeviceRemovedReasonSlot),
+            L"GetDeviceRemovedReason not hooked without PsoTrace");
+        Check(ctx, LogContains(ctx, "StructuredUavPair=1"), L"config summary logs StructuredUavPair=1");
+        Check(ctx, LogContains(ctx, "Structured-UAV pairing: hooks installed (CreateUnorderedAccessView, CreateComputePipelineState)"),
+            L"structured pairing logs hook installation");
+        Check(ctx, !LogContains(ctx, "[pso_trace] api="), L"structured-only mode emits no PSO trace call lines");
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC typedDesc = {};
+        typedDesc.Format = DXGI_FORMAT_R32G32_UINT;
+        typedDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        typedDesc.Buffer.FirstElement = 16;
+        typedDesc.Buffer.NumElements = 600;
+        typedDesc.Buffer.StructureByteStride = 0;
+        typedDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+        D3D12_CPU_DESCRIPTOR_HANDLE handle = {};
+        handle.ptr = 0x1000;
+
+        device->CreateUnorderedAccessView(nullptr, nullptr, &typedDesc, handle);
+        Check(ctx, LogContains(ctx, "[structured_uav_pair] CreateUnorderedAccessView rewrite n=1"),
+            L"typed R32G32_UINT buffer UAV rewritten");
+        Check(ctx, LogContains(ctx, "format=R32G32_UINT->UNKNOWN stride=0->8 first=16 count=600"),
+            L"rewrite preserves FirstElement/NumElements and sets UNKNOWN stride 8");
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC floatDesc = typedDesc;
+        floatDesc.Format = DXGI_FORMAT_R32_FLOAT;
+        device->CreateUnorderedAccessView(nullptr, nullptr, &floatDesc, handle);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC structuredDesc = typedDesc;
+        structuredDesc.Format = DXGI_FORMAT_UNKNOWN;
+        structuredDesc.Buffer.StructureByteStride = 8;
+        device->CreateUnorderedAccessView(nullptr, nullptr, &structuredDesc, handle);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC rawDesc = typedDesc;
+        rawDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        device->CreateUnorderedAccessView(nullptr, nullptr, &rawDesc, handle);
+        device->CreateUnorderedAccessView(nullptr, nullptr, nullptr, handle);
+        Check(ctx, !LogContains(ctx, "rewrite n=2"),
+            L"non-matching typed/structured/raw views are forwarded unchanged");
+
+        device->CreateUnorderedAccessView(nullptr, nullptr, &typedDesc, handle);
+        Check(ctx, LogContains(ctx, "rewrite n=2"),
+            L"second matching R32G32_UINT buffer UAV is rewritten");
+        Check(ctx, LogContains(ctx, "pDesc=null n=1"),
+            L"null UAV descriptor is counted/logged and forwarded unchanged");
+
+        const std::vector<BYTE> blob = BuildFakeDxbcBlob();
+        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+        computeDesc.CS.pShaderBytecode = blob.data();
+        computeDesc.CS.BytecodeLength = blob.size();
+        ComPtr<ID3D12PipelineState> computePso;
+        HRESULT hr = device->CreateComputePipelineState(&computeDesc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(computePso.GetAddressOf()));
+        CheckHr(ctx, hr, E_NOTIMPL, L"non-whitelisted compute PSO forwarded unchanged");
+        Check(ctx, !LogContains(ctx, "compute PSO substitute"),
+            L"non-whitelisted compute shader hash is not substituted");
+        return 0;
+    }
+
+    int TestStructuredUavPairTrace(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"fake device created");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateGraphicsPipelineStateSlot),
+            L"CreateGraphicsPipelineState hooked by PsoTrace in coexistence mode");
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateComputePipelineStateSlot),
+            L"CreateComputePipelineState hooked in coexistence mode");
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateUnorderedAccessViewSlot),
+            L"CreateUnorderedAccessView hooked in coexistence mode");
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kGetDeviceRemovedReasonSlot),
+            L"GetDeviceRemovedReason hooked by PsoTrace in coexistence mode");
+        Check(ctx, LogContains(ctx, "StructuredUavPair=1"), L"coexistence config logs StructuredUavPair=1");
+        Check(ctx, LogContains(ctx, "Pso trace: hooks installed"), L"coexistence logs Pso trace hooks");
+        Check(ctx, LogContains(ctx, "Structured-UAV pairing: hooks installed"), L"coexistence logs structured hooks");
+        Check(ctx, LogContains(ctx, "[pso_trace] device="), L"coexistence emits PSO trace device line");
+        Check(ctx, LogContains(ctx, "uav_hook=1 structured_uav_pair=1"),
+            L"PSO trace device line reports structured hook state");
+
+        const std::vector<BYTE> blob = BuildFakeDxbcBlob();
+        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+        computeDesc.CS.pShaderBytecode = blob.data();
+        computeDesc.CS.BytecodeLength = blob.size();
+        ComPtr<ID3D12PipelineState> computePso;
+        HRESULT hr = device->CreateComputePipelineState(&computeDesc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(computePso.GetAddressOf()));
+        CheckHr(ctx, hr, E_NOTIMPL, L"non-whitelisted compute PSO still forwarded unchanged");
+        Check(ctx, LogContains(ctx, "[pso_trace] api=CreateComputePipelineState"),
+            L"PsoTrace still logs compute PSO calls in coexistence mode");
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC typedDesc = {};
+        typedDesc.Format = DXGI_FORMAT_R32G32_UINT;
+        typedDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        typedDesc.Buffer.FirstElement = 0;
+        typedDesc.Buffer.NumElements = 32;
+        typedDesc.Buffer.StructureByteStride = 0;
+        typedDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+        D3D12_CPU_DESCRIPTOR_HANDLE handle = {};
+        device->CreateUnorderedAccessView(nullptr, nullptr, &typedDesc, handle);
+        Check(ctx, LogContains(ctx, "[structured_uav_pair] CreateUnorderedAccessView rewrite n=1"),
+            L"structured UAV rewrite still active in coexistence mode");
         return 0;
     }
 
@@ -2736,6 +2863,8 @@ int wmain(int argc, wchar_t** argv)
     else if (ctx.testName == L"pso_dump") result = TestPsoDump(ctx, api);
     else if (ctx.testName == L"pso_dump_dir_fail") result = TestPsoDumpDirFail(ctx, api);
     else if (ctx.testName == L"pso_dump_disabled") result = TestPsoDumpDisabled(ctx, api);
+    else if (ctx.testName == L"structured_uav_pair") result = TestStructuredUavPair(ctx, api);
+    else if (ctx.testName == L"structured_uav_pair_trace") result = TestStructuredUavPairTrace(ctx, api);
     else if (ctx.testName == L"real_transparent") result = TestRealTransparent(ctx, api);
     else if (ctx.testName == L"real_com" || ctx.testName == L"real_getdevice") result = TestRealCom(ctx, api);
     else if (ctx.testName == L"real_command_list") result = TestRealCommandList(ctx, api);

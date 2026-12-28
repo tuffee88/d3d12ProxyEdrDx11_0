@@ -82,6 +82,22 @@ offline DXBC audit tool (`tests/dxbc_inspect.cpp`, `tests/mini_json.h`,
       profile, and default single-shape replay (still selects `shape_id=8`,
       `calls=623`/`retries=622`, `E_INVALIDARG`); outputs kept under
       `step2_mock_*`, `step2_real_pso_dump_*`, `step2_single_default\`.
+    - `igpu_all_shapes\replay_output.txt`, `igpu_all_shapes_console.txt` -
+      full 30-shape replay sweep on the Intel UHD Graphics 630 iGPU
+      (`vendor=0x8086 device=0x3E98 luid=0x00000000000131B5`) with the game
+      Agility 1.608.2 core, debug off, `--expect-hr 0x00000000`: 27/27 compute
+      shapes `S_OK`, 3/3 graphics shapes `E_INVALIDARG`, summary
+      `shapes=30 matched=27 mismatched=3 errors=0` (exit 1 only because one
+      expected HR was applied to all shapes).
+    - `igpu_all_shapes_debug_on\replay_output.txt`,
+      `igpu_all_shapes_debug_on_console.txt` - same iGPU sweep with matching
+      1.608.2 debug layers: compute 27/27 `S_OK` with 0 stored messages each;
+      graphics 3/3 `E_INVALIDARG` with 8 stored messages each (6x id 660,
+      1x id 662, 1x id 664, all server-side DS->PS linkage).
+    - `igpu_single_shape8\replay_output.txt`,
+      `igpu_single_shape8_console.txt` - default single-shape replay on the
+      iGPU still selects `shape_id=8` (`calls=623`/`retries=622`) and returns
+      `S_OK` with `--expect-hr 0x00000000` (PASS).
 
 Commands:
 
@@ -120,6 +136,18 @@ tests\run_pso_replay.bat build\bin\Release ^
   --d3d12core "C:\Program Files (x86)\Steam\steamapps\common\Ratchet & Clank - Rift Apart\D3D12\D3D12Core.dll" ^
   --sdklayers build\pso_replay_results\sdk_layers_1.608.2\d3d12SDKLayers.dll ^
   --results-root build\pso_replay_results\all_shapes_debug_on
+rem iGPU (Intel UHD 630) same-manifest sweep, debug off/on:
+tests\run_pso_replay.bat build\bin\Release ^
+  build\rnc_ab_full\failed_pso_20261228_180136_426.json ^
+  --all --debug off --vendor 0x8086 --device 0x3E98 --expect-hr 0x00000000 ^
+  --d3d12core "C:\Program Files (x86)\Steam\steamapps\common\Ratchet & Clank - Rift Apart\D3D12\D3D12Core.dll" ^
+  --results-root build\pso_replay_results\igpu_all_shapes
+tests\run_pso_replay.bat build\bin\Release ^
+  build\rnc_ab_full\failed_pso_20261228_180136_426.json ^
+  --all --debug on --vendor 0x8086 --device 0x3E98 --expect-hr 0x00000000 ^
+  --d3d12core "C:\Program Files (x86)\Steam\steamapps\common\Ratchet & Clank - Rift Apart\D3D12\D3D12Core.dll" ^
+  --sdklayers build\pso_replay_results\sdk_layers_1.608.2\d3d12SDKLayers.dll ^
+  --results-root build\pso_replay_results\igpu_all_shapes_debug_on
 rem Step-2 static audit of every unique blob in the durable manifest:
 build\bin\Release\dxbc_inspect.exe ^
   --manifest build\rnc_ab_full\failed_pso_20261228_180136_426.json ^
@@ -149,6 +177,9 @@ build\bin\Release\dxbc_inspect.exe ^
 | Step-2 `dxbc_inspect` audit of durable R&C manifest | PASS (33/33 blobs, 27/27 compute genuine, 0 over-marked/missing, 3/3 DS/PS linkage mismatches) |
 | Step-2 negative control (strip `0x800`, rehash, reuse blob) | FINDINGS (exit 1, `missing-flag`, checksum valid) |
 | Post-`mini_json.h` regression, mock, real `pso_dump`, default replay | PASS (10/10, 11/11, 2/2, shape 8 `E_INVALIDARG`) |
+| R&C full sweep iGPU Intel UHD 630 debug off (`--all`, `--expect-hr 0`) | 27/27 compute `S_OK`; 3/3 graphics `E_INVALIDARG`; 0 errors |
+| R&C full sweep iGPU debug on (`--all`, `--expect-hr 0`) | 27/27 compute `S_OK` with 0 messages; 3/3 graphics `E_INVALIDARG` with 8 DS/PS messages each |
+| iGPU default single-shape replay (`--expect-hr 0`) | PASS (shape 8, `S_OK`) |
 
 ### Opt-in / transparency
 
@@ -379,6 +410,36 @@ Pso trace: hooks installed (CreateGraphicsPipelineState, CreateComputePipelineSt
   still selects `shape_id=8` (`calls=623`, `retries=622`) and matches
   `E_INVALIDARG` on K6000 with Agility 1.608.2; all PASS.
 
+### iGPU replay confirmation (same manifest, Intel UHD 630)
+
+- The same durable R&C manifest was replayed on the Intel UHD Graphics 630
+  iGPU (`vendor=0x8086 device=0x3E98 luid=0x00000000000131B5`) using the game
+  Agility 1.608.2 `D3D12Core.dll`, explicit adapter filter, debug off and on.
+  All 30 root signatures recreated `S_OK` and `GetDeviceRemovedReason` stayed
+  `S_OK` after every shape.
+- Debug off, `--expect-hr 0x00000000`: all 27 compute shapes (shape 4..30)
+  returned `S_OK` (0x00000000); all 3 graphics shapes (shape 1..3) returned
+  `E_INVALIDARG` (0x80070057). Internal summary:
+  `replay-summary: shapes=30 matched=27 mismatched=3 errors=0`. The script
+  exits 1 only because `--all` applies the single `--expect-hr` to every
+  shape and the 3 graphics shapes did not match the compute success expectation;
+  there were 0 harness errors.
+- Debug on (matching 1.608.2 `d3d12SDKLayers.dll`): every one of the 27 compute
+  shapes returned `S_OK` with 0 stored debug messages (the K6000 typed-UAV
+  id 622 message is absent because the iGPU supports the capability); each of
+  the 3 graphics shapes returned `E_INVALIDARG` with the identical 8 stored
+  server-side DS->PS linkage messages (6x id 660, 1x id 662, 1x id 664) seen
+  on the K6000.
+- Default single-shape replay on the iGPU (no `--shape-id`/`--all`, debug off)
+  still selected `shape_id=8` (`calls=623`, `retries=622`) and returned `S_OK`
+  with `--expect-hr 0x00000000` (PASS).
+- Interpretation: the 27 compute PSO failures are specific to the K6000's
+  missing typed-UAV capability and disappear unchanged on a capable adapter,
+  confirming the real-content `SFI0 0x800` audit. The 3 graphics failures
+  reproduce identically on a different vendor/architecture, confirming they
+  are a hardware-independent DS/PS shader-signature mismatch, not the
+  `0x2000` capability gate and not a K6000-only issue.
+
 ## Notes / next step
 
 - The unmodified dumped compute PSOs are rejected by the Agility 1.608.2
@@ -395,5 +456,12 @@ Pso trace: hooks installed (CreateGraphicsPipelineState, CreateComputePipelineSt
 - The graphics failures are a separate inherent DS/PS signature linkage
   mismatch (3 shapes, 6/7 rows mismatched; DS `0x2000` itself is genuine and
   not the failure), tracked separately from the compute capability gate.
+  They reproduce with the same 8 linkage messages on the iGPU, so they are
+  hardware-independent and likely an app-side shader permutation/fallback path.
+- The iGPU replay confirms the split directly: 27/27 compute PSOs succeed on
+  the Intel UHD 630 with zero debug messages; only the 3 DS/PS graphics shapes
+  still fail. Remaining compute work on K6000 would require typed-UAV-capable
+  hardware or a separate shader-rewriting experiment; graphics work would need
+  to determine whether the game tolerates the 3 failed shapes via fallback.
 - No game files, game registry, or game-side behavior were modified; the
   earlier dummy-tile POC and default proxy behavior remain unchanged.

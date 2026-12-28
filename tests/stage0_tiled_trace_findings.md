@@ -136,27 +136,169 @@ This segment only covers early initialization/startup. A longer run reaching
 gameplay is still needed to observe NULL-tile reads/writes, tile remapping, or
 other Tier 2 behavior.
 
-## What to look for in a DeathLoop trace
+## Second-loading-screen crash on K6000 is a GPU TDR
 
-- `CreateReservedResource*` resources and their `desc`/`flags`, followed by
-  `initial_tiles=UNMAPPED`: confirms tiled resources are used before any
-  mapping.
-- `UpdateTileMappings` with `null_ranges > 0` / `null_tiles > 0` or
-  `flag=...NULL...`: direct evidence of NULL tile usage; correlate the resource
-  pointer/descriptor with later shader reads and the observed TDR.
-- `GetResourceTiling` `packed_mips`/`packed_tiles` and tile shapes: shows
-  whether the title relies on Tier 2 non-packed mip behavior.
-- `CopyTileMappings` / `CopyTiles` lines: tile-remapping/copy patterns not
-  exercised by the synthetic probe cases.
-- `[caps_trace] CheckFeatureSupport(D3D12_OPTIONS ...)` tiled tier and
-  feature-level lines: confirms the advertised overlay plus what else the game
-  queries before/after the failure.
+Continuing DeathLoop past the first startup segment on the K6000 (`TiledTrace=1`,
+`OverrideFeatureLevel=12_0`, `OverrideTiledResourcesTier=2`) produced a second
+loading-screen crash about 42 s into the run (`12:48:07`–`12:48:57`, 97,242
+lines, 0 WARN/ERROR). Evidence:
+`build/stage0_deathloop_second_loading_loaded.log` (and matching `.ini`,
+`_CrashReport.txt`, `_events.txt`, `_crash.png`, `_Minidump.dmp`).
 
-## Next step (future, not Stage 0)
+The trace segment contains:
 
-Run DeathLoop (or another Void Engine title) through the fixture above and stop
-if further Tier 2 usage appears: status/clamp PSO rejection, Min/Max reliance,
-non-packed mip assumptions, or NULL writes. If the trace confirms only the
-narrow read-only NULL case, Stage 1's dummy-tile remap shim can be scoped; per
-the existing `tiled_t2_null` finding, a read-only zero-tile shim must not be
-assumed to satisfy NULL writes.
+- 1,813 `CreateReservedResource` / `GetResourceTiling` / `UpdateTileMappings`
+  triples, formats 71/72/80/84/98/99 (BC1/BC4/BC5/BC7 families), 256x256 through
+  4096x4096, 7–11 mips, all `layout=2`, `initial_tiles=UNMAPPED`.
+- 1,751 mappings of 1 tile; 56 calls of 2 tiles, 4 of 3, 1 of 6, 1 of 11 —
+  1,892 tiles total into 3x64 MB heaps with valid tile offsets.
+- Every mapping uses `flag=0x0(NONE)`; there are **no explicit NULL ranges**, no
+  SKIP/REUSE, no `CopyTileMappings`/`CopyTiles`, and every resource is mapped
+  only once. Only the packed-tail tile is mapped; high-resolution mip tiles stay
+  `UNMAPPED`.
+
+The crash is a **GPU timeout (TDR)**, not a proxy-hook fault:
+
+- `build/stage0_deathloop_second_loading_CrashReport.txt`: access violation in
+  `DEATHLOOP` at `D3D12Core.dll+0xb575e`, GPU `Quadro K6000`, driver `47514`,
+  `GPU device removed error code : 0x887A0006`.
+- `build/stage0_deathloop_second_loading_events.txt`: Display 4101 at
+  `12:49:03` (`nvlddmkm` stopped responding and recovered), WER `D3DDRED2`
+  (`VEN_10DE`, driver `30.0.14.7514`, `P3=0x887A0006`, `P5=Deathloop.exe`), and
+  `LiveKernelEvent` `P1=141` with a `WATCHDOG` dump.
+- The proxy log has no WARN/ERROR and stalls at the crash; the access-violation
+  stack is inside `D3D12Core.dll`, not the proxy.
+
+A reproduction with `TiledTrace=1` at `13:09:03` produced the identical
+1,813-resource trace and TDR at `13:09:49`; the process stayed alive after the
+log stalled. Evidence: `build/stage0_deathloop_repro_tiled_trace.log` and
+`build/stage0_deathloop_repro_events.txt`.
+
+## Controls: tracing is not the trigger; the Tier 2 hoist is
+
+- **Control 1 — `TiledTrace=0`, same capability overrides.** Run `13:10:35`,
+  log only 105 lines, 0 tiled traces, still TDR at `13:11:25` (`Display 4101`,
+  `D3DDRED2`, `LiveKernelEvent 141`), same crash folder `20261228_131125`, same
+  `D3D12Core.dll+0xb575e` / `0x887A0006` crash report. Tracing is therefore not
+  the trigger. Evidence:
+  `build/stage0_deathloop_control_no_trace.{ini,log,_CrashReport.txt,_events.txt}`.
+- **Control 2 — no `OverrideTiledResourcesTier` (keep
+  `OverrideFeatureLevel=12_0`).** Run `13:11:46`, native `tiled_tier=1`, proxy
+  created an FL 11_0 device, log had only 4 tiled lines (2 queues), no reserved
+  resources, no Display/TDR events. The game instead hung with empty crash
+  folder `20261228_131207` and WER Application Hang 1002 at `13:13:46`.
+  Evidence:
+  `build/stage0_deathloop_control_tier_native.{ini,log,_events.txt}`.
+
+So the K6000 TDR follows from hoisting the Tier 2 label and running the
+resulting tiled workload; removing the hoist avoids the TDR but leaves the game
+hung on native Tier 1.
+
+## Intel UHD 630 native Tier 3 gameplay trace
+
+To capture what real Tier 2+ usage looks like, DeathLoop was run on the Intel
+UHD 630 with no capability overrides. GPU preference for both DeathLoop paths
+was temporarily set to `GpuPreference=1;` (original values backed up in
+`build/stage0_intel_gpu_prefs_backup.txt`), and the INI was:
+
+```ini
+[Proxy]
+FeatureLevel=auto
+LogEnabled=1
+LogFile=d3d12_proxy.log
+TiledTrace=1
+PixAttach=0
+```
+
+Evidence: `build/stage0_deathloop_intel.ini`,
+`build/stage0_intel_gameplay.log` (42.04 MB, 235,994 lines,
+`13:14:11.434`–`13:26:46.420`, 0 WARN/ERROR), `build/stage0_intel_gameplay.ini`,
+`build/stage0_intel_gameplay_events.txt`, earlier main-menu/options logs
+`build/stage0_intel_mainmenu.log` / `build/stage0_intel_menu_options.log`, and
+screenshots `build/stage0_intel_t121s.png`,
+`build/stage0_intel_after_click.png`, `build/stage0_intel_gameplay_t30s.png`
+through `build/stage0_intel_gameplay_t121s.png`, and
+`build/stage0_intel_gameplay2_t30s.png`.
+
+Native caps confirmed `tiled_tier=3`, `typed_uav_additional=1`,
+`min_precision=2`, with no overrides applied. The run reached the main-menu
+artwork, entered gameplay via a mouse click on the menu option, and ran in
+gameplay until process exit at `13:26:46`. No Display 4101/TDR, `D3DDRED2`,
+`LiveKernelEvent`, Application Hang, or new crash folder was observed. Gameplay
+was very slow on the iGPU and had visible rendering errors, as expected on this
+host, but the trace is valid for API-usage purposes.
+
+Trace totals:
+
+- 4,079 `CreateReservedResource` (formats 71/72/80/84/98/99 plus 4 format-0
+  resources), 5,682 `GetResourceTiling`, 6,015 `UpdateTileMappings`, 910
+  `CreateHeap`, 97 `CreateCommandList`, 2 `CreateCommandQueue`.
+- 4,044 distinct resources appear in `UpdateTileMappings`. 5,287 calls are
+  NONE-only and map 18,701 tiles; 728 calls are NULL-only and unmap 1,169 ranges
+  / 3,925 tiles; 0 calls mix NONE and NULL; 0 SKIP; 0 REUSE.
+- All 728 NULL calls pass `heap=0x0` (`NULL` heap pointer) and are submitted on
+  the single queue `0x0000022DCFFBA320`.
+- 910 heaps were created; 889 are referenced by mappings. Sizes: 278x64 KB,
+  263x128 KB, 226x256 KB, 54x1 MB, 43x16 MB (`flags=0xC0`), 41x512 KB, 5x64 MB
+  (`flags=0x44`), all `heap_type=1`. No mapping offset exceeded its heap's tile
+  capacity; maximum nonzero offset was 1023 in a 64 MB heap.
+- 0 `CopyTileMappings` and 0 `CopyTiles` calls.
+
+What the real title actually does:
+
+- **NULL unmaps are routine, and resources are remapped afterwards.** 676
+  resources receive NULL ranges; every one of them was first mapped with NONE
+  mappings (no resource starts out with a NULL mapping call). 187 NULL calls
+  occur at `13:22:38` on entering gameplay, and 541 occur at `13:26:41` during
+  shutdown. 56 resources are mapped again after an earlier NULL unmap wave:
+  typically mapped during startup, unmapped at `13:22:38`, remapped during
+  gameplay around `13:23:48`–`13:23:50`, then unmapped again at shutdown
+  `13:26:41`; the other 4 are remapped once at `13:22:40`, immediately after
+  entering gameplay, with no later shutdown unmap in this log.
+- **Non-packed / multi-tile mip mappings are used in gameplay.** Unlike the
+  K6000 startup trace (one packed-tail tile per resource), the Intel gameplay
+  trace maps multi-tile ranges: 4-tile NONE mappings x321 calls, 8-tile x47,
+  16-tile x76, 256-tile x39, plus 189- and 225-tile calls, and multi-region
+  calls (`regions=2` / `3`, e.g. 5 tiles over two regions). 22,626 tiles are
+  mapped across the 4,044 resources (header aggregate; per-range detail lines
+  log only the first 16 ranges, which accounts for 22,555 tiles in the detail
+  sum).
+- **Caveat in the Stage 0 detail log:** when `UseBox=0` the title leaves
+  `Width`/`Height`/`Depth` in `D3D12_TILE_REGION_SIZE` uninitialized, so the
+  `region_size[...]` box dimensions can be garbage. `NumTiles` is authoritative
+  and all aggregate counts (`null_tiles`, `none_tiles`, etc.) are computed from
+  the real range counts. All NULL calls had at most 3 ranges, so none of the
+  NULL detail lines were truncated by the 16-range cap.
+- No status/clamp PSO, Min/Max, or NULL-write evidence is visible in the API
+  trace itself; those rely on the existing synthetic K6000 probe results in
+  `tests/caps_probe_tiled_findings.md`.
+
+## Stage 1 decision and remaining K6000 limitations
+
+**Decision: do not build Stage 1 tiled-resource emulation now.** The real Tier 3
+trace rules out the narrow read-only NULL-tile shim contemplated earlier:
+DeathLoop explicitly unmaps hundreds of resources, remaps some after unmapping,
+and maps non-packed multi-tile mip ranges during gameplay. Combined with the
+existing K6000 probe results (NULL reads TDR, status/clamp PSOs rejected with
+debug ids 93/322, Min/Max accepted but silently wrong, non-packed mip packing
+contradicts Tier 2), a usable Stage 1 would require broad shader/descriptor-level
+tiled-resource emulation with dummy-tile and status semantics, not a small
+mapping rewrite. That cost is out of proportion for this proxy's current scope
+and risks the default behavior this project must preserve.
+
+Remaining K6000 limitations:
+
+- Native `TiledResourcesTier=1`. Hoisting `OverrideTiledResourcesTier=2` is a
+  label-only overlay; DeathLoop's Tier 2 workload on that overlay produces a GPU
+  TDR at the second loading screen.
+- With the hoist removed, DeathLoop stays on native Tier 1 and hangs instead of
+  reaching gameplay.
+- Stage 0 `TiledTrace` remains opt-in, trace-only, and unchanged in default
+  behavior; it cannot prevent the TDR or emulate NULL/remapped tiles.
+- `CopyTileMappings`/`CopyTiles` remain implemented-but-unexercised by Stage 0
+  smoke tests (DeathLoop called neither in the K6000 or Intel traces).
+
+Running on hardware with native Tier 2+ (or the Intel UHD 630's native Tier 3,
+accepting slow iGPU performance and rendering errors) is the working path today.
+After capturing the evidence, the K6000 INI and the two registry GPU preferences
+(`GpuPreference=2;`) were restored.

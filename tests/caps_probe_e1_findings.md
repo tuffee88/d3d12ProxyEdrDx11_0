@@ -91,8 +91,11 @@ packed/alpha formats are skipped for lacking buffer support.
   requirement (Tier 2 = 64 UAV slots) is already met. A label-only `OverrideFeatureLevel`
   to 11_1 is consistent with E1.
 - **11_0/11_1 → 12_0** reds on this card: `TypedUAVLoadAdditionalFormats` false and
-  `TiledResourcesTier` 1 (12_0 needs 2; functional Tier-2 probe still deferred).
-  `MinPrecisionSupport` is an optimisation flag (promotion to fp32 is legal and works).
+  `TiledResourcesTier` 1 (12_0 needs 2; the follow-up functional Tier-1/Tier-2
+  probe is now implemented as the opt-in `tiled_*` cases — see
+  `tests/caps_probe_tiled_findings.md`, which confirms Tier-2 behavior is not
+  functional on K6000). `MinPrecisionSupport` is an optimisation flag (promotion
+  to fp32 is legal and works).
 - **Blindly overriding `TypedUAVLoadAdditionalFormats`/formats to true is dangerous on this
   hardware.** The K6000 driver rejects PSOs for the multi-component non-baseline formats
   and silently mis-loads the scalar sub-32-bit formats. A game that believes the hoisted
@@ -103,5 +106,15 @@ packed/alpha formats are skipped for lacking buffer support.
 - **Caps that are already true/working** and need no spoofing for the tested paths:
   ResourceBindingTier 2 / 64 UAV slots (8, 9, 64 correct; 65 and unbounded rejected as
   required at Tier 2), WaveOps/Int64 shader ops, typed stores, baseline typed loads.
-- **Tier-2 Tiled Resources** is the other 12_0 red; its functional probe is deferred to
-  P2, so E2 should not assume anything beyond the reported Tier 1.
+- **Tier-2 Tiled Resources** is the other 12_0 red. Its functional probe was
+  initially deferred to P2 and is now implemented as the opt-in
+  `--tiled-functional` matrix (`tests/caps_probe_tiled_design.md` /
+  `tests/caps_probe_tiled_findings.md`): Tier 1 mapped-tile content works on
+  K6000, but every Tier 2 delta tested fails (mip packing, NULL reads TDR,
+  LOD-clamp/status PSO rejection, min/max silently wrong, array status PSO
+  rejection). E2 should not assume anything beyond the reported Tier 1, and an
+  `OverrideTiledResourcesTier=2` overlay contradicts the functional behavior.
+  The probe matrix is targeted, not a full tiled-resources conformance suite;
+  the implicit FL 12_0 rows max forced sample count for UAV-only rendering and
+  target-independent rasterization were not individually probed in E1 and
+  remain unprobed here.

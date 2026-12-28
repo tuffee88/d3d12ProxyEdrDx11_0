@@ -49,7 +49,14 @@ results under `build/caps_results/` (see "Crash resilience").
 | `unbounded_uav_range` | Tier 3 -> `OK_CORRECT`; Tier <= 2 -> rejection expected |
 | `minprec_min16_shader` | always `OK_CORRECT` (min precision may be promoted to fp32) |
 | `requires_flag_check` | multi-component typed-load fxc blobs carry `D3D_SHADER_REQUIRES_TYPED_UAV_LOAD_ADDITIONAL_FORMATS`; scalar `f1/u1/i1` (baseline R32_* only) are expected clear, recorded for reference |
-| `tiled_tier_check` | report-only; functional Tier-2 probe deferred |
+| `tiled_tier_check` | report-only (unchanged); functional probes are the opt-in `tiled_*` cases below |
+| `tiled_t1_baseline` | opt-in Tier 1 baseline: reserved 256x256 R8G8B8A8 mapped tiles initialized and sampled -> `OK_CORRECT`; skip if TiledResourcesTier < 1 |
+| `tiled_t2_nonpacked_mip` | opt-in Tier 2: 384x384x3 mips, mip 1 (192x192 >= standard tile) must be non-packed and mip 0/mip 1 reads correct; on Tier 1 hardware verdict is observational; on Tier 2+ `OK_INCORRECT` -> `CONTRADICTS_REPORT` |
+| `tiled_t2_null` | opt-in Tier 2: 2x2-tile reserved texture, 3 mapped + 1 NULL; mapped quadrants read back content, NULL reads zero, mapped writes persist, NULL writes discarded; device removal -> `TDR` |
+| `tiled_t2_clamp_status` | opt-in Tier 2: LOD-clamp graphics PS + status compute PS; clamped samples and mapped/NULL `CheckAccessFullyMapped` must be correct; PSO rejection recorded (`REJECT_PSO`) |
+| `tiled_t2_minmax` | opt-in Tier 2 / FL 12_0: plain PS with linear control + Min/Max static samplers; linear = (96,96,128)/255, min = (0,0,128)/255, max = (192,192,128)/255; accepted-but-wrong -> `OK_INCORRECT` |
+| `tiled_t2_formats_arrays` | opt-in Tier 2: 3 representative formats (R8G8B8A8_UNORM, R16G16B16A16_FLOAT, R32G32B32A32_FLOAT) corner/center samples, 2-slice mapped array content, and array status shader; setup vs status rejections separated |
+| `tiled_*` functional matrix | opt-in (default schedule unchanged) via `--tiled-functional`; see `tests/caps_probe_tiled_design.md` and `tests/caps_probe_tiled_findings.md` |
 | `sfi0_strip` | opt-in SFI0 container-patch experiment (probe-only); see `tests/caps_probe_sfi0_design.md` and `tests/caps_probe_sfi0_findings.md` |
 | `hoist_patch` | opt-in R32 hoist-patch POC: original vector PSO/view vs scalar-R32 lowered shader + R32 view remap; `after=OK_CORRECT` expected; scalar R32 identity controls; see `tests/caps_probe_hoist_design.md` and `tests/caps_probe_hoist_findings.md` |
 | `hoist_patch_fl12` | opt-in FL 12_0 mandatory sub-32-bit hoist POC (12 `R16*`/`R8*` formats): raw `R32_UINT` view remap + in-shader unpack/decode; `after=OK_CORRECT` expected; see `tests/caps_probe_hoist_fl12_design.md` and `tests/caps_probe_hoist_fl12_findings.md` |
@@ -69,6 +76,8 @@ results under `build/caps_results/` (see "Crash resilience").
 - `tests/caps_probe_hoist_findings.md` - R32 hoist-patch POC findings.
 - `tests/caps_probe_hoist_fl12_design.md` - FL 12_0 mandatory sub-32-bit hoist POC design (`--hoist-patch-fl12`).
 - `tests/caps_probe_hoist_fl12_findings.md` - FL 12_0 mandatory sub-32-bit hoist POC findings.
+- `tests/caps_probe_tiled_design.md` - functional Tiled Resources Tier 1 / Tier 2 probe design (`--tiled-functional`).
+- `tests/caps_probe_tiled_findings.md` - functional Tiled Resources Tier 1 / Tier 2 findings (K6000, Intel control, E2 overlay).
 - `tests/triangle_demo_design.md`, `tests/triangle_demo_findings.md` - standalone canonical VS/PS triangle demo (modes original / SFI0 strip+rehash / hoisted scalar R32) that visualizes the three findings; not part of the probe matrix.
 - `tests/triangle_demo.cpp`, `tests/dxbc_strip.h`, `tests/shaders/triangle.hlsl`, `tests/run_triangle_demo.bat` - triangle demo sources and headless evidence driver.
 
@@ -90,6 +99,13 @@ results under `build/caps_results/` (see "Crash resilience").
   `WaveReadLaneAt(lane * 3 + 1, 31 - lane)`.
 - `sm60_int64_dispatch`: unsigned 64-bit mul/add/shift, low/high uints written out.
 - `minprec_min16_shader`: fxc `cs_5_0` with `min16float`, `a = tid*0.5+1`, outputs `a*a`.
+- Tiled functional cases use reserved `64KB_UNDEFINED_SWIZZLE` textures, 64 KiB
+  tile pools mapped by `UpdateTileMappings`, copy-footprint uploads, and small
+  compute/graphics readback passes. Plain shaders (no Tiled Resources shader
+  ops) cover Tier 1 baseline and mapped-content checks; status/clamp-capable
+  shaders are isolated to Tier 2 status sub-tests so PSO rejection is observable
+  without masking plain content behavior. The NULL-tile read on K6000 triggers a
+  real TDR (recorded as `TDR`); see `tests/caps_probe_tiled_findings.md`.
 
 ## Crash resilience
 
@@ -119,5 +135,6 @@ tests\run_caps_probe.bat build\bin\Release --list-adapters
 tests\run_caps_probe.bat build\bin\Release --adapter auto
 tests\run_caps_probe.bat build\bin\Release --adapter Intel --verify
 tests\run_caps_probe.bat build\bin\Release --all-formats
+tests\run_caps_probe.bat build\bin\Release --tiled-functional
 tests\run_caps_probe.bat build\bin\Release --retry-crashed --verify
 ```

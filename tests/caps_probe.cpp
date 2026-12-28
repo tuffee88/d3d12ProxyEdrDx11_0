@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -2935,6 +2936,2619 @@ namespace
     }
 
     // ------------------------------------------------------------------
+    // Tiled resources functional probes (opt-in; see design doc)
+    // ------------------------------------------------------------------
+
+    const UINT kTiledTileBytes = 64u * 1024u;
+
+    struct TiledTextureDesc
+    {
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        UINT64 width = 0;
+        UINT height = 0;
+        UINT16 arraySize = 1;
+        UINT16 mipLevels = 1;
+        D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
+    };
+
+    UINT TiledFormatBytesPerPixel(DXGI_FORMAT fmt)
+    {
+        switch (fmt)
+        {
+        case DXGI_FORMAT_R8G8B8A8_UNORM: return 4;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return 8;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16;
+        default: return 0;
+        }
+    }
+
+    UINT16 FloatToHalfBits(float value)
+    {
+        UINT32 bits = 0;
+        memcpy(&bits, &value, sizeof(bits));
+        const UINT32 sign = (bits >> 16) & 0x8000u;
+        int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127 + 15;
+        UINT32 frac = bits & 0x7FFFFFu;
+        if (exp <= 0)
+        {
+            if (exp < -10)
+            {
+                return static_cast<UINT16>(sign);
+            }
+            frac = (frac | 0x800000u) >> (1 - exp);
+            return static_cast<UINT16>(sign | ((frac + 0x1000u) >> 13));
+        }
+        if (exp >= 31)
+        {
+            return static_cast<UINT16>(sign | 0x7C00u);
+        }
+        return static_cast<UINT16>(sign | (static_cast<UINT32>(exp) << 10) | ((frac + 0x1000u) >> 13));
+    }
+
+    void WriteTiledTexelBytes(DXGI_FORMAT fmt, BYTE* dst, float r, float g, float b, float a)
+    {
+        if (fmt == DXGI_FORMAT_R8G8B8A8_UNORM)
+        {
+            const float v[4] = { r, g, b, a };
+            for (UINT i = 0; i < 4; ++i)
+            {
+                float c = v[i];
+                if (c < 0.0f) c = 0.0f;
+                if (c > 1.0f) c = 1.0f;
+                dst[i] = static_cast<BYTE>(c * 255.0f + 0.5f);
+            }
+            return;
+        }
+        if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT)
+        {
+            const UINT16 h[4] =
+            {
+                FloatToHalfBits(r), FloatToHalfBits(g), FloatToHalfBits(b), FloatToHalfBits(a)
+            };
+            memcpy(dst, h, sizeof(h));
+            return;
+        }
+        if (fmt == DXGI_FORMAT_R32G32B32A32_FLOAT)
+        {
+            const float f[4] = { r, g, b, a };
+            memcpy(dst, f, sizeof(f));
+            return;
+        }
+    }
+
+    template <typename FillFn>
+    std::vector<BYTE> BuildTiledTextureBytes(DXGI_FORMAT fmt, UINT width, UINT height, FillFn fill)
+    {
+        const UINT bpp = TiledFormatBytesPerPixel(fmt);
+        std::vector<BYTE> data;
+        if (bpp == 0 || width == 0 || height == 0)
+        {
+            return data;
+        }
+        data.resize(static_cast<size_t>(width) * height * bpp);
+        for (UINT y = 0; y < height; ++y)
+        {
+            for (UINT x = 0; x < width; ++x)
+            {
+                float c[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                fill(x, y, c);
+                WriteTiledTexelBytes(fmt, &data[(static_cast<size_t>(y) * width + x) * bpp],
+                    c[0], c[1], c[2], c[3]);
+            }
+        }
+        return data;
+    }
+
+    std::vector<BYTE> BuildTiledSolidBytes(DXGI_FORMAT fmt, UINT width, UINT height, float r, float g, float b, float a)
+    {
+        return BuildTiledTextureBytes(fmt, width, height,
+            [r, g, b, a](UINT, UINT, float c[4])
+            {
+                c[0] = r; c[1] = g; c[2] = b; c[3] = a;
+            });
+    }
+
+    HRESULT CreateTiledReservedTexture(ID3D12Device* device, const TiledTextureDesc& d,
+                                       ComPtr<ID3D12Resource>& out)
+    {
+        D3D12_RESOURCE_DESC rd = {};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Alignment = 0;
+        rd.Width = d.width;
+        rd.Height = d.height;
+        rd.DepthOrArraySize = d.arraySize;
+        rd.MipLevels = d.mipLevels;
+        rd.Format = d.format;
+        rd.SampleDesc.Count = 1;
+        rd.SampleDesc.Quality = 0;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        rd.Flags = d.flags;
+        return device->CreateReservedResource(&rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out));
+    }
+
+    HRESULT CreateTiledTilePool(ID3D12Device* device, UINT tileCount, ComPtr<ID3D12Heap>& out)
+    {
+        D3D12_HEAP_DESC hd = {};
+        hd.SizeInBytes = static_cast<UINT64>(tileCount) * kTiledTileBytes;
+        hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hd.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        hd.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+        hd.Properties.CreationNodeMask = 1;
+        hd.Properties.VisibleNodeMask = 1;
+        hd.Alignment = 0;
+        hd.Flags = static_cast<D3D12_HEAP_FLAGS>(
+            D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES);
+        return device->CreateHeap(&hd, IID_PPV_ARGS(&out));
+    }
+
+    // Maps the first mappedTiles tiles of the whole resource linearly to
+    // heap tiles [0, mappedTiles) and leaves the remainder NULL-mapped.
+    void MapTiledPrefix(ID3D12CommandQueue* queue, ID3D12Resource* resource, ID3D12Heap* heap,
+                        UINT totalTiles, UINT mappedTiles)
+    {
+        if (totalTiles == 0)
+        {
+            return;
+        }
+        if (mappedTiles > totalTiles)
+        {
+            mappedTiles = totalTiles;
+        }
+        if (mappedTiles == 0)
+        {
+            D3D12_TILE_RANGE_FLAGS flag = D3D12_TILE_RANGE_FLAG_NULL;
+            UINT heapOffset = 0;
+            UINT count = totalTiles;
+            queue->UpdateTileMappings(resource, 1, nullptr, nullptr, nullptr, 1, &flag,
+                &heapOffset, &count, D3D12_TILE_MAPPING_FLAG_NONE);
+            return;
+        }
+        if (mappedTiles == totalTiles)
+        {
+            D3D12_TILE_RANGE_FLAGS flag = D3D12_TILE_RANGE_FLAG_NONE;
+            UINT heapOffset = 0;
+            UINT count = totalTiles;
+            queue->UpdateTileMappings(resource, 1, nullptr, nullptr, heap, 1, &flag,
+                &heapOffset, &count, D3D12_TILE_MAPPING_FLAG_NONE);
+            return;
+        }
+        D3D12_TILE_RANGE_FLAGS flags[2] = { D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NULL };
+        UINT heapOffsets[2] = { 0, 0 };
+        UINT counts[2] = { mappedTiles, totalTiles - mappedTiles };
+        queue->UpdateTileMappings(resource, 1, nullptr, nullptr, heap, 2, flags,
+            heapOffsets, counts, D3D12_TILE_MAPPING_FLAG_NONE);
+    }
+
+    struct TiledTilingInfo
+    {
+        UINT numTiles = 0;
+        D3D12_PACKED_MIP_INFO packed = {};
+        D3D12_TILE_SHAPE shape = {};
+        std::vector<D3D12_SUBRESOURCE_TILING> subresource;
+    };
+
+    bool QueryTiledTiling(ID3D12Device* device, ID3D12Resource* resource, ResultLog& log,
+                          const std::string& prefix, TiledTilingInfo& out)
+    {
+        out = TiledTilingInfo();
+        const D3D12_RESOURCE_DESC rd = resource->GetDesc();
+        UINT numSub = static_cast<UINT>(rd.MipLevels) * static_cast<UINT>(rd.DepthOrArraySize);
+        if (numSub == 0)
+        {
+            numSub = 1;
+        }
+        out.subresource.assign(numSub, D3D12_SUBRESOURCE_TILING());
+        UINT numSubTilings = numSub;
+        device->GetResourceTiling(resource, &out.numTiles, &out.packed, &out.shape,
+            &numSubTilings, 0, out.subresource.data());
+        out.subresource.resize(numSubTilings);
+        log.kv(prefix + "_num_tiles", static_cast<unsigned long long>(out.numTiles));
+        log.kv(prefix + "_packed_standard_mips", static_cast<unsigned long long>(out.packed.NumStandardMips));
+        log.kv(prefix + "_packed_num_packed_mips", static_cast<unsigned long long>(out.packed.NumPackedMips));
+        log.kv(prefix + "_packed_tiles", static_cast<unsigned long long>(out.packed.NumTilesForPackedMips));
+        log.kv(prefix + "_packed_start_tile", static_cast<unsigned long long>(out.packed.StartTileIndexInOverallResource));
+        log.kv(prefix + "_std_tile_width", static_cast<unsigned long long>(out.shape.WidthInTexels));
+        log.kv(prefix + "_std_tile_height", static_cast<unsigned long long>(out.shape.HeightInTexels));
+        log.kv(prefix + "_std_tile_depth", static_cast<unsigned long long>(out.shape.DepthInTexels));
+        log.kv(prefix + "_subresource_tilings", static_cast<unsigned long long>(numSubTilings));
+        for (size_t i = 0; i < out.subresource.size(); ++i)
+        {
+            const D3D12_SUBRESOURCE_TILING& t = out.subresource[i];
+            log.kv(FormatString("%s_sub_%zu_start_tile", prefix.c_str(), i),
+                static_cast<unsigned long long>(t.StartTileIndexInOverallResource));
+            log.kv(FormatString("%s_sub_%zu_width_tiles", prefix.c_str(), i),
+                static_cast<unsigned long long>(t.WidthInTiles));
+            log.kv(FormatString("%s_sub_%zu_height_tiles", prefix.c_str(), i),
+                static_cast<unsigned long long>(t.HeightInTiles));
+            log.kv(FormatString("%s_sub_%zu_depth_tiles", prefix.c_str(), i),
+                static_cast<unsigned long long>(t.DepthInTiles));
+        }
+        return true;
+    }
+
+    HRESULT UploadAndCopyTiledTexture(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+                                      ID3D12Resource* dst,
+                                      const std::vector<std::vector<BYTE>>& rowsData,
+                                      ComPtr<ID3D12Resource>& uploadOut,
+                                      ResultLog& log, const std::string& label,
+                                      std::string& err)
+    {
+        const D3D12_RESOURCE_DESC rd = dst->GetDesc();
+        UINT numSub = static_cast<UINT>(rd.MipLevels) * static_cast<UINT>(rd.DepthOrArraySize);
+        if (numSub == 0)
+        {
+            numSub = 1;
+        }
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts(numSub);
+        std::vector<UINT> numRows(numSub, 0);
+        std::vector<UINT64> rowSizes(numSub, 0);
+        UINT64 totalBytes = 0;
+        device->GetCopyableFootprints(&rd, 0, numSub, 0, layouts.data(), numRows.data(),
+            rowSizes.data(), &totalBytes);
+        if (totalBytes == 0 || totalBytes == UINT64_MAX)
+        {
+            err = "GetCopyableFootprints returned invalid total size";
+            return E_FAIL;
+        }
+        log.kv(label + "_upload_total_bytes", static_cast<unsigned long long>(totalBytes));
+        for (UINT i = 0; i < numSub; ++i)
+        {
+            log.kv(FormatString("%s_footprint_%u_offset", label.c_str(), i),
+                static_cast<unsigned long long>(layouts[i].Offset));
+            log.kv(FormatString("%s_footprint_%u_row_pitch", label.c_str(), i),
+                static_cast<unsigned long long>(layouts[i].Footprint.RowPitch));
+            log.kv(FormatString("%s_footprint_%u_rows", label.c_str(), i),
+                static_cast<unsigned long long>(numRows[i]));
+            log.kv(FormatString("%s_footprint_%u_row_size", label.c_str(), i),
+                static_cast<unsigned long long>(rowSizes[i]));
+        }
+        ComPtr<ID3D12Resource> upload;
+        HRESULT hr = CreateBuffer(device, D3D12_HEAP_TYPE_UPLOAD, totalBytes,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, upload);
+        if (FAILED(hr))
+        {
+            err = "upload buffer creation failed: " + HexHr(hr);
+            return hr;
+        }
+        BYTE* mapped = nullptr;
+        D3D12_RANGE readRange = { 0, 0 };
+        hr = upload->Map(0, &readRange, reinterpret_cast<void**>(&mapped));
+        if (FAILED(hr))
+        {
+            err = "upload buffer map failed: " + HexHr(hr);
+            return hr;
+        }
+        memset(mapped, 0, static_cast<size_t>(totalBytes));
+        for (UINT i = 0; i < numSub; ++i)
+        {
+            if (i >= rowsData.size() || rowsData[i].empty())
+            {
+                continue;
+            }
+            const size_t tightRowBytes = static_cast<size_t>(rowSizes[i]);
+            if (rowsData[i].size() < tightRowBytes * numRows[i])
+            {
+                upload->Unmap(0, nullptr);
+                err = FormatString("subresource %u upload bytes too small", i);
+                return E_INVALIDARG;
+            }
+            for (UINT r = 0; r < numRows[i]; ++r)
+            {
+                memcpy(mapped + layouts[i].Offset + static_cast<size_t>(r) * layouts[i].Footprint.RowPitch,
+                    rowsData[i].data() + static_cast<size_t>(r) * tightRowBytes, tightRowBytes);
+            }
+        }
+        upload->Unmap(0, nullptr);
+        for (UINT i = 0; i < numSub; ++i)
+        {
+            if (i >= rowsData.size() || rowsData[i].empty())
+            {
+                continue;
+            }
+            D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
+            dstLoc.pResource = dst;
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dstLoc.SubresourceIndex = i;
+            D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
+            srcLoc.pResource = upload.Get();
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            srcLoc.PlacedFootprint = layouts[i];
+            list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+        }
+        uploadOut = upload;
+        return S_OK;
+    }
+
+    void CreateTiledTextureSrv(ID3D12Device* device, const DescriptorHeap& h, UINT index,
+                               ID3D12Resource* resource, DXGI_FORMAT format,
+                               bool isArray, UINT arraySize)
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC vd = {};
+        vd.Format = format;
+        vd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if (isArray)
+        {
+            vd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            vd.Texture2DArray.MostDetailedMip = 0;
+            vd.Texture2DArray.MipLevels = static_cast<UINT>(-1);
+            vd.Texture2DArray.FirstArraySlice = 0;
+            vd.Texture2DArray.ArraySize = arraySize;
+            vd.Texture2DArray.PlaneSlice = 0;
+            vd.Texture2DArray.ResourceMinLODClamp = 0.0f;
+        }
+        else
+        {
+            vd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            vd.Texture2D.MostDetailedMip = 0;
+            vd.Texture2D.MipLevels = static_cast<UINT>(-1);
+            vd.Texture2D.PlaneSlice = 0;
+            vd.Texture2D.ResourceMinLODClamp = 0.0f;
+        }
+        device->CreateShaderResourceView(resource, &vd, CpuHandleAt(h, index));
+    }
+
+    void CreateTiledStructuredUav(ID3D12Device* device, const DescriptorHeap& h, UINT index,
+                                  ID3D12Resource* resource, UINT numElements, UINT strideBytes)
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC vd = {};
+        vd.Format = DXGI_FORMAT_UNKNOWN;
+        vd.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        vd.Buffer.FirstElement = 0;
+        vd.Buffer.NumElements = numElements;
+        vd.Buffer.StructureByteStride = strideBytes;
+        device->CreateUnorderedAccessView(resource, nullptr, &vd, CpuHandleAt(h, index));
+    }
+
+    void CreateTiledTextureUav(ID3D12Device* device, const DescriptorHeap& h, UINT index,
+                               ID3D12Resource* resource, DXGI_FORMAT format)
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC vd = {};
+        vd.Format = format;
+        vd.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        vd.Texture2D.MipSlice = 0;
+        vd.Texture2D.PlaneSlice = 0;
+        device->CreateUnorderedAccessView(resource, nullptr, &vd, CpuHandleAt(h, index));
+    }
+
+    D3D12_STATIC_SAMPLER_DESC MakeTiledStaticSampler(D3D12_FILTER filter,
+        D3D12_TEXTURE_ADDRESS_MODE address, float minLod, float maxLod)
+    {
+        D3D12_STATIC_SAMPLER_DESC s = {};
+        s.Filter = filter;
+        s.AddressU = address;
+        s.AddressV = address;
+        s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        s.MipLODBias = 0.0f;
+        s.MaxAnisotropy = 1;
+        s.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        s.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+        s.MinLOD = minLod;
+        s.MaxLOD = maxLod;
+        s.ShaderRegister = 0;
+        s.RegisterSpace = 0;
+        s.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        return s;
+    }
+
+    HRESULT CreateTiledComputeSampleRootSignature(const D3D12Api& api, ID3D12Device* device,
+        D3D12_FILTER filter, D3D12_TEXTURE_ADDRESS_MODE address, float minLod, float maxLod,
+        UINT numConstants, ComPtr<ID3D12RootSignature>& out, std::string& serErr)
+    {
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+        ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        ranges[0].NumDescriptors = 1;
+        ranges[0].BaseShaderRegister = 0;
+        ranges[0].RegisterSpace = 0;
+        ranges[0].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        ranges[1].NumDescriptors = 1;
+        ranges[1].BaseShaderRegister = 0;
+        ranges[1].RegisterSpace = 0;
+        ranges[1].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_ROOT_PARAMETER params[3] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.ShaderRegister = 0;
+        params[0].Constants.RegisterSpace = 0;
+        params[0].Constants.Num32BitValues = numConstants;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable.NumDescriptorRanges = 1;
+        params[1].DescriptorTable.pDescriptorRanges = &ranges[0];
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[2].DescriptorTable.NumDescriptorRanges = 1;
+        params[2].DescriptorTable.pDescriptorRanges = &ranges[1];
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_STATIC_SAMPLER_DESC sampler = MakeTiledStaticSampler(filter, address, minLod, maxLod);
+        D3D12_ROOT_SIGNATURE_DESC desc = {};
+        desc.NumParameters = 3;
+        desc.pParameters = params;
+        desc.NumStaticSamplers = 1;
+        desc.pStaticSamplers = &sampler;
+        desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+        return CreateRootSignature(api, device, desc, out, serErr);
+    }
+
+    HRESULT CreateTiledWriteRootSignature(const D3D12Api& api, ID3D12Device* device,
+        ComPtr<ID3D12RootSignature>& out, std::string& serErr)
+    {
+        D3D12_DESCRIPTOR_RANGE uavRange = {};
+        uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        uavRange.NumDescriptors = 1;
+        uavRange.BaseShaderRegister = 0;
+        uavRange.RegisterSpace = 0;
+        uavRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_ROOT_PARAMETER params[2] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.ShaderRegister = 0;
+        params[0].Constants.RegisterSpace = 0;
+        params[0].Constants.Num32BitValues = 8;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable.NumDescriptorRanges = 1;
+        params[1].DescriptorTable.pDescriptorRanges = &uavRange;
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC desc = {};
+        desc.NumParameters = 2;
+        desc.pParameters = params;
+        desc.NumStaticSamplers = 0;
+        desc.pStaticSamplers = nullptr;
+        desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+        return CreateRootSignature(api, device, desc, out, serErr);
+    }
+
+    HRESULT CreateTiledGraphicsRootSignature(const D3D12Api& api, ID3D12Device* device,
+        D3D12_FILTER filter, D3D12_TEXTURE_ADDRESS_MODE address, float minLod, float maxLod,
+        ComPtr<ID3D12RootSignature>& out, std::string& serErr)
+    {
+        D3D12_DESCRIPTOR_RANGE srvRange = {};
+        srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors = 1;
+        srvRange.BaseShaderRegister = 0;
+        srvRange.RegisterSpace = 0;
+        srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_ROOT_PARAMETER params[2] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.ShaderRegister = 0;
+        params[0].Constants.RegisterSpace = 0;
+        params[0].Constants.Num32BitValues = 8;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable.NumDescriptorRanges = 1;
+        params[1].DescriptorTable.pDescriptorRanges = &srvRange;
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_STATIC_SAMPLER_DESC sampler = MakeTiledStaticSampler(filter, address, minLod, maxLod);
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC desc = {};
+        desc.NumParameters = 2;
+        desc.pParameters = params;
+        desc.NumStaticSamplers = 1;
+        desc.pStaticSamplers = &sampler;
+        desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+        return CreateRootSignature(api, device, desc, out, serErr);
+    }
+
+    HRESULT CreateTiledGraphicsPsoEx(ID3D12Device* device, ID3D12RootSignature* rs,
+        const unsigned char* psBlob, size_t psSize, ComPtr<ID3D12PipelineState>& out)
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
+        d.pRootSignature = rs;
+        d.VS.pShaderBytecode = g_sh_tiled_fullscreen_vs;
+        d.VS.BytecodeLength = sizeof(g_sh_tiled_fullscreen_vs);
+        d.PS.pShaderBytecode = psBlob;
+        d.PS.BytecodeLength = psSize;
+        for (UINT i = 0; i < 2; ++i)
+        {
+            d.BlendState.RenderTarget[i].BlendEnable = FALSE;
+            d.BlendState.RenderTarget[i].LogicOpEnable = FALSE;
+            d.BlendState.RenderTarget[i].SrcBlend = D3D12_BLEND_ONE;
+            d.BlendState.RenderTarget[i].DestBlend = D3D12_BLEND_ZERO;
+            d.BlendState.RenderTarget[i].BlendOp = D3D12_BLEND_OP_ADD;
+            d.BlendState.RenderTarget[i].SrcBlendAlpha = D3D12_BLEND_ONE;
+            d.BlendState.RenderTarget[i].DestBlendAlpha = D3D12_BLEND_ZERO;
+            d.BlendState.RenderTarget[i].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            d.BlendState.RenderTarget[i].LogicOp = D3D12_LOGIC_OP_NOOP;
+            d.BlendState.RenderTarget[i].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        }
+        d.SampleMask = UINT_MAX;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.RasterizerState.FrontCounterClockwise = FALSE;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.RasterizerState.MultisampleEnable = FALSE;
+        d.RasterizerState.AntialiasedLineEnable = FALSE;
+        d.RasterizerState.ForcedSampleCount = 0;
+        d.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        d.DepthStencilState.DepthEnable = FALSE;
+        d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        d.DepthStencilState.StencilEnable = FALSE;
+        d.InputLayout = { nullptr, 0 };
+        d.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 2;
+        d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleDesc.Count = 1;
+        d.SampleDesc.Quality = 0;
+        d.NodeMask = 0;
+        d.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+        return device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&out));
+    }
+
+    HRESULT CreateTiledGraphicsPso(ID3D12Device* device, ID3D12RootSignature* rs,
+                                   ComPtr<ID3D12PipelineState>& out)
+    {
+        return CreateTiledGraphicsPsoEx(device, rs, g_sh_tiled_clamp_status_ps,
+            sizeof(g_sh_tiled_clamp_status_ps), out);
+    }
+
+    HRESULT CreateTiledPlainGraphicsPso(ID3D12Device* device, ID3D12RootSignature* rs,
+                                        ComPtr<ID3D12PipelineState>& out)
+    {
+        return CreateTiledGraphicsPsoEx(device, rs, g_sh_tiled_plain_ps,
+            sizeof(g_sh_tiled_plain_ps), out);
+    }
+
+    struct TiledPassResult
+    {
+        enum Kind { Ok, DeviceRemoved, Timeout, HarnessError } kind = HarnessError;
+        HRESULT hr = E_FAIL;
+        float color[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float status[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        std::string detail;
+    };
+
+    bool TiledPassFailed(const TiledPassResult& r)
+    {
+        return r.kind != TiledPassResult::Ok;
+    }
+
+    int FinishTiledPassFailure(ResultLog& log, const TiledPassResult& r, const char* label)
+    {
+        const std::string d = std::string(label) + ": " + r.detail;
+        if (r.kind == TiledPassResult::DeviceRemoved)
+        {
+            log.set("DEVICE_REMOVED", "TDR", d);
+            return FinishCase(log);
+        }
+        if (r.kind == TiledPassResult::Timeout)
+        {
+            log.set("TIMEOUT", "TDR", d);
+            return FinishCase(log);
+        }
+        log.harness(d);
+        return FinishCase(log);
+    }
+
+    TiledPassResult InitTiledReservedTexture(const Options& opts, DeviceContext& ctx, Gpu& gpu,
+        ResultLog& log, ID3D12Resource* texture,
+        const std::vector<std::vector<BYTE>>& subData, const char* label)
+    {
+        TiledPassResult r;
+        ID3D12Device* dev = ctx.device.Get();
+        HRESULT hr = gpu.allocator->Reset();
+        if (SUCCEEDED(hr)) hr = gpu.list->Reset(gpu.allocator.Get(), nullptr);
+        if (FAILED(hr))
+        {
+            r.detail = "command list reset: " + HexHr(hr);
+            return r;
+        }
+        const std::string l = label;
+        Barrier(gpu.list.Get(), texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        ComPtr<ID3D12Resource> upload;
+        std::string err;
+        hr = UploadAndCopyTiledTexture(dev, gpu.list.Get(), texture, subData, upload, log, l, err);
+        if (FAILED(hr))
+        {
+            log.kv(l + "_upload_hr", HexHr(hr));
+            if (!err.empty()) log.kv(l + "_upload_error", err);
+            DrainDebugMessages(log, ctx, label);
+            r.hr = hr;
+            r.detail = "upload/copy failed: " + HexHr(hr) + " " + err;
+            return r;
+        }
+        Barrier(gpu.list.Get(), texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        const ExecResult exec = ExecuteAndWait(dev, gpu, opts.timeoutMs);
+        log.kv(l + "_exec_status", ExecStatusName(exec.status));
+        log.kvHr(l + "_hr_exec", exec.hr);
+        log.kvHr(l + "_removed_reason", exec.removedReason);
+        DrainDebugMessages(log, ctx, label);
+        if (exec.status == ExecResult::Timeout)
+        {
+            r.kind = TiledPassResult::Timeout;
+            r.hr = exec.hr;
+            r.detail = FormatString("fence wait timed out after %u ms", opts.timeoutMs);
+            return r;
+        }
+        if (exec.status == ExecResult::DeviceRemoved)
+        {
+            r.kind = TiledPassResult::DeviceRemoved;
+            r.hr = exec.removedReason;
+            r.detail = "device removed: " + HexHr(exec.removedReason);
+            return r;
+        }
+        if (exec.status != ExecResult::Ok)
+        {
+            r.detail = "execution failed: " + HexHr(exec.hr);
+            return r;
+        }
+        r.kind = TiledPassResult::Ok;
+        r.hr = S_OK;
+        return r;
+    }
+
+    TiledPassResult RunTiledSamplePass(const Options& opts, DeviceContext& ctx, Gpu& gpu,
+        ResultLog& log, ID3D12RootSignature* rs, ID3D12PipelineState* pso,
+        bool arrayShader, UINT arraySize, ID3D12Resource* texture, DXGI_FORMAT format,
+        float u, float v, float slice, float lod, bool statusCapable, const char* label)
+    {
+        TiledPassResult r;
+        ID3D12Device* dev = ctx.device.Get();
+        const std::string l = label;
+        DescriptorHeap heap;
+        HRESULT hr = CreateUavDescriptorHeap(dev, 2, heap);
+        if (FAILED(hr))
+        {
+            r.detail = "descriptor heap: " + HexHr(hr);
+            return r;
+        }
+        CreateTiledTextureSrv(dev, heap, 0, texture, format, arrayShader, arraySize);
+        const UINT64 outWidth = 256;
+        ComPtr<ID3D12Resource> outBuf;
+        ComPtr<ID3D12Resource> readback;
+        hr = CreateDefaultUavBuffer(dev, outWidth, outBuf);
+        if (SUCCEEDED(hr)) hr = CreateReadbackBuffer(dev, outWidth, readback);
+        if (FAILED(hr))
+        {
+            r.detail = "output buffer creation: " + HexHr(hr);
+            return r;
+        }
+        CreateTiledStructuredUav(dev, heap, 1, outBuf.Get(), static_cast<UINT>(outWidth / 16u), 16);
+        hr = gpu.allocator->Reset();
+        if (SUCCEEDED(hr)) hr = gpu.list->Reset(gpu.allocator.Get(), nullptr);
+        if (FAILED(hr))
+        {
+            r.detail = "command list reset: " + HexHr(hr);
+            return r;
+        }
+        Barrier(gpu.list.Get(), texture, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        gpu.list->SetComputeRootSignature(rs);
+        ID3D12DescriptorHeap* heaps[] = { heap.heap.Get() };
+        gpu.list->SetDescriptorHeaps(1, heaps);
+        float fconst[8] = {};
+        UINT numConst = 4;
+        fconst[0] = u;
+        fconst[1] = v;
+        if (arrayShader)
+        {
+            fconst[2] = slice;
+            fconst[3] = lod;
+            numConst = 8;
+        }
+        else
+        {
+            fconst[2] = lod;
+        }
+        gpu.list->SetComputeRoot32BitConstants(0, numConst, fconst, 0);
+        gpu.list->SetComputeRootDescriptorTable(1, GpuHandleAt(heap, 0));
+        gpu.list->SetComputeRootDescriptorTable(2, GpuHandleAt(heap, 1));
+        gpu.list->SetPipelineState(pso);
+        gpu.list->Dispatch(1, 1, 1);
+        D3D12_RESOURCE_BARRIER uav = {};
+        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav.UAV.pResource = outBuf.Get();
+        gpu.list->ResourceBarrier(1, &uav);
+        Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.list->CopyBufferRegion(readback.Get(), 0, outBuf.Get(), 0, outWidth);
+        Barrier(gpu.list.Get(), texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON);
+        Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COMMON);
+
+        const ExecResult exec = ExecuteAndWait(dev, gpu, opts.timeoutMs);
+        log.kv(l + "_exec_status", ExecStatusName(exec.status));
+        log.kvHr(l + "_hr_exec", exec.hr);
+        log.kvHr(l + "_removed_reason", exec.removedReason);
+        DrainDebugMessages(log, ctx, label);
+        if (exec.status == ExecResult::Timeout)
+        {
+            r.kind = TiledPassResult::Timeout;
+            r.hr = exec.hr;
+            r.detail = FormatString("fence wait timed out after %u ms", opts.timeoutMs);
+            return r;
+        }
+        if (exec.status == ExecResult::DeviceRemoved)
+        {
+            r.kind = TiledPassResult::DeviceRemoved;
+            r.hr = exec.removedReason;
+            r.detail = "device removed: " + HexHr(exec.removedReason);
+            return r;
+        }
+        if (exec.status != ExecResult::Ok)
+        {
+            r.detail = "execution failed: " + HexHr(exec.hr);
+            return r;
+        }
+        float raw[8] = {};
+        const UINT64 readBytes = statusCapable ? sizeof(raw) : 4 * sizeof(float);
+        if (!ReadBackBytes(readback.Get(), readBytes, raw))
+        {
+            r.detail = "readback map failed";
+            return r;
+        }
+        memcpy(r.color, raw, sizeof(r.color));
+        if (statusCapable)
+        {
+            memcpy(r.status, raw + 4, sizeof(r.status));
+        }
+        r.kind = TiledPassResult::Ok;
+        r.hr = S_OK;
+        return r;
+    }
+
+    TiledPassResult RunTiledLoadPass(const Options& opts, DeviceContext& ctx, Gpu& gpu,
+        ResultLog& log, ID3D12RootSignature* rs, ID3D12PipelineState* pso,
+        ID3D12Resource* texture, DXGI_FORMAT format, UINT x, UINT y, UINT mip, const char* label)
+    {
+        TiledPassResult r;
+        ID3D12Device* dev = ctx.device.Get();
+        const std::string l = label;
+        DescriptorHeap heap;
+        HRESULT hr = CreateUavDescriptorHeap(dev, 2, heap);
+        if (FAILED(hr))
+        {
+            r.detail = "descriptor heap: " + HexHr(hr);
+            return r;
+        }
+        CreateTiledTextureSrv(dev, heap, 0, texture, format, false, 1);
+        const UINT64 outWidth = 256;
+        ComPtr<ID3D12Resource> outBuf;
+        ComPtr<ID3D12Resource> readback;
+        hr = CreateDefaultUavBuffer(dev, outWidth, outBuf);
+        if (SUCCEEDED(hr)) hr = CreateReadbackBuffer(dev, outWidth, readback);
+        if (FAILED(hr))
+        {
+            r.detail = "output buffer creation: " + HexHr(hr);
+            return r;
+        }
+        CreateTiledStructuredUav(dev, heap, 1, outBuf.Get(), static_cast<UINT>(outWidth / 16u), 16);
+        hr = gpu.allocator->Reset();
+        if (SUCCEEDED(hr)) hr = gpu.list->Reset(gpu.allocator.Get(), nullptr);
+        if (FAILED(hr))
+        {
+            r.detail = "command list reset: " + HexHr(hr);
+            return r;
+        }
+        Barrier(gpu.list.Get(), texture, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        gpu.list->SetComputeRootSignature(rs);
+        ID3D12DescriptorHeap* heaps[] = { heap.heap.Get() };
+        gpu.list->SetDescriptorHeaps(1, heaps);
+        UINT raw[4] = { x, y, mip, 0 };
+        gpu.list->SetComputeRoot32BitConstants(0, 4, raw, 0);
+        gpu.list->SetComputeRootDescriptorTable(1, GpuHandleAt(heap, 0));
+        gpu.list->SetComputeRootDescriptorTable(2, GpuHandleAt(heap, 1));
+        gpu.list->SetPipelineState(pso);
+        gpu.list->Dispatch(1, 1, 1);
+        D3D12_RESOURCE_BARRIER uav = {};
+        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav.UAV.pResource = outBuf.Get();
+        gpu.list->ResourceBarrier(1, &uav);
+        Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.list->CopyBufferRegion(readback.Get(), 0, outBuf.Get(), 0, outWidth);
+        Barrier(gpu.list.Get(), texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON);
+        Barrier(gpu.list.Get(), outBuf.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COMMON);
+
+        const ExecResult exec = ExecuteAndWait(dev, gpu, opts.timeoutMs);
+        log.kv(l + "_exec_status", ExecStatusName(exec.status));
+        log.kvHr(l + "_hr_exec", exec.hr);
+        log.kvHr(l + "_removed_reason", exec.removedReason);
+        DrainDebugMessages(log, ctx, label);
+        if (exec.status == ExecResult::Timeout)
+        {
+            r.kind = TiledPassResult::Timeout;
+            r.hr = exec.hr;
+            r.detail = FormatString("fence wait timed out after %u ms", opts.timeoutMs);
+            return r;
+        }
+        if (exec.status == ExecResult::DeviceRemoved)
+        {
+            r.kind = TiledPassResult::DeviceRemoved;
+            r.hr = exec.removedReason;
+            r.detail = "device removed: " + HexHr(exec.removedReason);
+            return r;
+        }
+        if (exec.status != ExecResult::Ok)
+        {
+            r.detail = "execution failed: " + HexHr(exec.hr);
+            return r;
+        }
+        float rawOut[4] = {};
+        if (!ReadBackBytes(readback.Get(), sizeof(rawOut), rawOut))
+        {
+            r.detail = "readback map failed";
+            return r;
+        }
+        memcpy(r.color, rawOut, sizeof(r.color));
+        r.kind = TiledPassResult::Ok;
+        r.hr = S_OK;
+        return r;
+    }
+
+    TiledPassResult RunTiledWritePass(const Options& opts, DeviceContext& ctx, Gpu& gpu,
+        ResultLog& log, ID3D12RootSignature* rs, ID3D12PipelineState* pso,
+        ID3D12Resource* texture, DXGI_FORMAT format, UINT x, UINT y,
+        const float value[4], const char* label)
+    {
+        TiledPassResult r;
+        ID3D12Device* dev = ctx.device.Get();
+        const std::string l = label;
+        DescriptorHeap heap;
+        HRESULT hr = CreateUavDescriptorHeap(dev, 1, heap);
+        if (FAILED(hr))
+        {
+            r.detail = "descriptor heap: " + HexHr(hr);
+            return r;
+        }
+        CreateTiledTextureUav(dev, heap, 0, texture, format);
+        hr = gpu.allocator->Reset();
+        if (SUCCEEDED(hr)) hr = gpu.list->Reset(gpu.allocator.Get(), nullptr);
+        if (FAILED(hr))
+        {
+            r.detail = "command list reset: " + HexHr(hr);
+            return r;
+        }
+        Barrier(gpu.list.Get(), texture, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        gpu.list->SetComputeRootSignature(rs);
+        ID3D12DescriptorHeap* heaps[] = { heap.heap.Get() };
+        gpu.list->SetDescriptorHeaps(1, heaps);
+        UINT raw[8] = {};
+        memcpy(raw, value, 4 * sizeof(float));
+        raw[4] = x;
+        raw[5] = y;
+        raw[6] = 0;
+        raw[7] = 0;
+        gpu.list->SetComputeRoot32BitConstants(0, 8, raw, 0);
+        gpu.list->SetComputeRootDescriptorTable(1, GpuHandleAt(heap, 0));
+        gpu.list->SetPipelineState(pso);
+        gpu.list->Dispatch(1, 1, 1);
+        D3D12_RESOURCE_BARRIER uav = {};
+        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav.UAV.pResource = texture;
+        gpu.list->ResourceBarrier(1, &uav);
+        Barrier(gpu.list.Get(), texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON);
+
+        const ExecResult exec = ExecuteAndWait(dev, gpu, opts.timeoutMs);
+        log.kv(l + "_exec_status", ExecStatusName(exec.status));
+        log.kvHr(l + "_hr_exec", exec.hr);
+        log.kvHr(l + "_removed_reason", exec.removedReason);
+        DrainDebugMessages(log, ctx, label);
+        if (exec.status == ExecResult::Timeout)
+        {
+            r.kind = TiledPassResult::Timeout;
+            r.hr = exec.hr;
+            r.detail = FormatString("fence wait timed out after %u ms", opts.timeoutMs);
+            return r;
+        }
+        if (exec.status == ExecResult::DeviceRemoved)
+        {
+            r.kind = TiledPassResult::DeviceRemoved;
+            r.hr = exec.removedReason;
+            r.detail = "device removed: " + HexHr(exec.removedReason);
+            return r;
+        }
+        if (exec.status != ExecResult::Ok)
+        {
+            r.detail = "execution failed: " + HexHr(exec.hr);
+            return r;
+        }
+        r.kind = TiledPassResult::Ok;
+        r.hr = S_OK;
+        return r;
+    }
+
+    TiledPassResult RunTiledGraphicsPass(const Options& opts, DeviceContext& ctx, Gpu& gpu,
+        ResultLog& log, ID3D12RootSignature* rs, ID3D12PipelineState* pso,
+        ID3D12Resource* texture, DXGI_FORMAT format, float u, float v,
+        float stepU, float stepV, float clampValue, const char* label)
+    {
+        TiledPassResult r;
+        ID3D12Device* dev = ctx.device.Get();
+        const std::string l = label;
+        const UINT kRtSize = 4;
+        const UINT kRowPitch = 256;
+        const UINT kReadbackBytes = kRowPitch * kRtSize;
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        hp.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+        hp.CreationNodeMask = 1;
+        hp.VisibleNodeMask = 1;
+        D3D12_RESOURCE_DESC rtDesc = {};
+        rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rtDesc.Width = kRtSize;
+        rtDesc.Height = kRtSize;
+        rtDesc.DepthOrArraySize = 1;
+        rtDesc.MipLevels = 1;
+        rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rtDesc.SampleDesc.Count = 1;
+        rtDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        ComPtr<ID3D12Resource> rt0;
+        ComPtr<ID3D12Resource> rt1;
+        HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rtDesc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rt0));
+        if (SUCCEEDED(hr))
+        {
+            hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rtDesc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rt1));
+        }
+        ComPtr<ID3D12Resource> rb0;
+        ComPtr<ID3D12Resource> rb1;
+        if (SUCCEEDED(hr)) hr = CreateReadbackBuffer(dev, kReadbackBytes, rb0);
+        if (SUCCEEDED(hr)) hr = CreateReadbackBuffer(dev, kReadbackBytes, rb1);
+        if (FAILED(hr))
+        {
+            r.detail = "graphics pass resources: " + HexHr(hr);
+            return r;
+        }
+        D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
+        rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        rtvHeapDesc.NumDescriptors = 2;
+        ComPtr<ID3D12DescriptorHeap> rtvHeap;
+        hr = dev->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap));
+        if (FAILED(hr))
+        {
+            r.detail = "RTV heap creation: " + HexHr(hr);
+            return r;
+        }
+        const UINT rtvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv0 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv1 = rtv0;
+        rtv1.ptr += rtvInc;
+        dev->CreateRenderTargetView(rt0.Get(), nullptr, rtv0);
+        dev->CreateRenderTargetView(rt1.Get(), nullptr, rtv1);
+
+        DescriptorHeap srvHeap;
+        hr = CreateUavDescriptorHeap(dev, 1, srvHeap);
+        if (FAILED(hr))
+        {
+            r.detail = "SRV heap creation: " + HexHr(hr);
+            return r;
+        }
+        CreateTiledTextureSrv(dev, srvHeap, 0, texture, format, false, 1);
+
+        hr = gpu.allocator->Reset();
+        if (SUCCEEDED(hr)) hr = gpu.list->Reset(gpu.allocator.Get(), nullptr);
+        if (FAILED(hr))
+        {
+            r.detail = "command list reset: " + HexHr(hr);
+            return r;
+        }
+        Barrier(gpu.list.Get(), texture, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        gpu.list->SetGraphicsRootSignature(rs);
+        ID3D12DescriptorHeap* heaps[] = { srvHeap.heap.Get() };
+        gpu.list->SetDescriptorHeaps(1, heaps);
+        float consts[8] = { u, v, stepU, stepV, clampValue, 0.0f, 0.0f, 0.0f };
+        gpu.list->SetGraphicsRoot32BitConstants(0, 8, consts, 0);
+        gpu.list->SetGraphicsRootDescriptorTable(1, GpuHandleAt(srvHeap, 0));
+        gpu.list->SetPipelineState(pso);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtvs[2] = { rtv0, rtv1 };
+        gpu.list->OMSetRenderTargets(2, rtvs, FALSE, nullptr);
+        D3D12_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(kRtSize),
+            static_cast<float>(kRtSize), 0.0f, 1.0f };
+        D3D12_RECT scissor = { 0, 0, static_cast<LONG>(kRtSize), static_cast<LONG>(kRtSize) };
+        gpu.list->RSSetViewports(1, &viewport);
+        gpu.list->RSSetScissorRects(1, &scissor);
+        gpu.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        gpu.list->DrawInstanced(3, 1, 0, 0);
+        Barrier(gpu.list.Get(), rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Barrier(gpu.list.Get(), rt1.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION dst0 = {};
+        dst0.pResource = rb0.Get();
+        dst0.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst0.PlacedFootprint.Offset = 0;
+        dst0.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        dst0.PlacedFootprint.Footprint.Width = kRtSize;
+        dst0.PlacedFootprint.Footprint.Height = kRtSize;
+        dst0.PlacedFootprint.Footprint.Depth = 1;
+        dst0.PlacedFootprint.Footprint.RowPitch = kRowPitch;
+        D3D12_TEXTURE_COPY_LOCATION src0 = {};
+        src0.pResource = rt0.Get();
+        src0.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src0.SubresourceIndex = 0;
+        gpu.list->CopyTextureRegion(&dst0, 0, 0, 0, &src0, nullptr);
+        D3D12_TEXTURE_COPY_LOCATION dst1 = dst0;
+        dst1.pResource = rb1.Get();
+        D3D12_TEXTURE_COPY_LOCATION src1 = {};
+        src1.pResource = rt1.Get();
+        src1.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src1.SubresourceIndex = 0;
+        gpu.list->CopyTextureRegion(&dst1, 0, 0, 0, &src1, nullptr);
+        Barrier(gpu.list.Get(), texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON);
+
+        const ExecResult exec = ExecuteAndWait(dev, gpu, opts.timeoutMs);
+        log.kv(l + "_exec_status", ExecStatusName(exec.status));
+        log.kvHr(l + "_hr_exec", exec.hr);
+        log.kvHr(l + "_removed_reason", exec.removedReason);
+        DrainDebugMessages(log, ctx, label);
+        if (exec.status == ExecResult::Timeout)
+        {
+            r.kind = TiledPassResult::Timeout;
+            r.hr = exec.hr;
+            r.detail = FormatString("fence wait timed out after %u ms", opts.timeoutMs);
+            return r;
+        }
+        if (exec.status == ExecResult::DeviceRemoved)
+        {
+            r.kind = TiledPassResult::DeviceRemoved;
+            r.hr = exec.removedReason;
+            r.detail = "device removed: " + HexHr(exec.removedReason);
+            return r;
+        }
+        if (exec.status != ExecResult::Ok)
+        {
+            r.detail = "execution failed: " + HexHr(exec.hr);
+            return r;
+        }
+        BYTE colorBytes[4] = {};
+        BYTE statusBytes[4] = {};
+        if (!ReadBackBytes(rb0.Get(), sizeof(colorBytes), colorBytes) ||
+            !ReadBackBytes(rb1.Get(), sizeof(statusBytes), statusBytes))
+        {
+            r.detail = "readback map failed";
+            return r;
+        }
+        for (UINT i = 0; i < 4; ++i)
+        {
+            r.color[i] = static_cast<float>(colorBytes[i]) / 255.0f;
+            r.status[i] = static_cast<float>(statusBytes[i]) / 255.0f;
+        }
+        r.kind = TiledPassResult::Ok;
+        r.hr = S_OK;
+        return r;
+    }
+
+    bool TiledColorNear(const float c[4], float r, float g, float b, float a, float tol)
+    {
+        return fabsf(c[0] - r) <= tol && fabsf(c[1] - g) <= tol &&
+               fabsf(c[2] - b) <= tol && fabsf(c[3] - a) <= tol;
+    }
+
+    bool TiledColorZero(const float c[4], float tol)
+    {
+        return fabsf(c[0]) <= tol && fabsf(c[1]) <= tol &&
+               fabsf(c[2]) <= tol && fabsf(c[3]) <= tol;
+    }
+
+    bool TiledStatusTrue(const float s[4])
+    {
+        return s[0] >= 0.5f;
+    }
+
+    bool TiledStatusFalse(const float s[4])
+    {
+        return s[0] < 0.5f;
+    }
+
+    std::string TiledColorString(const float c[4])
+    {
+        return FormatString("r=%.4f g=%.4f b=%.4f a=%.4f", c[0], c[1], c[2], c[3]);
+    }
+
+    int CaseTiledT1Baseline(const D3D12Api& api, const Options& opts, ResultLog& log, size_t adapterIndex)
+    {
+        (void)adapterIndex;
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        const unsigned tier = static_cast<unsigned>(caps.options.TiledResourcesTier);
+        log.kv("tiled_resources_tier", static_cast<unsigned long long>(tier));
+        if (tier < static_cast<unsigned>(D3D12_TILED_RESOURCES_TIER_1))
+        {
+            log.set("SKIPPED_TILED_NOT_SUPPORTED", "SKIP",
+                FormatString("TiledResourcesTier=%u", tier));
+            return FinishCase(log);
+        }
+        ID3D12Device* dev = ctx.device.Get();
+        Gpu gpu;
+        HRESULT hr = CreateGpu(dev, gpu, err);
+        if (FAILED(hr))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        TiledTextureDesc td;
+        td.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.width = 256;
+        td.height = 256;
+        td.arraySize = 1;
+        td.mipLevels = 1;
+        MarkStep(log, "create_reserved");
+        ComPtr<ID3D12Resource> tex;
+        hr = CreateTiledReservedTexture(dev, td, tex);
+        log.kvHr("hr_create_reserved", hr);
+        DrainDebugMessages(log, ctx, "create_reserved");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            log.set(cls, VerdictFromExpectation(true, cls),
+                "CreateReservedResource failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        TiledTilingInfo tiling;
+        QueryTiledTiling(dev, tex.Get(), log, "tiling", tiling);
+        if (tiling.numTiles == 0)
+        {
+            DestroyGpu(gpu);
+            log.harness("GetResourceTiling returned 0 tiles");
+            return FinishCase(log);
+        }
+        MarkStep(log, "create_pool");
+        ComPtr<ID3D12Heap> pool;
+        hr = CreateTiledTilePool(dev, tiling.numTiles, pool);
+        log.kvHr("hr_create_heap", hr);
+        DrainDebugMessages(log, ctx, "create_pool");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            log.set(cls, VerdictFromExpectation(true, cls),
+                "CreateHeap failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        MapTiledPrefix(gpu.queue.Get(), tex.Get(), pool.Get(), tiling.numTiles, tiling.numTiles);
+
+        std::vector<std::vector<BYTE>> subData(1);
+        subData[0] = BuildTiledTextureBytes(td.format, 256, 256,
+            [](UINT x, UINT y, float c[4])
+            {
+                if (x < 128 && y < 128) { c[0] = 1; c[1] = 0; c[2] = 0; }
+                else if (x >= 128 && y < 128) { c[0] = 0; c[1] = 1; c[2] = 0; }
+                else if (x < 128 && y >= 128) { c[0] = 0; c[1] = 0; c[2] = 1; }
+                else { c[0] = 1; c[1] = 1; c[2] = 0; }
+                c[3] = 1;
+            });
+        TiledPassResult pass = InitTiledReservedTexture(opts, ctx, gpu, log, tex.Get(), subData, "init");
+        if (TiledPassFailed(pass))
+        {
+            DestroyGpu(gpu);
+            return FinishTiledPassFailure(log, pass, "init");
+        }
+
+        ComPtr<ID3D12RootSignature> rs;
+        std::string serErr;
+        MarkStep(log, "root_signature");
+        hr = CreateTiledComputeSampleRootSignature(api, dev, D3D12_FILTER_MIN_MAG_MIP_POINT,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0.0f, 0.0f, 4, rs, serErr);
+        log.kvHr("hr_root_signature", hr);
+        if (!serErr.empty()) log.kv("root_signature_error", serErr);
+        DrainDebugMessages(log, ctx, "root_signature");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG";
+            log.set(cls, VerdictFromExpectation(true, cls),
+                "tiled sample root signature failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        ComPtr<ID3D12PipelineState> pso;
+        MarkStep(log, "pso");
+        hr = CreateComputePso(dev, rs.Get(), g_sh_tiled_sample_plain,
+            sizeof(g_sh_tiled_sample_plain), pso);
+        log.kvHr("hr_pso", hr);
+        DrainDebugMessages(log, ctx, "pso");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO";
+            log.set(cls, VerdictFromExpectation(true, cls),
+                "tiled sample compute PSO failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        struct Quad { const char* name; float u; float v; float r; float g; float b; };
+        const Quad quads[4] =
+        {
+            { "tl", 0.25f, 0.25f, 1.0f, 0.0f, 0.0f },
+            { "tr", 0.75f, 0.25f, 0.0f, 1.0f, 0.0f },
+            { "bl", 0.25f, 0.75f, 0.0f, 0.0f, 1.0f },
+            { "br", 0.75f, 0.75f, 1.0f, 1.0f, 0.0f },
+        };
+        bool allOk = true;
+        for (const Quad& q : quads)
+        {
+            const std::string label = std::string("sample_") + q.name;
+            pass = RunTiledSamplePass(opts, ctx, gpu, log, rs.Get(), pso.Get(), false, 1,
+                tex.Get(), td.format, q.u, q.v, 0.0f, 0.0f, false, label.c_str());
+            if (TiledPassFailed(pass))
+            {
+                DestroyGpu(gpu);
+                return FinishTiledPassFailure(log, pass, label.c_str());
+            }
+            const bool ok = TiledColorNear(pass.color, q.r, q.g, q.b, 1.0f, 0.02f);
+            if (!ok) allOk = false;
+            log.kv(label + "_color", TiledColorString(pass.color));
+            log.kvBool(label + "_ok", ok);
+        }
+        DestroyGpu(gpu);
+        const std::string cls = allOk ? "OK_CORRECT" : "OK_INCORRECT";
+        log.set(cls, VerdictFromExpectation(true, cls),
+            allOk ? "reserved 256x256 mapped tiles initialized and sampled correctly"
+                  : "mapped/initialized reserved texture sampling mismatch");
+        return FinishCase(log);
+    }
+
+    int CaseTiledT2NonpackedMip(const D3D12Api& api, const Options& opts, ResultLog& log, size_t adapterIndex)
+    {
+        (void)adapterIndex;
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        const unsigned tier = static_cast<unsigned>(caps.options.TiledResourcesTier);
+        const bool tier2 = tier >= static_cast<unsigned>(D3D12_TILED_RESOURCES_TIER_2);
+        log.kv("tiled_resources_tier", static_cast<unsigned long long>(tier));
+        log.kvBool("expect_tier2_semantics", tier2);
+        if (tier < static_cast<unsigned>(D3D12_TILED_RESOURCES_TIER_1))
+        {
+            log.set("SKIPPED_TILED_NOT_SUPPORTED", "SKIP",
+                FormatString("TiledResourcesTier=%u", tier));
+            return FinishCase(log);
+        }
+        ID3D12Device* dev = ctx.device.Get();
+        Gpu gpu;
+        HRESULT hr = CreateGpu(dev, gpu, err);
+        if (FAILED(hr))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        TiledTextureDesc td;
+        td.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.width = 384;
+        td.height = 384;
+        td.arraySize = 1;
+        // 3 mips: 384 (3x3 tiles), 192 (2x2 tiles, >= one standard tile),
+        // 96 (smaller than a standard tile, allowed to be packed on Tier 2).
+        // The extra coarsest mip keeps sampler MaxLOD=2 within the resource's
+        // mip range while leaving mip1 strictly inside the clamped range.
+        td.mipLevels = 3;
+        MarkStep(log, "create_reserved");
+        ComPtr<ID3D12Resource> tex;
+        hr = CreateTiledReservedTexture(dev, td, tex);
+        log.kvHr("hr_create_reserved", hr);
+        DrainDebugMessages(log, ctx, "create_reserved");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "CreateReservedResource(384x384, 3 mips) failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        TiledTilingInfo tiling;
+        QueryTiledTiling(dev, tex.Get(), log, "tiling", tiling);
+        if (tiling.numTiles == 0)
+        {
+            DestroyGpu(gpu);
+            log.harness("GetResourceTiling returned 0 tiles");
+            return FinishCase(log);
+        }
+        MarkStep(log, "create_pool");
+        ComPtr<ID3D12Heap> pool;
+        hr = CreateTiledTilePool(dev, tiling.numTiles, pool);
+        log.kvHr("hr_create_heap", hr);
+        DrainDebugMessages(log, ctx, "create_pool");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "CreateHeap failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        MapTiledPrefix(gpu.queue.Get(), tex.Get(), pool.Get(), tiling.numTiles, tiling.numTiles);
+        std::vector<std::vector<BYTE>> subData(3);
+        subData[0] = BuildTiledSolidBytes(td.format, 384, 384, 1.0f, 0.0f, 0.0f, 1.0f);
+        subData[1] = BuildTiledSolidBytes(td.format, 192, 192, 0.0f, 0.0f, 1.0f, 1.0f);
+        TiledPassResult pass = InitTiledReservedTexture(opts, ctx, gpu, log, tex.Get(), subData, "init");
+        if (TiledPassFailed(pass))
+        {
+            DestroyGpu(gpu);
+            return FinishTiledPassFailure(log, pass, "init");
+        }
+
+        ComPtr<ID3D12RootSignature> rs;
+        std::string serErr;
+        MarkStep(log, "root_signature");
+        hr = CreateTiledComputeSampleRootSignature(api, dev, D3D12_FILTER_MIN_MAG_MIP_POINT,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0.0f, 1.0f, 4, rs, serErr);
+        log.kvHr("hr_root_signature", hr);
+        if (!serErr.empty()) log.kv("root_signature_error", serErr);
+        DrainDebugMessages(log, ctx, "root_signature");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG";
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "tiled sample root signature failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        ComPtr<ID3D12PipelineState> pso;
+        MarkStep(log, "pso");
+        hr = CreateComputePso(dev, rs.Get(), g_sh_tiled_sample_plain,
+            sizeof(g_sh_tiled_sample_plain), pso);
+        log.kvHr("hr_pso", hr);
+        DrainDebugMessages(log, ctx, "pso");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO";
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "tiled sample compute PSO failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        ComPtr<ID3D12PipelineState> loadPso;
+        MarkStep(log, "load_pso");
+        hr = CreateComputePso(dev, rs.Get(), g_sh_tiled_load_mip,
+            sizeof(g_sh_tiled_load_mip), loadPso);
+        log.kvHr("load_hr_pso", hr);
+        DrainDebugMessages(log, ctx, "load_pso");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO";
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "tiled mip-load compute PSO failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        pass = RunTiledSamplePass(opts, ctx, gpu, log, rs.Get(), pso.Get(), false, 1,
+            tex.Get(), td.format, 0.5f, 0.5f, 0.0f, 0.0f, false, "sample_mip0");
+        if (TiledPassFailed(pass))
+        {
+            DestroyGpu(gpu);
+            return FinishTiledPassFailure(log, pass, "sample_mip0");
+        }
+        const bool mip0Ok = TiledColorNear(pass.color, 1.0f, 0.0f, 0.0f, 1.0f, 0.02f);
+        log.kv("sample_mip0_color", TiledColorString(pass.color));
+        log.kvBool("sample_mip0_ok", mip0Ok);
+
+        // Read mip1 via SRV Load rather than a sampler LOD: direct mip
+        // addressing is independent of sampler LOD filtering and isolates
+        // whether mip1 is a distinct, correctly-mapped tiled subresource.
+        pass = RunTiledLoadPass(opts, ctx, gpu, log, rs.Get(), loadPso.Get(),
+            tex.Get(), td.format, 96, 96, 1, "load_mip1");
+        if (TiledPassFailed(pass))
+        {
+            DestroyGpu(gpu);
+            return FinishTiledPassFailure(log, pass, "load_mip1");
+        }
+        const bool mip1Ok = TiledColorNear(pass.color, 0.0f, 0.0f, 1.0f, 1.0f, 0.02f);
+        log.kv("load_mip1_color", TiledColorString(pass.color));
+        log.kvBool("load_mip1_ok", mip1Ok);
+
+        // Tier 2 guarantees non-packing when a mip is at least one standard
+        // tile shape (mip1 is 192x192 vs 128x128). Mip2 (96x96) may legally be
+        // packed, so NumPackedMips > 0 alone does not disprove Tier 2; check
+        // the mip1 subresource tiling directly.
+        const bool nonpacked = tiling.subresource.size() > 1 &&
+            tiling.subresource[1].WidthInTiles >= 1 &&
+            tiling.subresource[1].HeightInTiles >= 1;
+        log.kvBool("tiling_nonpacked", nonpacked);
+        log.kvBool("mip1_covers_at_least_one_tile", nonpacked);
+        const bool mip2Packed = tiling.subresource.size() > 2 &&
+            tiling.subresource[2].WidthInTiles == 0 &&
+            tiling.subresource[2].HeightInTiles == 0;
+        log.kvBool("mip2_packed", mip2Packed);
+        DestroyGpu(gpu);
+        const bool tier2Semantics = nonpacked && mip0Ok && mip1Ok;
+        const std::string cls = tier2Semantics ? "OK_CORRECT" : "OK_INCORRECT";
+        const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+        log.set(cls, verdict, FormatString(
+            "nonpacked=%d mip0_ok=%d mip1_ok=%d packedMips=%u packedTiles=%u tiles=%u",
+            nonpacked ? 1 : 0, mip0Ok ? 1 : 0, mip1Ok ? 1 : 0,
+            static_cast<unsigned>(tiling.packed.NumPackedMips),
+            static_cast<unsigned>(tiling.packed.NumTilesForPackedMips), tiling.numTiles));
+        return FinishCase(log);
+    }
+
+    int CaseTiledT2Null(const D3D12Api& api, const Options& opts, ResultLog& log, size_t adapterIndex)
+    {
+        (void)adapterIndex;
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        const unsigned tier = static_cast<unsigned>(caps.options.TiledResourcesTier);
+        const bool tier2 = tier >= static_cast<unsigned>(D3D12_TILED_RESOURCES_TIER_2);
+        log.kv("tiled_resources_tier", static_cast<unsigned long long>(tier));
+        log.kvBool("expect_tier2_semantics", tier2);
+        if (tier < static_cast<unsigned>(D3D12_TILED_RESOURCES_TIER_1))
+        {
+            log.set("SKIPPED_TILED_NOT_SUPPORTED", "SKIP",
+                FormatString("TiledResourcesTier=%u", tier));
+            return FinishCase(log);
+        }
+        ID3D12Device* dev = ctx.device.Get();
+        Gpu gpu;
+        HRESULT hr = CreateGpu(dev, gpu, err);
+        if (FAILED(hr))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        TiledTextureDesc td;
+        td.format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        td.width = 128;
+        td.height = 128;
+        td.arraySize = 1;
+        td.mipLevels = 1;
+        td.flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        MarkStep(log, "create_reserved");
+        ComPtr<ID3D12Resource> tex;
+        hr = CreateTiledReservedTexture(dev, td, tex);
+        log.kvHr("hr_create_reserved", hr);
+        DrainDebugMessages(log, ctx, "create_reserved");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "CreateReservedResource failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        TiledTilingInfo tiling;
+        QueryTiledTiling(dev, tex.Get(), log, "tiling", tiling);
+        if (tiling.numTiles == 0)
+        {
+            DestroyGpu(gpu);
+            log.harness("GetResourceTiling returned 0 tiles");
+            return FinishCase(log);
+        }
+        MarkStep(log, "create_pool");
+        ComPtr<ID3D12Heap> pool;
+        hr = CreateTiledTilePool(dev, tiling.numTiles, pool);
+        log.kvHr("hr_create_heap", hr);
+        DrainDebugMessages(log, ctx, "create_pool");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "CreateHeap failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        MapTiledPrefix(gpu.queue.Get(), tex.Get(), pool.Get(), tiling.numTiles, tiling.numTiles);
+        std::vector<std::vector<BYTE>> subData(1);
+        subData[0] = BuildTiledSolidBytes(td.format, 128, 128, 0.25f, 0.5f, 0.75f, 1.0f);
+        TiledPassResult pass = InitTiledReservedTexture(opts, ctx, gpu, log, tex.Get(), subData, "init");
+        if (TiledPassFailed(pass))
+        {
+            DestroyGpu(gpu);
+            return FinishTiledPassFailure(log, pass, "init");
+        }
+        const UINT mappedTiles = tiling.numTiles > 1 ? tiling.numTiles - 1 : 0;
+        MapTiledPrefix(gpu.queue.Get(), tex.Get(), pool.Get(), tiling.numTiles, mappedTiles);
+        log.kv("mapped_tiles", static_cast<unsigned long long>(mappedTiles));
+        log.kv("total_tiles", static_cast<unsigned long long>(tiling.numTiles));
+
+        ComPtr<ID3D12RootSignature> rs;
+        std::string serErr;
+        MarkStep(log, "root_signature");
+        hr = CreateTiledComputeSampleRootSignature(api, dev, D3D12_FILTER_MIN_MAG_MIP_POINT,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0.0f, 0.0f, 4, rs, serErr);
+        log.kvHr("hr_root_signature", hr);
+        if (!serErr.empty()) log.kv("root_signature_error", serErr);
+        DrainDebugMessages(log, ctx, "root_signature");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG";
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "tiled sample root signature failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        ComPtr<ID3D12PipelineState> pso;
+        MarkStep(log, "pso");
+        hr = CreateComputePso(dev, rs.Get(), g_sh_tiled_sample_plain,
+            sizeof(g_sh_tiled_sample_plain), pso);
+        log.kvHr("hr_pso", hr);
+        DrainDebugMessages(log, ctx, "pso");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO";
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "tiled sample compute PSO failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        struct Quad { const char* name; float u; float v; };
+        const Quad quads[4] =
+        {
+            { "tl", 0.25f, 0.25f },
+            { "tr", 0.75f, 0.25f },
+            { "bl", 0.25f, 0.75f },
+            { "br", 0.75f, 0.75f },
+        };
+        int mappedOk = 0;
+        int nullOk = 0;
+        int nullQuadrant = -1;
+        for (int i = 0; i < 4; ++i)
+        {
+            const Quad& q = quads[i];
+            const std::string label = std::string("read_") + q.name;
+            pass = RunTiledSamplePass(opts, ctx, gpu, log, rs.Get(), pso.Get(), false, 1,
+                tex.Get(), td.format, q.u, q.v, 0.0f, 0.0f, false, label.c_str());
+            if (TiledPassFailed(pass))
+            {
+                DestroyGpu(gpu);
+                return FinishTiledPassFailure(log, pass, label.c_str());
+            }
+            log.kv(label + "_color", TiledColorString(pass.color));
+            const bool mapped = TiledColorNear(pass.color, 0.25f, 0.5f, 0.75f, 1.0f, 0.01f);
+            const bool isNull = TiledColorZero(pass.color, 0.001f);
+            log.kvBool(label + "_mapped_ok", mapped);
+            log.kvBool(label + "_null_ok", isNull);
+            if (mapped) ++mappedOk;
+            if (isNull) { ++nullOk; nullQuadrant = i; }
+        }
+        const bool readSemanticsOk = mappedOk == 3 && nullOk == 1;
+        log.kv("null_quadrant_index", static_cast<unsigned long long>(nullQuadrant));
+        log.kvBool("null_read_semantics_ok", readSemanticsOk);
+
+        MarkStep(log, "write_root_signature");
+        ComPtr<ID3D12RootSignature> writeRs;
+        serErr.clear();
+        hr = CreateTiledWriteRootSignature(api, dev, writeRs, serErr);
+        log.kvHr("hr_write_root_signature", hr);
+        if (!serErr.empty()) log.kv("write_root_signature_error", serErr);
+        DrainDebugMessages(log, ctx, "write_root_signature");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG";
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "tiled write root signature failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        ComPtr<ID3D12PipelineState> writePso;
+        MarkStep(log, "write_pso");
+        hr = CreateComputePso(dev, writeRs.Get(), g_sh_tiled_write, sizeof(g_sh_tiled_write), writePso);
+        log.kvHr("hr_write_pso", hr);
+        DrainDebugMessages(log, ctx, "write_pso");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO";
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "tiled write compute PSO failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        // Write a mapped tile (top-left, pixel 10,10) and a NULL tile
+        // (bottom-right once mappedTiles == numTiles-1 for a 2x2 grid).
+        const float red[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+        const float green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+        pass = RunTiledWritePass(opts, ctx, gpu, log, writeRs.Get(), writePso.Get(),
+            tex.Get(), td.format, 10, 10, red, "write_mapped");
+        if (TiledPassFailed(pass))
+        {
+            DestroyGpu(gpu);
+            return FinishTiledPassFailure(log, pass, "write_mapped");
+        }
+        pass = RunTiledWritePass(opts, ctx, gpu, log, writeRs.Get(), writePso.Get(),
+            tex.Get(), td.format, 74, 74, green, "write_null");
+        if (TiledPassFailed(pass))
+        {
+            DestroyGpu(gpu);
+            return FinishTiledPassFailure(log, pass, "write_null");
+        }
+
+        pass = RunTiledSamplePass(opts, ctx, gpu, log, rs.Get(), pso.Get(), false, 1,
+            tex.Get(), td.format, 10.5f / 128.0f, 10.5f / 128.0f, 0.0f, 0.0f, false,
+            "read_after_write_mapped");
+        if (TiledPassFailed(pass))
+        {
+            DestroyGpu(gpu);
+            return FinishTiledPassFailure(log, pass, "read_after_write_mapped");
+        }
+        const bool writeMappedOk = TiledColorNear(pass.color, 1.0f, 0.0f, 0.0f, 1.0f, 0.01f);
+        log.kv("read_after_write_mapped_color", TiledColorString(pass.color));
+        log.kvBool("write_mapped_ok", writeMappedOk);
+
+        pass = RunTiledSamplePass(opts, ctx, gpu, log, rs.Get(), pso.Get(), false, 1,
+            tex.Get(), td.format, 74.5f / 128.0f, 74.5f / 128.0f, 0.0f, 0.0f, false,
+            "read_after_write_null");
+        if (TiledPassFailed(pass))
+        {
+            DestroyGpu(gpu);
+            return FinishTiledPassFailure(log, pass, "read_after_write_null");
+        }
+        const bool writeNullOk = TiledColorZero(pass.color, 0.001f);
+        log.kv("read_after_write_null_color", TiledColorString(pass.color));
+        log.kvBool("write_null_discarded_ok", writeNullOk);
+
+        DestroyGpu(gpu);
+        const bool tier2Semantics = readSemanticsOk && writeMappedOk && writeNullOk;
+        const std::string cls = tier2Semantics ? "OK_CORRECT" : "OK_INCORRECT";
+        const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+        log.set(cls, verdict, FormatString(
+            "readNull=%d writeMapped=%d writeNullDiscard=%d mappedQuadrants=%d nullQuadrants=%d",
+            readSemanticsOk ? 1 : 0, writeMappedOk ? 1 : 0, writeNullOk ? 1 : 0, mappedOk, nullOk));
+        return FinishCase(log);
+    }
+
+    int CaseTiledT2ClampStatus(const D3D12Api& api, const Options& opts, ResultLog& log, size_t adapterIndex)
+    {
+        (void)adapterIndex;
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        const unsigned tier = static_cast<unsigned>(caps.options.TiledResourcesTier);
+        const bool tier2 = tier >= static_cast<unsigned>(D3D12_TILED_RESOURCES_TIER_2);
+        log.kv("tiled_resources_tier", static_cast<unsigned long long>(tier));
+        log.kvBool("expect_tier2_semantics", tier2);
+        if (tier < static_cast<unsigned>(D3D12_TILED_RESOURCES_TIER_1))
+        {
+            log.set("SKIPPED_TILED_NOT_SUPPORTED", "SKIP",
+                FormatString("TiledResourcesTier=%u", tier));
+            return FinishCase(log);
+        }
+        ID3D12Device* dev = ctx.device.Get();
+        Gpu gpu;
+        HRESULT hr = CreateGpu(dev, gpu, err);
+        if (FAILED(hr))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+
+        // --- clamp sub-test: 256x256 with mip0 red, mip1 blue ---
+        TiledTextureDesc td;
+        td.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.width = 256;
+        td.height = 256;
+        td.arraySize = 1;
+        td.mipLevels = 2;
+        MarkStep(log, "clamp_create_reserved");
+        ComPtr<ID3D12Resource> clampTex;
+        hr = CreateTiledReservedTexture(dev, td, clampTex);
+        log.kvHr("hr_clamp_create_reserved", hr);
+        DrainDebugMessages(log, ctx, "clamp_create_reserved");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "CreateReservedResource(clamp texture) failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        TiledTilingInfo clampTiling;
+        QueryTiledTiling(dev, clampTex.Get(), log, "clamp_tiling", clampTiling);
+        MarkStep(log, "clamp_create_pool");
+        ComPtr<ID3D12Heap> clampPool;
+        hr = CreateTiledTilePool(dev, clampTiling.numTiles, clampPool);
+        log.kvHr("hr_clamp_create_heap", hr);
+        DrainDebugMessages(log, ctx, "clamp_create_pool");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "CreateHeap(clamp pool) failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        MapTiledPrefix(gpu.queue.Get(), clampTex.Get(), clampPool.Get(), clampTiling.numTiles, clampTiling.numTiles);
+        std::vector<std::vector<BYTE>> clampData(2);
+        clampData[0] = BuildTiledSolidBytes(td.format, 256, 256, 1.0f, 0.0f, 0.0f, 1.0f);
+        clampData[1] = BuildTiledSolidBytes(td.format, 128, 128, 0.0f, 0.0f, 1.0f, 1.0f);
+        TiledPassResult pass = InitTiledReservedTexture(opts, ctx, gpu, log, clampTex.Get(), clampData, "clamp_init");
+        if (TiledPassFailed(pass))
+        {
+            DestroyGpu(gpu);
+            return FinishTiledPassFailure(log, pass, "clamp_init");
+        }
+
+        bool clampRejected = false;
+        std::string clampRejectCls;
+        bool clamp0Ok = false;
+        bool clamp1Ok = false;
+        bool clampAllOk = false;
+        bool statusRejected = false;
+        std::string statusRejectCls;
+        MarkStep(log, "clamp_root_signature");
+        ComPtr<ID3D12RootSignature> gfxRs;
+        std::string serErr;
+        hr = CreateTiledGraphicsRootSignature(api, dev, D3D12_FILTER_MIN_MAG_MIP_POINT,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0.0f, 1.0f, gfxRs, serErr);
+        log.kvHr("hr_clamp_root_signature", hr);
+        if (!serErr.empty()) log.kv("clamp_root_signature_error", serErr);
+        DrainDebugMessages(log, ctx, "clamp_root_signature");
+        if (FAILED(hr))
+        {
+            if (IsDeviceRemovedHr(hr))
+            {
+                DestroyGpu(gpu);
+                log.set("DEVICE_REMOVED", "TDR", "clamp root signature created device removal: " + HexHr(hr));
+                return FinishCase(log);
+            }
+            clampRejected = true;
+            clampRejectCls = "REJECT_SIG";
+            log.kv("clamp_root_signature_status", "rejected");
+        }
+        else
+        {
+            ComPtr<ID3D12PipelineState> gfxPso;
+            MarkStep(log, "clamp_pso");
+            hr = CreateTiledGraphicsPso(dev, gfxRs.Get(), gfxPso);
+            log.kvHr("hr_clamp_pso", hr);
+            DrainDebugMessages(log, ctx, "clamp_pso");
+            if (FAILED(hr))
+            {
+                if (IsDeviceRemovedHr(hr))
+                {
+                    DestroyGpu(gpu);
+                    log.set("DEVICE_REMOVED", "TDR", "clamp graphics PSO created device removal: " + HexHr(hr));
+                    return FinishCase(log);
+                }
+                clampRejected = true;
+                clampRejectCls = "REJECT_PSO";
+                log.kv("clamp_pso_status", "rejected");
+            }
+            else
+            {
+                const float step = 1.0f / 256.0f;
+                pass = RunTiledGraphicsPass(opts, ctx, gpu, log, gfxRs.Get(), gfxPso.Get(),
+                    clampTex.Get(), td.format, 0.25f, 0.25f, step, step, 0.0f, "clamp_0");
+                if (TiledPassFailed(pass))
+                {
+                    DestroyGpu(gpu);
+                    return FinishTiledPassFailure(log, pass, "clamp_0");
+                }
+                clamp0Ok = TiledColorNear(pass.color, 1.0f, 0.0f, 0.0f, 1.0f, 0.02f) &&
+                           TiledStatusTrue(pass.status);
+                log.kv("clamp_0_color", TiledColorString(pass.color));
+                log.kv("clamp_0_status", TiledColorString(pass.status));
+                log.kvBool("clamp_0_ok", clamp0Ok);
+
+                pass = RunTiledGraphicsPass(opts, ctx, gpu, log, gfxRs.Get(), gfxPso.Get(),
+                    clampTex.Get(), td.format, 0.25f, 0.25f, step, step, 1.0f, "clamp_1");
+                if (TiledPassFailed(pass))
+                {
+                    DestroyGpu(gpu);
+                    return FinishTiledPassFailure(log, pass, "clamp_1");
+                }
+                clamp1Ok = TiledColorNear(pass.color, 0.0f, 0.0f, 1.0f, 1.0f, 0.02f) &&
+                           TiledStatusTrue(pass.status);
+                log.kv("clamp_1_color", TiledColorString(pass.color));
+                log.kv("clamp_1_status", TiledColorString(pass.status));
+                log.kvBool("clamp_1_ok", clamp1Ok);
+                clampAllOk = clamp0Ok && clamp1Ok;
+                log.kvBool("clamp_all_ok", clampAllOk);
+            }
+        }
+
+        // --- status sub-test: 256x256, one of four tiles NULL ---
+        TiledTextureDesc sd;
+        sd.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.width = 256;
+        sd.height = 256;
+        sd.arraySize = 1;
+        sd.mipLevels = 1;
+        MarkStep(log, "status_create_reserved");
+        ComPtr<ID3D12Resource> statusTex;
+        hr = CreateTiledReservedTexture(dev, sd, statusTex);
+        log.kvHr("hr_status_create_reserved", hr);
+        DrainDebugMessages(log, ctx, "status_create_reserved");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "CreateReservedResource(status texture) failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        TiledTilingInfo statusTiling;
+        QueryTiledTiling(dev, statusTex.Get(), log, "status_tiling", statusTiling);
+        MarkStep(log, "status_create_pool");
+        ComPtr<ID3D12Heap> statusPool;
+        hr = CreateTiledTilePool(dev, statusTiling.numTiles, statusPool);
+        log.kvHr("hr_status_create_heap", hr);
+        DrainDebugMessages(log, ctx, "status_create_pool");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "CreateHeap(status pool) failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        MapTiledPrefix(gpu.queue.Get(), statusTex.Get(), statusPool.Get(), statusTiling.numTiles, statusTiling.numTiles);
+        std::vector<std::vector<BYTE>> statusData(1);
+        statusData[0] = BuildTiledSolidBytes(sd.format, 256, 256, 0.0f, 1.0f, 0.0f, 1.0f);
+        pass = InitTiledReservedTexture(opts, ctx, gpu, log, statusTex.Get(), statusData, "status_init");
+        if (TiledPassFailed(pass))
+        {
+            DestroyGpu(gpu);
+            return FinishTiledPassFailure(log, pass, "status_init");
+        }
+        const UINT statusMapped = statusTiling.numTiles > 1 ? statusTiling.numTiles - 1 : 0;
+        MapTiledPrefix(gpu.queue.Get(), statusTex.Get(), statusPool.Get(), statusTiling.numTiles, statusMapped);
+        log.kv("status_mapped_tiles", static_cast<unsigned long long>(statusMapped));
+        log.kv("status_total_tiles", static_cast<unsigned long long>(statusTiling.numTiles));
+
+        ComPtr<ID3D12RootSignature> compRs;
+        MarkStep(log, "status_root_signature");
+        hr = CreateTiledComputeSampleRootSignature(api, dev, D3D12_FILTER_MIN_MAG_MIP_POINT,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0.0f, 0.0f, 4, compRs, serErr);
+        log.kvHr("hr_status_root_signature", hr);
+        if (!serErr.empty()) log.kv("status_root_signature_error", serErr);
+        DrainDebugMessages(log, ctx, "status_root_signature");
+        int statusMappedOk = 0;
+        int statusNullOk = 0;
+        if (FAILED(hr))
+        {
+            if (IsDeviceRemovedHr(hr))
+            {
+                DestroyGpu(gpu);
+                log.set("DEVICE_REMOVED", "TDR", "status root signature created device removal: " + HexHr(hr));
+                return FinishCase(log);
+            }
+            statusRejected = true;
+            statusRejectCls = "REJECT_SIG";
+            log.kv("status_root_signature_status", "rejected");
+        }
+        else
+        {
+            ComPtr<ID3D12PipelineState> compPso;
+            MarkStep(log, "status_pso");
+            hr = CreateComputePso(dev, compRs.Get(), g_sh_tiled_sample, sizeof(g_sh_tiled_sample), compPso);
+            log.kvHr("hr_status_pso", hr);
+            DrainDebugMessages(log, ctx, "status_pso");
+            if (FAILED(hr))
+            {
+                if (IsDeviceRemovedHr(hr))
+                {
+                    DestroyGpu(gpu);
+                    log.set("DEVICE_REMOVED", "TDR", "status compute PSO created device removal: " + HexHr(hr));
+                    return FinishCase(log);
+                }
+                statusRejected = true;
+                statusRejectCls = "REJECT_PSO";
+                log.kv("status_pso_status", "rejected");
+            }
+            else
+            {
+                struct StatusQuad { const char* name; float u; float v; };
+                const StatusQuad squads[4] =
+                {
+                    { "tl", 0.25f, 0.25f },
+                    { "tr", 0.75f, 0.25f },
+                    { "bl", 0.25f, 0.75f },
+                    { "br", 0.75f, 0.75f },
+                };
+                for (int i = 0; i < 4; ++i)
+                {
+                    const std::string label = std::string("status_") + squads[i].name;
+                    pass = RunTiledSamplePass(opts, ctx, gpu, log, compRs.Get(), compPso.Get(), false, 1,
+                        statusTex.Get(), sd.format, squads[i].u, squads[i].v, 0.0f, 0.0f, true, label.c_str());
+                    if (TiledPassFailed(pass))
+                    {
+                        DestroyGpu(gpu);
+                        return FinishTiledPassFailure(log, pass, label.c_str());
+                    }
+                    log.kv(label + "_color", TiledColorString(pass.color));
+                    log.kv(label + "_status", TiledColorString(pass.status));
+                    const bool mapped = TiledColorNear(pass.color, 0.0f, 1.0f, 0.0f, 1.0f, 0.02f) &&
+                                        TiledStatusTrue(pass.status);
+                    const bool isNull = TiledColorZero(pass.color, 0.001f) && TiledStatusFalse(pass.status);
+                    log.kvBool(label + "_mapped_ok", mapped);
+                    log.kvBool(label + "_null_ok", isNull);
+                    if (mapped) ++statusMappedOk;
+                    if (isNull) ++statusNullOk;
+                }
+            }
+        }
+        const bool statusAllOk = statusMappedOk == 3 && statusNullOk == 1;
+        log.kvBool("status_all_ok", statusAllOk);
+
+        DestroyGpu(gpu);
+        const bool tier2Semantics = clampAllOk && statusAllOk;
+        std::string cls;
+        if (clampRejected || statusRejected)
+        {
+            cls = clampRejected ? clampRejectCls : statusRejectCls;
+            if (cls.empty()) cls = "REJECT_PSO";
+        }
+        else
+        {
+            cls = tier2Semantics ? "OK_CORRECT" : "OK_INCORRECT";
+        }
+        const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+        log.set(cls, verdict, FormatString(
+            "clamp_rejected=%d status_rejected=%d clamp0=%d clamp1=%d mapped=%d null=%d",
+            clampRejected ? 1 : 0, statusRejected ? 1 : 0,
+            clamp0Ok ? 1 : 0, clamp1Ok ? 1 : 0, statusMappedOk, statusNullOk));
+        return FinishCase(log);
+    }
+
+    int CaseTiledT2MinMax(const D3D12Api& api, const Options& opts, ResultLog& log, size_t adapterIndex)
+    {
+        (void)adapterIndex;
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        const unsigned tier = static_cast<unsigned>(caps.options.TiledResourcesTier);
+        const bool tier2 = tier >= static_cast<unsigned>(D3D12_TILED_RESOURCES_TIER_2);
+        log.kv("tiled_resources_tier", static_cast<unsigned long long>(tier));
+        log.kvBool("expect_tier2_semantics", tier2);
+        if (tier < static_cast<unsigned>(D3D12_TILED_RESOURCES_TIER_1))
+        {
+            log.set("SKIPPED_TILED_NOT_SUPPORTED", "SKIP",
+                FormatString("TiledResourcesTier=%u", tier));
+            return FinishCase(log);
+        }
+        ID3D12Device* dev = ctx.device.Get();
+        Gpu gpu;
+        HRESULT hr = CreateGpu(dev, gpu, err);
+        if (FAILED(hr))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        TiledTextureDesc td;
+        td.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.width = 128;
+        td.height = 128;
+        td.arraySize = 1;
+        td.mipLevels = 1;
+        MarkStep(log, "create_reserved");
+        ComPtr<ID3D12Resource> tex;
+        hr = CreateTiledReservedTexture(dev, td, tex);
+        log.kvHr("hr_create_reserved", hr);
+        DrainDebugMessages(log, ctx, "create_reserved");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "CreateReservedResource failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        TiledTilingInfo tiling;
+        QueryTiledTiling(dev, tex.Get(), log, "tiling", tiling);
+        MarkStep(log, "create_pool");
+        ComPtr<ID3D12Heap> pool;
+        hr = CreateTiledTilePool(dev, tiling.numTiles, pool);
+        log.kvHr("hr_create_heap", hr);
+        DrainDebugMessages(log, ctx, "create_pool");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+            log.set(cls, verdict, "CreateHeap failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        MapTiledPrefix(gpu.queue.Get(), tex.Get(), pool.Get(), tiling.numTiles, tiling.numTiles);
+        std::vector<std::vector<BYTE>> subData(1);
+        subData[0] = BuildTiledTextureBytes(td.format, 128, 128,
+            [](UINT x, UINT y, float c[4])
+            {
+                c[0] = 0.5f; c[1] = 0.5f; c[2] = 0.5019608f; c[3] = 1.0f;
+                if (x == 0 && y == 0) { c[0] = 0.0f; c[1] = 192.0f / 255.0f; }
+                else if (x == 1 && y == 0) { c[0] = 64.0f / 255.0f; c[1] = 128.0f / 255.0f; }
+                else if (x == 0 && y == 1) { c[0] = 128.0f / 255.0f; c[1] = 64.0f / 255.0f; }
+                else if (x == 1 && y == 1) { c[0] = 192.0f / 255.0f; c[1] = 0.0f; }
+                c[2] = 128.0f / 255.0f;
+            });
+        TiledPassResult pass = InitTiledReservedTexture(opts, ctx, gpu, log, tex.Get(), subData, "init");
+        if (TiledPassFailed(pass))
+        {
+            DestroyGpu(gpu);
+            return FinishTiledPassFailure(log, pass, "init");
+        }
+
+        struct FilterCase
+        {
+            const char* name;
+            D3D12_FILTER filter;
+            float expR;
+            float expG;
+        };
+        const FilterCase filters[3] =
+        {
+            { "linear", D3D12_FILTER_MIN_MAG_MIP_LINEAR, 96.0f / 255.0f, 96.0f / 255.0f },
+            { "min", D3D12_FILTER_MINIMUM_MIN_MAG_MIP_LINEAR, 0.0f, 0.0f },
+            { "max", D3D12_FILTER_MAXIMUM_MIN_MAG_MIP_LINEAR, 192.0f / 255.0f, 192.0f / 255.0f },
+        };
+        bool linearOk = false;
+        bool minOk = false;
+        bool maxOk = false;
+        bool anyRejected = false;
+        std::string firstReject;
+        for (const FilterCase& f : filters)
+        {
+            const std::string prefix = std::string("filter_") + f.name;
+            MarkStep(log, prefix + "_root_signature");
+            ComPtr<ID3D12RootSignature> rs;
+            std::string serErr;
+            hr = CreateTiledGraphicsRootSignature(api, dev, f.filter, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                0.0f, 0.0f, rs, serErr);
+            log.kvHr(prefix + "_hr_root_signature", hr);
+            if (!serErr.empty()) log.kv(prefix + "_root_signature_error", serErr);
+            DrainDebugMessages(log, ctx, (prefix + "_root_signature").c_str());
+            if (FAILED(hr))
+            {
+                anyRejected = true;
+                if (firstReject.empty()) firstReject = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG";
+                log.kv(prefix + "_status", "root_signature_rejected");
+                if (IsDeviceRemovedHr(hr))
+                {
+                    DestroyGpu(gpu);
+                    log.set("DEVICE_REMOVED", "TDR", prefix + " root signature filtered device removal");
+                    return FinishCase(log);
+                }
+                continue;
+            }
+            MarkStep(log, prefix + "_pso");
+            ComPtr<ID3D12PipelineState> pso;
+            hr = CreateTiledPlainGraphicsPso(dev, rs.Get(), pso);
+            log.kvHr(prefix + "_hr_pso", hr);
+            DrainDebugMessages(log, ctx, (prefix + "_pso").c_str());
+            if (FAILED(hr))
+            {
+                anyRejected = true;
+                if (firstReject.empty()) firstReject = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO";
+                log.kv(prefix + "_status", "pso_rejected");
+                if (IsDeviceRemovedHr(hr))
+                {
+                    DestroyGpu(gpu);
+                    log.set("DEVICE_REMOVED", "TDR", prefix + " PSO filtered device removal");
+                    return FinishCase(log);
+                }
+                continue;
+            }
+            pass = RunTiledGraphicsPass(opts, ctx, gpu, log, rs.Get(), pso.Get(),
+                tex.Get(), td.format, 1.0f / 128.0f, 1.0f / 128.0f, 0.0f, 0.0f, 0.0f, prefix.c_str());
+            if (TiledPassFailed(pass))
+            {
+                DestroyGpu(gpu);
+                return FinishTiledPassFailure(log, pass, prefix.c_str());
+            }
+            const bool ok = TiledColorNear(pass.color, f.expR, f.expG, 128.0f / 255.0f, 1.0f, 0.015f) &&
+                            TiledStatusTrue(pass.status);
+            log.kv(prefix + "_color", TiledColorString(pass.color));
+            log.kv(prefix + "_status", TiledColorString(pass.status));
+            log.kvBool(prefix + "_ok", ok);
+            log.kv(prefix + "_expected", FormatString("r=%.4f g=%.4f b=%.4f a=1.0000",
+                f.expR, f.expG, 128.0f / 255.0f));
+            if (strcmp(f.name, "linear") == 0) linearOk = ok;
+            else if (strcmp(f.name, "min") == 0) minOk = ok;
+            else maxOk = ok;
+        }
+        DestroyGpu(gpu);
+        if (!linearOk && !anyRejected)
+        {
+            log.harness("linear-filter control sample did not match expected value; test position invalid");
+            return FinishCase(log);
+        }
+        bool allOk = false;
+        std::string cls;
+        if (anyRejected)
+        {
+            cls = firstReject.empty() ? "REJECT_PSO" : firstReject;
+            if (cls == "DEVICE_REMOVED")
+            {
+                log.set("DEVICE_REMOVED", "TDR", "min/max filter setup removed device");
+                return FinishCase(log);
+            }
+        }
+        else
+        {
+            allOk = linearOk && minOk && maxOk;
+            cls = allOk ? "OK_CORRECT" : "OK_INCORRECT";
+        }
+        const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+        log.set(cls, verdict, FormatString("linear=%d min=%d max=%d rejected=%d",
+            linearOk ? 1 : 0, minOk ? 1 : 0, maxOk ? 1 : 0, anyRejected ? 1 : 0));
+        return FinishCase(log);
+    }
+
+    int CaseTiledT2FormatsArrays(const D3D12Api& api, const Options& opts, ResultLog& log, size_t adapterIndex)
+    {
+        (void)adapterIndex;
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        const unsigned tier = static_cast<unsigned>(caps.options.TiledResourcesTier);
+        const bool tier2 = tier >= static_cast<unsigned>(D3D12_TILED_RESOURCES_TIER_2);
+        log.kv("tiled_resources_tier", static_cast<unsigned long long>(tier));
+        log.kvBool("expect_tier2_semantics", tier2);
+        if (tier < static_cast<unsigned>(D3D12_TILED_RESOURCES_TIER_1))
+        {
+            log.set("SKIPPED_TILED_NOT_SUPPORTED", "SKIP",
+                FormatString("TiledResourcesTier=%u", tier));
+            return FinishCase(log);
+        }
+        ID3D12Device* dev = ctx.device.Get();
+        Gpu gpu;
+        HRESULT hr = CreateGpu(dev, gpu, err);
+        if (FAILED(hr))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+
+        struct FormatCase
+        {
+            const char* name;
+            DXGI_FORMAT format;
+            UINT tileW;
+            UINT tileH;
+        };
+        const FormatCase formats[3] =
+        {
+            { "r8g8b8a8_unorm", DXGI_FORMAT_R8G8B8A8_UNORM, 128, 128 },
+            { "r16g16b16a16_float", DXGI_FORMAT_R16G16B16A16_FLOAT, 128, 64 },
+            { "r32g32b32a32_float", DXGI_FORMAT_R32G32B32A32_FLOAT, 64, 64 },
+        };
+        bool allFormatsOk = true;
+        bool anyRejected = false;
+        std::string firstReject;
+        bool controlMatched = false;
+
+        for (const FormatCase& fc : formats)
+        {
+            const std::string prefix = std::string("fmt_") + fc.name;
+            const UINT width = fc.tileW * 2;
+            const UINT height = fc.tileH * 2;
+            TiledTextureDesc td;
+            td.format = fc.format;
+            td.width = width;
+            td.height = height;
+            td.arraySize = 1;
+            td.mipLevels = 1;
+            MarkStep(log, prefix + "_create_reserved");
+            ComPtr<ID3D12Resource> tex;
+            hr = CreateTiledReservedTexture(dev, td, tex);
+            log.kvHr(prefix + "_hr_create_reserved", hr);
+            DrainDebugMessages(log, ctx, (prefix + "_create_reserved").c_str());
+            if (FAILED(hr))
+            {
+                anyRejected = true;
+                if (firstReject.empty()) firstReject = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_ARGS";
+                allFormatsOk = false;
+                if (IsDeviceRemovedHr(hr))
+                {
+                    DestroyGpu(gpu);
+                    log.set("DEVICE_REMOVED", "TDR", prefix + " CreateReservedResource removed device");
+                    return FinishCase(log);
+                }
+                continue;
+            }
+            TiledTilingInfo tiling;
+            QueryTiledTiling(dev, tex.Get(), log, prefix + "_tiling", tiling);
+            MarkStep(log, prefix + "_create_pool");
+            ComPtr<ID3D12Heap> pool;
+            hr = CreateTiledTilePool(dev, tiling.numTiles, pool);
+            log.kvHr(prefix + "_hr_create_heap", hr);
+            DrainDebugMessages(log, ctx, (prefix + "_create_pool").c_str());
+            if (FAILED(hr))
+            {
+                anyRejected = true;
+                if (firstReject.empty()) firstReject = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_ARGS";
+                allFormatsOk = false;
+                if (IsDeviceRemovedHr(hr))
+                {
+                    DestroyGpu(gpu);
+                    log.set("DEVICE_REMOVED", "TDR", prefix + " CreateHeap removed device");
+                    return FinishCase(log);
+                }
+                continue;
+            }
+            MapTiledPrefix(gpu.queue.Get(), tex.Get(), pool.Get(), tiling.numTiles, tiling.numTiles);
+            std::vector<std::vector<BYTE>> subData(1);
+            subData[0] = BuildTiledTextureBytes(fc.format, width, height,
+                [width, height](UINT x, UINT y, float c[4])
+                {
+                    c[0] = 0.25f; c[1] = 0.5f; c[2] = 0.75f; c[3] = 1.0f;
+                    if (x == 0 && y == 0) { c[0] = 1.0f; c[1] = 0.0f; c[2] = 0.0f; }
+                    else if (x == width - 1 && y == 0) { c[0] = 0.0f; c[1] = 1.0f; c[2] = 0.0f; }
+                    else if (x == 0 && y == height - 1) { c[0] = 0.0f; c[1] = 0.0f; c[2] = 1.0f; }
+                    else if (x == width - 1 && y == height - 1) { c[0] = 1.0f; c[1] = 1.0f; c[2] = 0.0f; }
+                });
+            TiledPassResult pass = InitTiledReservedTexture(opts, ctx, gpu, log, tex.Get(),
+                subData, (prefix + "_init").c_str());
+            if (TiledPassFailed(pass))
+            {
+                DestroyGpu(gpu);
+                return FinishTiledPassFailure(log, pass, (prefix + "_init").c_str());
+            }
+            MarkStep(log, prefix + "_root_signature");
+            ComPtr<ID3D12RootSignature> rs;
+            std::string serErr;
+            hr = CreateTiledComputeSampleRootSignature(api, dev, D3D12_FILTER_MIN_MAG_MIP_POINT,
+                D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0.0f, 0.0f, 4, rs, serErr);
+            log.kvHr(prefix + "_hr_root_signature", hr);
+            if (!serErr.empty()) log.kv(prefix + "_root_signature_error", serErr);
+            DrainDebugMessages(log, ctx, (prefix + "_root_signature").c_str());
+            if (FAILED(hr))
+            {
+                anyRejected = true;
+                if (firstReject.empty()) firstReject = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG";
+                allFormatsOk = false;
+                continue;
+            }
+            MarkStep(log, prefix + "_pso");
+            ComPtr<ID3D12PipelineState> pso;
+            hr = CreateComputePso(dev, rs.Get(), g_sh_tiled_sample_plain,
+                sizeof(g_sh_tiled_sample_plain), pso);
+            log.kvHr(prefix + "_hr_pso", hr);
+            DrainDebugMessages(log, ctx, (prefix + "_pso").c_str());
+            if (FAILED(hr))
+            {
+                anyRejected = true;
+                if (firstReject.empty()) firstReject = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO";
+                allFormatsOk = false;
+                continue;
+            }
+            // Sample corner texel centers (not the exact 0/1 address boundary)
+            // so the result is deterministic across drivers and debug layers.
+            const float u0 = 0.5f / static_cast<float>(width);
+            const float u1 = 1.0f - 0.5f / static_cast<float>(width);
+            const float v0 = 0.5f / static_cast<float>(height);
+            const float v1 = 1.0f - 0.5f / static_cast<float>(height);
+            struct Probe { const char* name; float u; float v; float r; float g; float b; };
+            const Probe probes[5] =
+            {
+                { "c00", u0, v0, 1.0f, 0.0f, 0.0f },
+                { "c10", u1, v0, 0.0f, 1.0f, 0.0f },
+                { "c01", u0, v1, 0.0f, 0.0f, 1.0f },
+                { "c11", u1, v1, 1.0f, 1.0f, 0.0f },
+                { "center", 0.5f, 0.5f, 0.25f, 0.5f, 0.75f },
+            };
+            bool fmtOk = true;
+            for (const Probe& p : probes)
+            {
+                const std::string label = prefix + "_" + p.name;
+                pass = RunTiledSamplePass(opts, ctx, gpu, log, rs.Get(), pso.Get(), false, 1,
+                    tex.Get(), fc.format, p.u, p.v, 0.0f, 0.0f, false, label.c_str());
+                if (TiledPassFailed(pass))
+                {
+                    DestroyGpu(gpu);
+                    return FinishTiledPassFailure(log, pass, label.c_str());
+                }
+                const bool ok = TiledColorNear(pass.color, p.r, p.g, p.b, 1.0f, 0.02f);
+                if (!ok) fmtOk = false;
+                log.kv(label + "_color", TiledColorString(pass.color));
+                log.kvBool(label + "_ok", ok);
+            }
+            if (strcmp(fc.name, "r8g8b8a8_unorm") == 0) controlMatched = fmtOk;
+            log.kvBool(prefix + "_all_ok", fmtOk);
+            if (!fmtOk) allFormatsOk = false;
+        }
+
+        // --- array sub-test: 256x256x2 R8G8B8A8, only slice 0 mapped ---
+        bool arrayOk = false;
+        bool arrayStatusOk = false;
+        bool statusRejected = false;
+        std::string statusRejectCls;
+        TiledTextureDesc ad;
+        ad.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        ad.width = 256;
+        ad.height = 256;
+        ad.arraySize = 2;
+        ad.mipLevels = 1;
+        MarkStep(log, "array_create_reserved");
+        ComPtr<ID3D12Resource> arrayTex;
+        hr = CreateTiledReservedTexture(dev, ad, arrayTex);
+        log.kvHr("array_hr_create_reserved", hr);
+        DrainDebugMessages(log, ctx, "array_create_reserved");
+        if (FAILED(hr))
+        {
+            anyRejected = true;
+            if (firstReject.empty()) firstReject = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_ARGS";
+            if (IsDeviceRemovedHr(hr))
+            {
+                DestroyGpu(gpu);
+                log.set("DEVICE_REMOVED", "TDR", "array CreateReservedResource removed device");
+                return FinishCase(log);
+            }
+        }
+        else
+        {
+            TiledTilingInfo arrayTiling;
+            QueryTiledTiling(dev, arrayTex.Get(), log, "array_tiling", arrayTiling);
+            MarkStep(log, "array_create_pool");
+            ComPtr<ID3D12Heap> arrayPool;
+            hr = CreateTiledTilePool(dev, arrayTiling.numTiles, arrayPool);
+            log.kvHr("array_hr_create_heap", hr);
+            DrainDebugMessages(log, ctx, "array_create_pool");
+            if (FAILED(hr))
+            {
+                anyRejected = true;
+                if (firstReject.empty()) firstReject = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_ARGS";
+                if (IsDeviceRemovedHr(hr))
+                {
+                    DestroyGpu(gpu);
+                    log.set("DEVICE_REMOVED", "TDR", "array CreateHeap removed device");
+                    return FinishCase(log);
+                }
+            }
+            else
+            {
+                MapTiledPrefix(gpu.queue.Get(), arrayTex.Get(), arrayPool.Get(),
+                    arrayTiling.numTiles, arrayTiling.numTiles);
+                log.kv("array_mapped_tiles", static_cast<unsigned long long>(arrayTiling.numTiles));
+                log.kv("array_total_tiles", static_cast<unsigned long long>(arrayTiling.numTiles));
+                std::vector<std::vector<BYTE>> arrayData(2);
+                arrayData[0] = BuildTiledTextureBytes(ad.format, 256, 256,
+                    [](UINT x, UINT y, float c[4])
+                    {
+                        c[0] = 0.25f; c[1] = 0.5f; c[2] = 0.75f; c[3] = 1.0f;
+                        if (x < 128 && y < 128) { c[0] = 1.0f; c[1] = 0.0f; c[2] = 0.0f; }
+                    });
+                arrayData[1] = BuildTiledTextureBytes(ad.format, 256, 256,
+                    [](UINT x, UINT y, float c[4])
+                    {
+                        c[0] = 0.0f; c[1] = 0.0f; c[2] = 1.0f; c[3] = 1.0f;
+                        if (x < 128 && y < 128) { c[0] = 0.0f; c[1] = 1.0f; c[2] = 0.0f; }
+                    });
+                TiledPassResult pass = InitTiledReservedTexture(opts, ctx, gpu, log, arrayTex.Get(),
+                    arrayData, "array_init");
+                if (TiledPassFailed(pass))
+                {
+                    DestroyGpu(gpu);
+                    return FinishTiledPassFailure(log, pass, "array_init");
+                }
+                MarkStep(log, "array_root_signature");
+                ComPtr<ID3D12RootSignature> rs;
+                std::string serErr;
+                hr = CreateTiledComputeSampleRootSignature(api, dev, D3D12_FILTER_MIN_MAG_MIP_POINT,
+                    D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0.0f, 0.0f, 8, rs, serErr);
+                log.kvHr("array_hr_root_signature", hr);
+                if (!serErr.empty()) log.kv("array_root_signature_error", serErr);
+                DrainDebugMessages(log, ctx, "array_root_signature");
+                if (FAILED(hr))
+                {
+                    anyRejected = true;
+                    if (firstReject.empty()) firstReject = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG";
+                }
+                else
+                {
+                    MarkStep(log, "array_pso");
+                    ComPtr<ID3D12PipelineState> pso;
+                    hr = CreateComputePso(dev, rs.Get(), g_sh_tiled_sample_array_plain,
+                        sizeof(g_sh_tiled_sample_array_plain), pso);
+                    log.kvHr("array_hr_pso", hr);
+                    DrainDebugMessages(log, ctx, "array_pso");
+                    if (FAILED(hr))
+                    {
+                        anyRejected = true;
+                        if (firstReject.empty()) firstReject = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO";
+                    }
+                    else
+                    {
+                        pass = RunTiledSamplePass(opts, ctx, gpu, log, rs.Get(), pso.Get(), true, 2,
+                            arrayTex.Get(), ad.format, 0.25f, 0.25f, 0.0f, 0.0f, false, "array_slice0");
+                        if (TiledPassFailed(pass))
+                        {
+                            DestroyGpu(gpu);
+                            return FinishTiledPassFailure(log, pass, "array_slice0");
+                        }
+                        const bool slice0Ok = TiledColorNear(pass.color, 1.0f, 0.0f, 0.0f, 1.0f, 0.02f);
+                        log.kv("array_slice0_color", TiledColorString(pass.color));
+                        log.kvBool("array_slice0_ok", slice0Ok);
+
+                        pass = RunTiledSamplePass(opts, ctx, gpu, log, rs.Get(), pso.Get(), true, 2,
+                            arrayTex.Get(), ad.format, 0.25f, 0.25f, 1.0f, 0.0f, false, "array_slice1");
+                        if (TiledPassFailed(pass))
+                        {
+                            DestroyGpu(gpu);
+                            return FinishTiledPassFailure(log, pass, "array_slice1");
+                        }
+                        const bool slice1GreenOk = TiledColorNear(pass.color, 0.0f, 1.0f, 0.0f, 1.0f, 0.02f);
+                        log.kv("array_slice1_color", TiledColorString(pass.color));
+                        log.kvBool("array_slice1_green_ok", slice1GreenOk);
+
+                        pass = RunTiledSamplePass(opts, ctx, gpu, log, rs.Get(), pso.Get(), true, 2,
+                            arrayTex.Get(), ad.format, 0.75f, 0.75f, 1.0f, 0.0f, false, "array_slice1_far");
+                        if (TiledPassFailed(pass))
+                        {
+                            DestroyGpu(gpu);
+                            return FinishTiledPassFailure(log, pass, "array_slice1_far");
+                        }
+                        const bool slice1BlueOk = TiledColorNear(pass.color, 0.0f, 0.0f, 1.0f, 1.0f, 0.02f);
+                        log.kv("array_slice1_far_color", TiledColorString(pass.color));
+                        log.kvBool("array_slice1_far_blue_ok", slice1BlueOk);
+                        arrayOk = slice0Ok && slice1GreenOk && slice1BlueOk;
+
+                        // Tier-2 status instruction on the mapped array slices.
+                        MarkStep(log, "array_status_root_signature");
+                        ComPtr<ID3D12RootSignature> statusRs;
+                        serErr.clear();
+                        hr = CreateTiledComputeSampleRootSignature(api, dev,
+                            D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                            0.0f, 0.0f, 8, statusRs, serErr);
+                        log.kvHr("array_status_hr_root_signature", hr);
+                        if (!serErr.empty()) log.kv("array_status_root_signature_error", serErr);
+                        DrainDebugMessages(log, ctx, "array_status_root_signature");
+                        if (FAILED(hr))
+                        {
+                            statusRejected = true;
+                            statusRejectCls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG";
+                            log.kv("array_status_root_signature_status", "rejected");
+                        }
+                        else
+                        {
+                            MarkStep(log, "array_status_pso");
+                            ComPtr<ID3D12PipelineState> statusPso;
+                            hr = CreateComputePso(dev, statusRs.Get(), g_sh_tiled_sample_array,
+                                sizeof(g_sh_tiled_sample_array), statusPso);
+                            log.kvHr("array_status_hr_pso", hr);
+                            DrainDebugMessages(log, ctx, "array_status_pso");
+                            if (FAILED(hr))
+                            {
+                                statusRejected = true;
+                                statusRejectCls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO";
+                                log.kv("array_status_pso_status", "rejected");
+                            }
+                            else
+                            {
+                                pass = RunTiledSamplePass(opts, ctx, gpu, log, statusRs.Get(), statusPso.Get(),
+                                    true, 2, arrayTex.Get(), ad.format, 0.25f, 0.25f, 1.0f, 0.0f, true,
+                                    "array_slice1_status");
+                                if (TiledPassFailed(pass))
+                                {
+                                    DestroyGpu(gpu);
+                                    return FinishTiledPassFailure(log, pass, "array_slice1_status");
+                                }
+                                arrayStatusOk = TiledColorNear(pass.color, 0.0f, 1.0f, 0.0f, 1.0f, 0.02f) &&
+                                                TiledStatusTrue(pass.status);
+                                log.kv("array_slice1_status_color", TiledColorString(pass.color));
+                                log.kv("array_slice1_status_status", TiledColorString(pass.status));
+                                log.kvBool("array_slice1_status_ok", arrayStatusOk);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        log.kvBool("array_all_ok", arrayOk);
+        log.kvBool("array_status_ok", arrayStatusOk);
+        log.kvBool("array_status_rejected", statusRejected);
+        DestroyGpu(gpu);
+
+        if (!controlMatched && !anyRejected)
+        {
+            log.harness("R8G8B8A8 format control failed; edge-sampling harness assumption invalid");
+            return FinishCase(log);
+        }
+        bool allOk = false;
+        std::string cls;
+        if (statusRejected && statusRejectCls == "DEVICE_REMOVED")
+        {
+            log.set("DEVICE_REMOVED", "TDR", "array status PSO creation removed device: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        if (anyRejected)
+        {
+            cls = firstReject.empty() ? "REJECT_ARGS" : firstReject;
+            if (cls == "DEVICE_REMOVED")
+            {
+                log.set("DEVICE_REMOVED", "TDR", "formats/arrays setup removed device");
+                return FinishCase(log);
+            }
+        }
+        else if (statusRejected)
+        {
+            cls = statusRejectCls.empty() ? "REJECT_PSO" : statusRejectCls;
+        }
+        else
+        {
+            allOk = allFormatsOk && arrayOk && arrayStatusOk;
+            cls = allOk ? "OK_CORRECT" : "OK_INCORRECT";
+        }
+        const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+        log.set(cls, verdict, FormatString(
+            "formats_ok=%d array_ok=%d array_status_ok=%d setup_rejected=%d status_rejected=%d",
+            allFormatsOk ? 1 : 0, arrayOk ? 1 : 0, arrayStatusOk ? 1 : 0,
+            anyRejected ? 1 : 0, statusRejected ? 1 : 0));
+        return FinishCase(log);
+    }
+
+    // ------------------------------------------------------------------
     // Raw UAV dispatch (single root UAV at u0) used by SM / min-precision cases
     // ------------------------------------------------------------------
 
@@ -5023,6 +7637,12 @@ namespace
         if (EqualsNoCase(c, L"uav_slots")) return CaseUavSlots(api, opts, log);
         if (EqualsNoCase(c, L"unbounded_uav_range")) return CaseUnboundedRange(api, opts, log);
         if (EqualsNoCase(c, L"tiled_tier_check")) return CaseTiledTierCheck(api, opts, log, 0);
+        if (EqualsNoCase(c, L"tiled_t1_baseline")) return CaseTiledT1Baseline(api, opts, log, 0);
+        if (EqualsNoCase(c, L"tiled_t2_nonpacked_mip")) return CaseTiledT2NonpackedMip(api, opts, log, 0);
+        if (EqualsNoCase(c, L"tiled_t2_null")) return CaseTiledT2Null(api, opts, log, 0);
+        if (EqualsNoCase(c, L"tiled_t2_clamp_status")) return CaseTiledT2ClampStatus(api, opts, log, 0);
+        if (EqualsNoCase(c, L"tiled_t2_minmax")) return CaseTiledT2MinMax(api, opts, log, 0);
+        if (EqualsNoCase(c, L"tiled_t2_formats_arrays")) return CaseTiledT2FormatsArrays(api, opts, log, 0);
 
         log.harness("unknown case: " + WideToUtf8(c.c_str()));
         return FinishCase(log);

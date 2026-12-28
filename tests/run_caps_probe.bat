@@ -18,6 +18,7 @@ rem   --sfi0-mode <m>    with --sfi0-strip: restrict to one patch mode
 rem   --sfi0-all-modes   with --sfi0-strip: also schedule zero_rehash, drop_rehash, bad_hash
 rem   --hoist-patch      R32 hoist-patch POC matrix only (hoist_patch case)
 rem   --hoist-patch-fl12  FL 12_0 mandatory sub-32-bit hoist POC matrix
+rem   --tiled-functional functional Tiled Resources Tier 1 / Tier 2 probe matrix
 rem   --gpu-validation   enable GPU-based validation (requires debug layer)
 rem   --results <dir>    results root (default <bin-dir>\..\..\caps_results)
 rem   --verify           exit non-zero on CONTRADICTS_REPORT / TDR as well
@@ -46,6 +47,7 @@ set "SFI0_ALL_MODES=0"
 set "SFI0_MODE_FILTER="
 set "HOIST_PATCH=0"
 set "HOIST_PATCH_FL12=0"
+set "TILED_FUNCTIONAL=0"
 set "GPU_VALIDATION=0"
 set "VERIFY=0"
 set "RETRY_CRASHED=0"
@@ -140,6 +142,11 @@ if /I "%ARG%"=="--hoist-patch-fl12" (
     shift
     goto :parse_args
 )
+if /I "%ARG%"=="--tiled-functional" (
+    set "TILED_FUNCTIONAL=1"
+    shift
+    goto :parse_args
+)
 if /I "%ARG%"=="--gpu-validation" (
     set "GPU_VALIDATION=1"
     shift
@@ -220,6 +227,7 @@ if "%SFI0_STRIP%"=="1" echo Formats: SFI0-strip experiment
 if defined SFI0_MODE_FILTER echo SFI0:    mode %SFI0_MODE_FILTER% only
 if "%HOIST_PATCH%"=="1" echo Formats: R32 hoist-patch POC
 if "%HOIST_PATCH_FL12%"=="1" echo Formats: FL 12_0 sub-32-bit hoist-patch POC
+if "%TILED_FUNCTIONAL%"=="1" echo Cases:   functional Tiled Resources Tier 1 / Tier 2 probes
 if "%VERIFY%"=="1" echo Mode:    verify
 
 rem -- Report an in-flight case from a previous run that never finished. -------
@@ -247,10 +255,17 @@ call :read_debug_available
 if /I "%FILTER_CASE%"=="sfi0_strip" set "SFI0_STRIP=1"
 if /I "%FILTER_CASE%"=="hoist_patch" set "HOIST_PATCH=1"
 if /I "%FILTER_CASE%"=="hoist_patch_fl12" set "HOIST_PATCH_FL12=1"
+if /I "%FILTER_CASE%"=="tiled_t1_baseline" set "TILED_FUNCTIONAL=1"
+if /I "%FILTER_CASE%"=="tiled_t2_nonpacked_mip" set "TILED_FUNCTIONAL=1"
+if /I "%FILTER_CASE%"=="tiled_t2_null" set "TILED_FUNCTIONAL=1"
+if /I "%FILTER_CASE%"=="tiled_t2_clamp_status" set "TILED_FUNCTIONAL=1"
+if /I "%FILTER_CASE%"=="tiled_t2_minmax" set "TILED_FUNCTIONAL=1"
+if /I "%FILTER_CASE%"=="tiled_t2_formats_arrays" set "TILED_FUNCTIONAL=1"
 if "%TYPED_32%"=="1" goto :typed_32_matrix
 if "%SFI0_STRIP%"=="1" goto :sfi0_matrix
 if "%HOIST_PATCH%"=="1" goto :hoist_matrix
 if "%HOIST_PATCH_FL12%"=="1" goto :hoist_fl12_matrix
+if "%TILED_FUNCTIONAL%"=="1" goto :tiled_functional_matrix
 
 rem -- Controls + SM 6.0 -----------------------------------------------------
 call :both "sm60_wave_pso" ""
@@ -396,6 +411,16 @@ call :both "hoist_patch_fl12" "R16_SINT"
 call :both "hoist_patch_fl12" "R8_UNORM"
 call :both "hoist_patch_fl12" "R8_UINT"
 call :both "hoist_patch_fl12" "R8_SINT"
+goto :summary
+
+rem -- Functional Tiled Resources Tier 1 / Tier 2 probes (--tiled-functional) --
+:tiled_functional_matrix
+call :both "tiled_t1_baseline" ""
+call :both "tiled_t2_nonpacked_mip" ""
+call :both "tiled_t2_null" ""
+call :both "tiled_t2_clamp_status" ""
+call :both "tiled_t2_minmax" ""
+call :both "tiled_t2_formats_arrays" ""
 goto :summary
 
 :summary

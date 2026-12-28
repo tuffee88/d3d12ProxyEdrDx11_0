@@ -117,6 +117,7 @@ namespace
         std::wstring d3d12Path;
         std::wstring shaderDir;
         std::wstring expectResult = L"any";
+        bool matrix = false;
     };
 
     struct D3D12Api
@@ -167,7 +168,12 @@ namespace
             L"  --shader-dir <dir>             write compiled raw_cs.dxbc/typed_cs.dxbc here\n"
             L"  --expect-result <label|any>    expected raw-shader-on-typed-view verdict:\n"
             L"                                 any, supported, supported-with-debug-errors,\n"
-            L"                                 wrong-output, runtime-error, rejected-at-pso\n");
+            L"                                 wrong-output, runtime-error, rejected-at-pso\n"
+            L"  --matrix                       run the raw-store/load address/flags matrix\n"
+            L"                                 (single-thread ops, width 1/2/4, raw/R32/\n"
+            L"                                 R32G32/R32G32B32A32/structured-8 views,\n"
+            L"                                 small/large view bounds) instead of the\n"
+            L"                                 three-case probe\n");
     }
 
     bool ParseHex(const wchar_t* text, unsigned long long* out)
@@ -586,6 +592,558 @@ namespace
         }
     }
 
+    struct MatrixViewSpec
+    {
+        const wchar_t* name;
+        int kind; // 0 raw, 1 R32_UINT, 2 R32G32_UINT, 3 R32G32B32A32_UINT, 4 structured stride 8
+    };
+
+    int RunMatrix(ID3D12Device* device, const D3D12Api& d3d12,
+        const CompilerApi& compiler, ID3D12InfoQueue* infoQueue, const Options& options)
+    {
+        const char* const shaderSources[6] = {
+            // 0: store 1 dword
+            "RWByteAddressBuffer g_Out : register(u0);\n"
+            "cbuffer Params : register(b0) { uint g_Addr; uint g_Val; };\n"
+            "[numthreads(1, 1, 1)]\n"
+            "void CSMain() { g_Out.Store(g_Addr, g_Val); }\n",
+            // 1: store 2 dwords
+            "RWByteAddressBuffer g_Out : register(u0);\n"
+            "cbuffer Params : register(b0) { uint g_Addr; uint g_Val; };\n"
+            "[numthreads(1, 1, 1)]\n"
+            "void CSMain() { g_Out.Store2(g_Addr, uint2(g_Val, g_Val + 1u)); }\n",
+            // 2: store 4 dwords
+            "RWByteAddressBuffer g_Out : register(u0);\n"
+            "cbuffer Params : register(b0) { uint g_Addr; uint g_Val; };\n"
+            "[numthreads(1, 1, 1)]\n"
+            "void CSMain() { g_Out.Store4(g_Addr, uint4(g_Val, g_Val + 1u, g_Val + 2u, g_Val + 3u)); }\n",
+            // 3: load 1 dword and dump to raw view u1
+            "RWByteAddressBuffer g_In : register(u0);\n"
+            "RWByteAddressBuffer g_Dump : register(u1);\n"
+            "cbuffer Params : register(b0) { uint g_Addr; uint g_Val; };\n"
+            "[numthreads(1, 1, 1)]\n"
+            "void CSMain() { g_Dump.Store(0u, g_In.Load(g_Addr)); }\n",
+            // 4: load 2 dwords and dump to raw view u1
+            "RWByteAddressBuffer g_In : register(u0);\n"
+            "RWByteAddressBuffer g_Dump : register(u1);\n"
+            "cbuffer Params : register(b0) { uint g_Addr; uint g_Val; };\n"
+            "[numthreads(1, 1, 1)]\n"
+            "void CSMain() { uint2 v = g_In.Load2(g_Addr); g_Dump.Store2(0u, v); }\n",
+            // 5: load 4 dwords and dump to raw view u1
+            "RWByteAddressBuffer g_In : register(u0);\n"
+            "RWByteAddressBuffer g_Dump : register(u1);\n"
+            "cbuffer Params : register(b0) { uint g_Addr; uint g_Val; };\n"
+            "[numthreads(1, 1, 1)]\n"
+            "void CSMain() { uint4 v = g_In.Load4(g_Addr); g_Dump.Store4(0u, v); }\n",
+        };
+        const wchar_t* const shaderNames[6] = {
+            L"matrix-store1", L"matrix-store2", L"matrix-store4",
+            L"matrix-load1", L"matrix-load2", L"matrix-load4",
+        };
+
+        std::vector<BYTE> shaderBytes[6];
+        for (int i = 0; i < 6; ++i)
+        {
+            if (!CompileShader(compiler, shaderSources[i], shaderNames[i], shaderBytes[i]))
+            {
+                return 1;
+            }
+            const dxbc::Sfi0Info sfi0 = dxbc::ReadSfi0Info(shaderBytes[i].data(), shaderBytes[i].size());
+            Print(L"matrix shader %ls: bytes=%llu sfi0=0x%08lX\n", shaderNames[i],
+                static_cast<unsigned long long>(shaderBytes[i].size()),
+                sfi0.present ? static_cast<unsigned long>(sfi0.flags) : 0ul);
+        }
+
+        D3D12_DESCRIPTOR_RANGE range = {};
+        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        range.NumDescriptors = 2;
+        range.BaseShaderRegister = 0;
+        range.RegisterSpace = 0;
+        range.OffsetInDescriptorsFromTableStart = 0;
+
+        D3D12_ROOT_PARAMETER parameters[2] = {};
+        parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        parameters[0].Constants.ShaderRegister = 0;
+        parameters[0].Constants.RegisterSpace = 0;
+        parameters[0].Constants.Num32BitValues = 2;
+        parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameters[1].DescriptorTable.NumDescriptorRanges = 1;
+        parameters[1].DescriptorTable.pDescriptorRanges = &range;
+        parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC rootDesc = {};
+        rootDesc.NumParameters = 2;
+        rootDesc.pParameters = parameters;
+        rootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        ComPtr<ID3DBlob> rootBlob;
+        ComPtr<ID3DBlob> rootErrors;
+        const HRESULT serializeHr = d3d12.serializeRootSignature(&rootDesc,
+            D3D_ROOT_SIGNATURE_VERSION_1, rootBlob.GetAddressOf(), rootErrors.GetAddressOf());
+        if (rootErrors != nullptr && rootErrors->GetBufferSize() > 0)
+        {
+            Print(L"matrix: root signature message: %hs\n",
+                static_cast<const char*>(rootErrors->GetBufferPointer()));
+        }
+        if (FAILED(serializeHr) || rootBlob == nullptr)
+        {
+            Print(L"matrix: D3D12SerializeRootSignature failed hr=0x%08lX\n",
+                static_cast<unsigned long>(serializeHr));
+            return 1;
+        }
+
+        ComPtr<ID3D12RootSignature> rootSignature;
+        HRESULT hr = device->CreateRootSignature(0, rootBlob->GetBufferPointer(),
+            rootBlob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+            reinterpret_cast<void**>(rootSignature.GetAddressOf()));
+        if (FAILED(hr) || rootSignature == nullptr)
+        {
+            Print(L"matrix: CreateRootSignature failed hr=0x%08lX\n", static_cast<unsigned long>(hr));
+            return 1;
+        }
+
+        ComPtr<ID3D12PipelineState> pipelines[6];
+        for (int i = 0; i < 6; ++i)
+        {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc = {};
+            psoDesc.pRootSignature = rootSignature.Get();
+            psoDesc.CS.pShaderBytecode = shaderBytes[i].data();
+            psoDesc.CS.BytecodeLength = shaderBytes[i].size();
+            hr = device->CreateComputePipelineState(&psoDesc, __uuidof(ID3D12PipelineState),
+                reinterpret_cast<void**>(pipelines[i].GetAddressOf()));
+            if (FAILED(hr) || pipelines[i] == nullptr)
+            {
+                Print(L"matrix: CreateComputePipelineState %ls failed hr=0x%08lX\n",
+                    shaderNames[i], static_cast<unsigned long>(hr));
+                return 1;
+            }
+        }
+
+        const UINT kMatrixBytes = 1024;
+        const UINT kMatrixDwords = kMatrixBytes / 4;
+
+        D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
+        heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        heapDesc.NumDescriptors = 2;
+        heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        ComPtr<ID3D12DescriptorHeap> descriptorHeap;
+        hr = device->CreateDescriptorHeap(&heapDesc, __uuidof(ID3D12DescriptorHeap),
+            reinterpret_cast<void**>(descriptorHeap.GetAddressOf()));
+        if (FAILED(hr) || descriptorHeap == nullptr)
+        {
+            Print(L"matrix: CreateDescriptorHeap failed hr=0x%08lX\n", static_cast<unsigned long>(hr));
+            return 1;
+        }
+        const UINT descriptorIncrement = device->GetDescriptorHandleIncrementSize(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const D3D12_CPU_DESCRIPTOR_HANDLE cpu0 = descriptorHeap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu1 = cpu0;
+        cpu1.ptr += descriptorIncrement;
+        const D3D12_GPU_DESCRIPTOR_HANDLE gpuTable = descriptorHeap->GetGPUDescriptorHandleForHeapStart();
+
+        D3D12_HEAP_PROPERTIES defaultHeap = {};
+        defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_HEAP_PROPERTIES uploadHeap = {};
+        uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_HEAP_PROPERTIES readbackHeap = {};
+        readbackHeap.Type = D3D12_HEAP_TYPE_READBACK;
+
+        D3D12_RESOURCE_DESC bufferDesc = {};
+        bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bufferDesc.Width = kMatrixBytes;
+        bufferDesc.Height = 1;
+        bufferDesc.DepthOrArraySize = 1;
+        bufferDesc.MipLevels = 1;
+        bufferDesc.Format = DXGI_FORMAT_UNKNOWN;
+        bufferDesc.SampleDesc.Count = 1;
+        bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+        D3D12_RESOURCE_DESC uavBufferDesc = bufferDesc;
+        uavBufferDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+        auto createBuffer = [&](const D3D12_HEAP_PROPERTIES& heap, D3D12_RESOURCE_STATES initialState,
+            const D3D12_RESOURCE_DESC& desc, ComPtr<ID3D12Resource>& out) -> bool
+        {
+            const HRESULT createHr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+                &desc, initialState, nullptr, __uuidof(ID3D12Resource),
+                reinterpret_cast<void**>(out.GetAddressOf()));
+            if (FAILED(createHr) || out == nullptr)
+            {
+                Print(L"matrix: CreateCommittedResource failed hr=0x%08lX\n",
+                    static_cast<unsigned long>(createHr));
+                return false;
+            }
+            return true;
+        };
+
+        ComPtr<ID3D12Resource> resource;
+        ComPtr<ID3D12Resource> dumpResource;
+        ComPtr<ID3D12Resource> upload;
+        ComPtr<ID3D12Resource> dumpUpload;
+        ComPtr<ID3D12Resource> readback;
+        ComPtr<ID3D12Resource> dumpReadback;
+        if (!createBuffer(defaultHeap, D3D12_RESOURCE_STATE_COMMON, uavBufferDesc, resource) ||
+            !createBuffer(defaultHeap, D3D12_RESOURCE_STATE_COMMON, uavBufferDesc, dumpResource) ||
+            !createBuffer(uploadHeap, D3D12_RESOURCE_STATE_GENERIC_READ, bufferDesc, upload) ||
+            !createBuffer(uploadHeap, D3D12_RESOURCE_STATE_GENERIC_READ, bufferDesc, dumpUpload) ||
+            !createBuffer(readbackHeap, D3D12_RESOURCE_STATE_COPY_DEST, bufferDesc, readback) ||
+            !createBuffer(readbackHeap, D3D12_RESOURCE_STATE_COPY_DEST, bufferDesc, dumpReadback))
+        {
+            return 1;
+        }
+
+        uint32_t initial[kMatrixDwords] = {};
+        for (UINT d = 0; d < kMatrixDwords; ++d)
+        {
+            initial[d] = 0x10000000u + d;
+        }
+        const uint32_t zeros[kMatrixDwords] = {};
+        {
+            void* uploadPtr = nullptr;
+            hr = upload->Map(0, nullptr, &uploadPtr);
+            if (FAILED(hr) || uploadPtr == nullptr)
+            {
+                Print(L"matrix: upload Map failed hr=0x%08lX\n", static_cast<unsigned long>(hr));
+                return 1;
+            }
+            memcpy(uploadPtr, initial, sizeof(initial));
+            upload->Unmap(0, nullptr);
+            hr = dumpUpload->Map(0, nullptr, &uploadPtr);
+            if (FAILED(hr) || uploadPtr == nullptr)
+            {
+                Print(L"matrix: dumpUpload Map failed hr=0x%08lX\n", static_cast<unsigned long>(hr));
+                return 1;
+            }
+            memcpy(uploadPtr, zeros, sizeof(zeros));
+            dumpUpload->Unmap(0, nullptr);
+        }
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC dumpView = {};
+        dumpView.Format = DXGI_FORMAT_R32_TYPELESS;
+        dumpView.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        dumpView.Buffer.FirstElement = 0;
+        dumpView.Buffer.NumElements = kMatrixDwords;
+        dumpView.Buffer.StructureByteStride = 0;
+        dumpView.Buffer.CounterOffsetInBytes = 0;
+        dumpView.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        device->CreateUnorderedAccessView(dumpResource.Get(), nullptr, &dumpView, cpu1);
+
+        D3D12_COMMAND_QUEUE_DESC queueDesc = {};
+        queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ComPtr<ID3D12CommandQueue> commandQueue;
+        hr = device->CreateCommandQueue(&queueDesc, __uuidof(ID3D12CommandQueue),
+            reinterpret_cast<void**>(commandQueue.GetAddressOf()));
+        if (FAILED(hr) || commandQueue == nullptr)
+        {
+            Print(L"matrix: CreateCommandQueue failed hr=0x%08lX\n", static_cast<unsigned long>(hr));
+            return 1;
+        }
+        ComPtr<ID3D12CommandAllocator> allocator;
+        hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+            __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(allocator.GetAddressOf()));
+        if (FAILED(hr) || allocator == nullptr)
+        {
+            Print(L"matrix: CreateCommandAllocator failed hr=0x%08lX\n", static_cast<unsigned long>(hr));
+            return 1;
+        }
+        ComPtr<ID3D12GraphicsCommandList> commandList;
+        hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+            __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(commandList.GetAddressOf()));
+        if (FAILED(hr) || commandList == nullptr)
+        {
+            Print(L"matrix: CreateCommandList failed hr=0x%08lX\n", static_cast<unsigned long>(hr));
+            return 1;
+        }
+        commandList->Close();
+        ComPtr<ID3D12Fence> fence;
+        hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+            reinterpret_cast<void**>(fence.GetAddressOf()));
+        if (FAILED(hr) || fence == nullptr)
+        {
+            Print(L"matrix: CreateFence failed hr=0x%08lX\n", static_cast<unsigned long>(hr));
+            return 1;
+        }
+        HANDLE fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (fenceEvent == nullptr)
+        {
+            Print(L"matrix: CreateEventW failed (GetLastError=%lu)\n", GetLastError());
+            return 1;
+        }
+
+        const MatrixViewSpec views[] = {
+            { L"raw_R32_TYPELESS", 0 },
+            { L"R32_UINT", 1 },
+            { L"R32G32_UINT", 2 },
+            { L"R32G32B32A32_UINT", 3 },
+            { L"structured_8", 4 },
+        };
+        const UINT coverages[] = { 64, kMatrixBytes };
+        const wchar_t* const coverageNames[] = { L"small", L"large" };
+        const UINT storeAddrs[] = {
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 56, 60, 64, 128, 256, 512,
+        };
+        const UINT loadAddrs[] = {
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 56, 64, 128, 256, 512,
+        };
+        const wchar_t* const opNames[2] = { L"store", L"load" };
+        const wchar_t* const viewDescriptions[] = {
+            L"format=R32_TYPELESS RAW",
+            L"format=R32_UINT flags=NONE",
+            L"format=R32G32_UINT flags=NONE",
+            L"format=R32G32B32A32_UINT flags=NONE",
+            L"format=UNKNOWN stride=8 flags=NONE",
+        };
+
+        UINT64 fenceValue = 0;
+        UINT testSeq = 0;
+        D3D12_RESOURCE_STATES mainState = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES dumpState = D3D12_RESOURCE_STATE_COMMON;
+
+        Print(L"matrix: resource_bytes=%u initial_dword(k)=0x%08lX+k\n", kMatrixBytes, 0x10000000u);
+
+        for (const MatrixViewSpec& view : views)
+        {
+            for (int covIndex = 0; covIndex < 2; ++covIndex)
+            {
+                const UINT viewBytes = coverages[covIndex];
+                D3D12_UNORDERED_ACCESS_VIEW_DESC typedView = {};
+                typedView.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                typedView.Buffer.FirstElement = 0;
+                typedView.Buffer.CounterOffsetInBytes = 0;
+                typedView.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+                switch (view.kind)
+                {
+                case 0:
+                    typedView.Format = DXGI_FORMAT_R32_TYPELESS;
+                    typedView.Buffer.NumElements = viewBytes / 4;
+                    typedView.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                    break;
+                case 1:
+                    typedView.Format = DXGI_FORMAT_R32_UINT;
+                    typedView.Buffer.NumElements = viewBytes / 4;
+                    break;
+                case 2:
+                    typedView.Format = DXGI_FORMAT_R32G32_UINT;
+                    typedView.Buffer.NumElements = viewBytes / 8;
+                    break;
+                case 3:
+                    typedView.Format = DXGI_FORMAT_R32G32B32A32_UINT;
+                    typedView.Buffer.NumElements = viewBytes / 16;
+                    break;
+                default:
+                    typedView.Format = DXGI_FORMAT_UNKNOWN;
+                    typedView.Buffer.NumElements = viewBytes / 8;
+                    typedView.Buffer.StructureByteStride = 8;
+                    break;
+                }
+                device->CreateUnorderedAccessView(resource.Get(), nullptr, &typedView, cpu0);
+
+                Print(L"\nmatrix: view=%ls cov=%ls view_bytes=%u num_elements=%u %ls\n",
+                    view.name, coverageNames[covIndex], viewBytes, typedView.Buffer.NumElements,
+                    viewDescriptions[view.kind]);
+
+                for (int widthIndex = 0; widthIndex < 3; ++widthIndex)
+                {
+                    const UINT width = widthIndex == 0 ? 1 : (widthIndex == 1 ? 2 : 4);
+                    for (int opIndex = 0; opIndex < 2; ++opIndex)
+                    {
+                        const bool isLoad = opIndex == 1;
+                        const int psoIndex = opIndex * 3 + widthIndex;
+                        const UINT* const addrs = isLoad ? loadAddrs : storeAddrs;
+                        const size_t addrCount = isLoad
+                            ? sizeof(loadAddrs) / sizeof(loadAddrs[0])
+                            : sizeof(storeAddrs) / sizeof(storeAddrs[0]);
+                        for (size_t addrIndex = 0; addrIndex < addrCount; ++addrIndex)
+                        {
+                            const UINT addr = addrs[addrIndex];
+                            const uint32_t marker = 0xD0000000u | ((testSeq++ & 0xFFFFu) << 4);
+                            const UINT constants[2] = { addr, marker };
+
+                            hr = allocator->Reset();
+                            if (SUCCEEDED(hr))
+                            {
+                                hr = commandList->Reset(allocator.Get(), pipelines[psoIndex].Get());
+                            }
+                            if (FAILED(hr))
+                            {
+                                Print(L"matrix: command list reset failed hr=0x%08lX\n",
+                                    static_cast<unsigned long>(hr));
+                                CloseHandle(fenceEvent);
+                                return 1;
+                            }
+
+                            auto transition = [&](ID3D12Resource* target,
+                                D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+                            {
+                                D3D12_RESOURCE_BARRIER barrier = {};
+                                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                barrier.Transition.pResource = target;
+                                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                barrier.Transition.StateBefore = before;
+                                barrier.Transition.StateAfter = after;
+                                commandList->ResourceBarrier(1, &barrier);
+                            };
+
+                            if (mainState != D3D12_RESOURCE_STATE_COPY_DEST)
+                            {
+                                transition(resource.Get(), mainState, D3D12_RESOURCE_STATE_COPY_DEST);
+                                mainState = D3D12_RESOURCE_STATE_COPY_DEST;
+                            }
+                            commandList->CopyBufferRegion(resource.Get(), 0, upload.Get(), 0, kMatrixBytes);
+                            transition(resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                            if (dumpState != D3D12_RESOURCE_STATE_COPY_DEST)
+                            {
+                                transition(dumpResource.Get(), dumpState, D3D12_RESOURCE_STATE_COPY_DEST);
+                                dumpState = D3D12_RESOURCE_STATE_COPY_DEST;
+                            }
+                            commandList->CopyBufferRegion(dumpResource.Get(), 0, dumpUpload.Get(), 0, kMatrixBytes);
+                            transition(dumpResource.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+                            ID3D12DescriptorHeap* heaps[] = { descriptorHeap.Get() };
+                            commandList->SetDescriptorHeaps(1, heaps);
+                            commandList->SetComputeRootSignature(rootSignature.Get());
+                            commandList->SetComputeRoot32BitConstants(0, 2, constants, 0);
+                            commandList->SetComputeRootDescriptorTable(1, gpuTable);
+                            commandList->Dispatch(1, 1, 1);
+
+                            transition(resource.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            commandList->CopyBufferRegion(readback.Get(), 0, resource.Get(), 0, kMatrixBytes);
+                            transition(resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COPY_DEST);
+                            mainState = D3D12_RESOURCE_STATE_COPY_DEST;
+                            transition(dumpResource.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            commandList->CopyBufferRegion(dumpReadback.Get(), 0, dumpResource.Get(), 0, kMatrixBytes);
+                            transition(dumpResource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COPY_DEST);
+                            dumpState = D3D12_RESOURCE_STATE_COPY_DEST;
+
+                            hr = commandList->Close();
+                            if (FAILED(hr))
+                            {
+                                Print(L"matrix: Close failed hr=0x%08lX\n", static_cast<unsigned long>(hr));
+                                CloseHandle(fenceEvent);
+                                return 1;
+                            }
+                            ID3D12CommandList* lists[] = { commandList.Get() };
+                            commandQueue->ExecuteCommandLists(1, lists);
+                            ++fenceValue;
+                            const HRESULT signalHr = commandQueue->Signal(fence.Get(), fenceValue);
+                            if (FAILED(signalHr))
+                            {
+                                Print(L"matrix: Signal failed hr=0x%08lX\n",
+                                    static_cast<unsigned long>(signalHr));
+                                CloseHandle(fenceEvent);
+                                return 1;
+                            }
+                            const HRESULT eventHr = fence->SetEventOnCompletion(fenceValue, fenceEvent);
+                            const DWORD waitResult = SUCCEEDED(eventHr)
+                                ? WaitForSingleObject(fenceEvent, 30000)
+                                : WAIT_FAILED;
+                            const HRESULT removedHr = device->GetDeviceRemovedReason();
+                            if (waitResult != WAIT_OBJECT_0 || removedHr != S_OK)
+                            {
+                                Print(L"matrix: execution failed view=%ls cov=%ls op=%ls w=%u addr=%u "
+                                    L"wait=%s removed_hr=0x%08lX\n",
+                                    view.name, coverageNames[covIndex], opNames[opIndex], width, addr,
+                                    waitResult == WAIT_OBJECT_0 ? L"signaled"
+                                        : (waitResult == WAIT_TIMEOUT ? L"timeout" : L"failed"),
+                                    static_cast<unsigned long>(removedHr));
+                                if (infoQueue != nullptr)
+                                {
+                                    DrainDebugMessages(infoQueue, L"  ");
+                                }
+                                CloseHandle(fenceEvent);
+                                return 1;
+                            }
+
+                            uint32_t actual[kMatrixDwords] = {};
+                            uint32_t dumpActual[4] = {};
+                            const D3D12_RANGE readRange = { 0, kMatrixBytes };
+                            void* readPtr = nullptr;
+                            hr = readback->Map(0, &readRange, &readPtr);
+                            if (FAILED(hr) || readPtr == nullptr)
+                            {
+                                Print(L"matrix: readback Map failed hr=0x%08lX\n",
+                                    static_cast<unsigned long>(hr));
+                                CloseHandle(fenceEvent);
+                                return 1;
+                            }
+                            memcpy(actual, readPtr, sizeof(actual));
+                            const D3D12_RANGE noWrite = { 0, 0 };
+                            readback->Unmap(0, &noWrite);
+                            void* dumpPtr = nullptr;
+                            hr = dumpReadback->Map(0, &readRange, &dumpPtr);
+                            if (FAILED(hr) || dumpPtr == nullptr)
+                            {
+                                Print(L"matrix: dumpReadback Map failed hr=0x%08lX\n",
+                                    static_cast<unsigned long>(hr));
+                                CloseHandle(fenceEvent);
+                                return 1;
+                            }
+                            memcpy(dumpActual, dumpPtr, sizeof(dumpActual));
+                            dumpReadback->Unmap(0, &noWrite);
+
+                            Print(L"matrix: view=%ls cov=%ls op=%ls w=%u addr=%u ->",
+                                view.name, coverageNames[covIndex], opNames[opIndex], width, addr);
+                            if (isLoad)
+                            {
+                                Print(L" (");
+                                for (UINT k = 0; k < width; ++k)
+                                {
+                                    Print(L"%ls%08X", k == 0 ? L"" : L",", dumpActual[k]);
+                                }
+                                Print(L")\n");
+                            }
+                            else
+                            {
+                                UINT changes = 0;
+                                for (UINT d = 0; d < kMatrixDwords; ++d)
+                                {
+                                    if (actual[d] != initial[d])
+                                    {
+                                        ++changes;
+                                        if (changes <= 8)
+                                        {
+                                            Print(L" [%u]=%08X", d, actual[d]);
+                                        }
+                                    }
+                                }
+                                if (changes == 0)
+                                {
+                                    Print(L" none");
+                                }
+                                else if (changes > 8)
+                                {
+                                    Print(L" (+%u more)", changes - 8);
+                                }
+                                Print(L"\n");
+                            }
+                        }
+                    }
+                }
+
+                if (infoQueue != nullptr)
+                {
+                    const DebugMessageSummary summary = DrainDebugMessages(infoQueue, L"  ");
+                    Print(L"matrix: view=%ls cov=%ls debug_messages=%llu errors=%llu warnings=%llu\n",
+                        view.name, coverageNames[covIndex], summary.total, summary.errors,
+                        summary.warnings);
+                    infoQueue->ClearStoredMessages();
+                }
+            }
+        }
+
+        CloseHandle(fenceEvent);
+        Print(L"\nmatrix: complete tests=%u\n", testSeq);
+        Print(L"RESULT: PASS (matrix completed)\n");
+        return 0;
+    }
+
     struct CaseSpec
     {
         const wchar_t* name;
@@ -703,6 +1261,11 @@ namespace
             static_cast<unsigned long>(formatHr),
             (formatSupport.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0 ? 1 : 0,
             (formatSupport.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0 ? 1 : 0);
+
+        if (options.matrix)
+        {
+            return RunMatrix(device.Get(), d3d12, compiler, infoQueue.Get(), options);
+        }
 
         D3D12_DESCRIPTOR_RANGE range = {};
         range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
@@ -1242,6 +1805,10 @@ int wmain(int argc, wchar_t** argv)
         else if (arg == L"--shader-dir" && i + 1 < argc)
         {
             options.shaderDir = argv[++i];
+        }
+        else if (arg == L"--matrix")
+        {
+            options.matrix = true;
         }
         else if (arg == L"--expect-result" && i + 1 < argc)
         {

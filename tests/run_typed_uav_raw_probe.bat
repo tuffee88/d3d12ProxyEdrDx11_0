@@ -27,6 +27,10 @@ rem   --device <hex>           select the DXGI adapter by device id
 rem   --expect-result <label>  expected raw-on-typed verdict: any (default),
 rem                            supported, supported-with-debug-errors,
 rem                            wrong-output, runtime-error, rejected-at-pso
+rem   --matrix                 run the raw-store/load address/format matrix mode
+rem                            (single-thread ops, widths 1/2/4, raw/R32/UINT/
+rem                            R32G32/R32G32B32A32/structured-8 views, small
+rem                            and large view bounds) instead of the 3-case probe
 rem   --results-root <dir>     output root (default
 rem                            <bin-dir>\..\..\pso_replay_results\typed_uav_raw_probe)
 rem
@@ -98,6 +102,11 @@ if /I "%ARG%"=="--device" (
 if /I "%ARG%"=="--expect-result" (
     set "EXTRA_ARGS=%EXTRA_ARGS% --expect-result %~2"
     shift
+    shift
+    goto :parse_args
+)
+if /I "%ARG%"=="--matrix" (
+    set "EXTRA_ARGS=%EXTRA_ARGS% --matrix"
     shift
     goto :parse_args
 )

@@ -16,10 +16,11 @@ auto-enables that matrix.
 
 ## Scope and row semantics
 
-- D3D12 valid rasterizer `ForcedSampleCount` values are `0, 1, 4, 8, 16`.
-  Exercising the two rows requires `SampleDesc.Count = 1` and no
-  depth/stencil-bound multisampling; with no RTV/DSV bound, D3D12 requires
-  `SampleDesc.Count` 0 or 1, so 1 is used.
+- The probe exercises rasterizer `ForcedSampleCount` values `0, 1, 4, 8, 16`,
+  covering the FL 11_0 maximum (8) and the FL 12_0 maximum (16). Exercising the
+  two rows requires `SampleDesc.Count = 1` and no depth/stencil-bound
+  multisampling; with no RTV/DSV bound, D3D12 requires `SampleDesc.Count` 0 or
+  1, so 1 is used.
 - UAV-only rendering: a graphics PSO with `NumRenderTargets = 0`, no DSV, and a
   PS that writes `SV_Coverage` into a UAV must accept and correctly report the
   forced sample mask up to the feature-level maximum. At FL 11_0 the maximum is
@@ -62,6 +63,8 @@ the VS when `g_xMax = 1.0`). Expected coverage for every one of the 16 pixels:
 
 Classification and verdict:
 
+- Root-signature creation failure is recorded as `REJECT_SIG` (or maps to
+  `TDR` if the device was removed).
 - PSO creation failure other than device removal is recorded per count and
   classified `REJECT_PSO` if nothing else is wrong.
 - A device removal or fence timeout during PSO creation/draw/readback maps to
@@ -107,6 +110,8 @@ Test matrix: `ForcedSampleCount` in `{0, 1, 4, 8, 16}`.
 
 Classification and verdict:
 
+- Root-signature creation failure is recorded as `REJECT_SIG` (or maps to
+  `TDR` if the device was removed).
 - PSO rejection is recorded per count; accepted-but-wrong full or strip
   coverage marks the count wrong. Classification precedence is the same as the
   UAV case (`OK_INCORRECT` over `REJECT_PSO` over `OK_CORRECT`).

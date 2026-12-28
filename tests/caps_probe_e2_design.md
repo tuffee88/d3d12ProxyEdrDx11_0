@@ -130,6 +130,16 @@ read TDR, status/clamp PSO rejection and linear Min/Max behavior; the six tiled
 cases report 7 PASS (controls + baseline), 8 `CONTRADICTS_REPORT` and 2 `TDR`
 (debug off/on). Findings are recorded in `tests/caps_probe_tiled_findings.md`.
 
+The same fixture can be driven with the opt-in `--fl12-raster` matrix
+(`tests/run_caps_probe.bat --vendor 0x10DE --device 0x103A --d3d12 proxy
+--proxy-dir build\caps_overlay_fixtures\real\fl12_typed_set --fl12-raster`) to
+exercise the two implicit FL 12_0 mandatory raster rows: UAV-only maximum forced
+sample count and target-independent rasterization. On K6000 the advertised
+FL 12_0 is **label-only** for both rows as well: FSC 16 is rejected (max stays
+8) and TIR stays single-sample with FSC 16 rejected; the matrix reports 5 PASS
+(preflight/controls) and 4 `CONTRADICTS_REPORT` (debug off/on). Findings are
+recorded in `tests/caps_probe_fl12_raster_findings.md`.
+
 ## Crash resilience / reproducibility
 
 - `run_caps_overlay.bat` stages fixtures under `build/caps_overlay_fixtures/<profile>`

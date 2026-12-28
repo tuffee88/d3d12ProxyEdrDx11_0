@@ -23,7 +23,11 @@ unchanged.
   `build/caps_fl12_results_k6000_console.txt`,
   `build/caps_fl12_results_intel_console.txt`,
   `build/caps_fl12_overlay_results_k6000_fl12_typed_set_console.txt`;
-  regression log `build/caps_fl12_regression_console.txt`.
+  regression log `build/caps_fl12_regression_console.txt`. Verification add-ons:
+  `build/caps_fl12_case_auto_uav_k6000`,
+  `build/caps_fl12_case_auto_tir_k6000`,
+  `build/caps_fl12_overlay_verify_k6000_fl12_typed_set` and their
+  `*_console.txt` logs.
 
 Commands:
 
@@ -36,6 +40,19 @@ tests\run_caps_probe.bat --vendor 0x10DE --device 0x103A --d3d12 proxy ^
   --proxy-dir build\caps_overlay_fixtures\real\fl12_typed_set ^
   --fl12-raster --results build\caps_fl12_overlay_results_k6000_fl12_typed_set
 tests\run_tests.bat build\bin\Release
+
+rem --case auto-enables the matrix without --fl12-raster
+tests\run_caps_probe.bat --vendor 0x10DE --device 0x103A ^
+  --case fl12_uav_forced_samples ^
+  --results build\caps_fl12_case_auto_uav_k6000
+tests\run_caps_probe.bat --vendor 0x10DE --device 0x103A ^
+  --case fl12_tir --results build\caps_fl12_case_auto_tir_k6000
+
+rem overlay verify mode must fail on the expected contradictions (exit code 1)
+tests\run_caps_probe.bat --vendor 0x10DE --device 0x103A --d3d12 proxy ^
+  --proxy-dir build\caps_overlay_fixtures\real\fl12_typed_set ^
+  --fl12-raster --verify ^
+  --results build\caps_fl12_overlay_verify_k6000_fl12_typed_set
 ```
 
 Every matrix schedules each of the two cases with `--debug off` and
@@ -59,6 +76,20 @@ Run totals (including the five standard preflight/control cases):
   CONTRADICTS_REPORT (2 cases x debug off/on), 0 TDR, 0 skipped, 0 harness, 0
   crashed.
 - Regression `tests\run_tests.bat build\bin\Release`: 10 PASS, 0 FAIL.
+
+## Additional verification
+
+- **`--case` auto-enable** (K6000 system, no `--fl12-raster` flag):
+  - `--case fl12_uav_forced_samples` scheduled only the two debug off/on runs
+    for that case (2 PASS, both `REJECT_PSO`, exit code 0).
+  - `--case fl12_tir` scheduled only its two debug off/on runs (2 PASS, both
+    `OK_INCORRECT`, exit code 0).
+  - Both matched the full-matrix classifications, confirming the case-name
+    auto-enable path in `run_caps_probe.bat`.
+- **`--verify` on the E2 overlay**:
+  - The `fl12_typed_set` `--fl12-raster` matrix in verify mode produced the
+    same 5 PASS / 4 `CONTRADICTS_REPORT` and exited with code 1, as designed
+    for contradictions of the advertised FL 12_0 report.
 
 ## K6000 detail (system D3D12, FL 11_0)
 

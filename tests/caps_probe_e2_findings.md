@@ -173,7 +173,30 @@ than folding it into `CONTRADICTS_REPORT` (case file has
 `classification=DEVICE_REMOVED`). Details are in
 `tests/caps_probe_tiled_findings.md`.
 
-### 6. Hook/COM/debug robustness
+### 6. FL 12_0 forced-sample and TIR rows are label-only
+
+The same `fl12_typed_set` fixture (advertises `OverrideFeatureLevel=12_0`)
+also claims FL 12_0 in the two newly probed mandatory raster rows. Running the
+opt-in `--fl12-raster` matrix against it
+(`build/caps_fl12_overlay_results_k6000_fl12_typed_set`, console
+`build/caps_fl12_overlay_results_k6000_fl12_typed_set_console.txt`) gives 9
+scheduled runs: 5 PASS (preflight/controls), 4 `CONTRADICTS_REPORT` (2 cases x
+debug off/on), 0 TDR, 0 skipped/harness/crashed. Debug off/on pairs are
+identical.
+
+| Case | Overlay result | Observed behavior |
+|---|---|---|
+| `fl12_uav_forced_samples` | `CONTRADICTS_REPORT` / `REJECT_PSO` | ForcedSampleCount 16 still rejected (`0x80070057`, debug id 401); maximum remains 8. |
+| `fl12_tir` | `CONTRADICTS_REPORT` / `OK_INCORRECT` | FSC 4/8 PSOs accepted but full coverage stays `0x1` and strip `0x0`; FSC 16 rejected. |
+
+Stock K6000 is not contradicted because the rows are either not mandatory at
+FL 11_0 (TIR) or only require max 8 (UAV-only): both cases PASS observationally.
+The Intel UHD 630 positive control passes both cases (`OK_CORRECT`) with debug
+off/on, proving the probe expectations are achievable. A `--verify` run of the
+overlay matrix exits non-zero (1) on the expected 4 contradictions. Details are
+in `tests/caps_probe_fl12_raster_findings.md`.
+
+### 7. Hook/COM/debug robustness
 
 - `real_transparent`: unconfigured proxy leaves `CheckFeatureSupport` slot
   outside the proxy module and COM identity/refcounts balanced.
@@ -200,7 +223,13 @@ than folding it into `CONTRADICTS_REPORT` (case file has
   failures on K6000, while all 9 explicit 32-bit formats are safe on Intel.
 - `OverrideFeatureLevel=12_0` is the only override that cleanly makes the
   K6000's probe-derived max and `CheckFeatureSupport` agree; always pair overlay
-  runs with an explicit adapter filter.
+  runs with an explicit adapter filter. It remains a **reporting-only label**,
+  not an execution guarantee: the targeted FL 12_0 rows probed so far (typed
+  UAV additional formats, Tiled Resources Tier 2, Min/Max, UAV-only forced
+  sample count 16, TIR) all fail on K6000 despite the override. In particular,
+  16-sample UAV-only rendering is still rejected at PSO creation and TIR still
+  renders single-sample behavior with FSC 16 rejected, so a game that depends
+  on those rows would fail or render incorrectly.
 - `OverrideTiledResourcesTier=2` is **label-only** on K6000, like the 11_1 label
   test. A Tier 2 hoist is unsafe without an emulation/lowering story (at minimum
   tile-mapping interception so NULL reads do not TDR, plus clamp/status shader

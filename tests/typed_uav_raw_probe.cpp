@@ -39,6 +39,30 @@
  * wrong-output, runtime-error or rejected-at-pso; it is reported, and
  * --expect-result can assert one of those labels for repeatable checks.
  *
+ * --matrix mode (RunMatrix) is the deeper follow-up used to close the
+ * shader-only raw-lowering investigation. It replaces the three cases with a
+ * systematic scan of single-thread raw stores/loads (widths 1/2/4) against
+ * raw, typed R32/R32G32/R32G32B32A32 and structured-8 views, with small and
+ * large view coverage in a 1024-byte resource. Recorded results (K6000 and
+ * Intel UHD 630, Agility 1.608.2, debug off/on, 1170 ops each):
+ *   - raw access is byte-addressed; it is NOT element-scaled, and in-bounds
+ *     stores DO modify memory (no blanket side-effect suppression);
+ *   - OOB stores are silently dropped (no stray writes, no debug message, no
+ *     device removal) and OOB loads return 0;
+ *   - on K6000 a typed view's raw bound is NumElements BYTES (not
+ *     NumElements*format_stride), so a 64-byte R32G32_UINT view (NumElements=8)
+ *     can only touch bytes 0..7, i.e. element 0; this is why raw-lowered
+ *     elementIndex*8 stores only transformed element 0;
+ *   - on UHD 630 loads and width-1 stores cover the full view, while width-2/4
+ *     stores require 4-byte alignment and are bounded by NumElements bytes;
+ *   - splitting uint2 into two width-1 stores does not help K6000 because the
+ *     same NumElements-byte bound applies to width 1.
+ * Conclusion: there is no compensable address mapping or shader-side dword
+ * split; raw lowering against an app-created typed descriptor is NOT a viable
+ * correctness fix. See tests/pso_trace_findings.md "Raw-lowering capability
+ * probe" / "Deeper matrix". Keep this mode as read-only evidence collection,
+ * not as a proposed fix path.
+ *
  * Exit codes: 0 probe completed and controls passed (and --expect-result, if
  * given, matched), 1 control/execution/expectation failure, 2 usage or setup
  * error.
@@ -592,6 +616,46 @@ namespace
         }
     }
 
+    /*
+     * Deep matrix mode - closed investigation record for the shape-8
+     * typed-UAV "raw lowering" idea.
+     *
+     * Experiment: a raw-declared shader (RWByteAddressBuffer -> raw ops) is
+     * dispatched against a u0 descriptor whose view format varies, while u1 is
+     * always a raw 1024-byte dump view. Every test is one (1,1,1) dispatch of
+     * a single-thread shader, with b0 = { addr, marker }. Resource dwords are
+     * reset to 0x10000000 + dwordIndex before each test; store tests print
+     * every changed dword in the whole 1024-byte resource, load tests print the
+     * dwords read from u0 (zero means dropped/OOB). The matrix deliberately
+     * includes unaligned addresses, view boundaries and widths 1/2/4 so that
+     * address scaling, dword splitting and stray writes can be distinguished.
+     *
+     * Recorded semantics (K6000 0x10DE:0x103A and Intel UHD 630 0x8086:0x3E98,
+     * Agility 1.608.2, debug off and on, identical results off vs on):
+     *   - Raw access uses plain byte addressing at every view format: byte
+     *     offset addr touches dword addr/4. The format element stride is never
+     *     applied, so there is no hidden mapping to compensate.
+     *   - In-bounds side effects are never suppressed; OOB stores are silently
+     *     dropped (no writes anywhere in the 1024-byte resource, no debug-layer
+     *     message, GetDeviceRemovedReason()==S_OK); OOB loads return 0.
+     *   - raw R32_TYPELESS+RAW and structured UNKNOWN stride-8 views expose the
+     *     full declared view size for all widths on both vendors.
+     *   - K6000 typed views (any R32*_UINT format): effective bound is
+     *     NumElements BYTES = viewBytes / formatStride for all ops/widths.
+     *     Hence a 64-byte R32G32_UINT view (NumElements=8) stops after byte 8:
+     *     the spec byte offsets 0,8,...,56 for elements 0..7 only let element 0
+     *     through. Large R32G32_UINT (NumElements=128) stops at byte 128
+     *     (16 of 128 elements). This is an OOB drop, not address scaling.
+     *   - UHD 630 typed views: loads and width-1 stores cover the full view
+     *     size; width-2/4 stores are 4-byte-aligned-only and bounded by
+     *     NumElements bytes. K6000 width-1 stores round down to a full dword
+     *     write at addr & ~3 (bound checked as addr+4); UHD 630 width-1 stores
+     *     are byte-granular.
+     *   - Therefore splitting uint2 into two width-1 stores does not extend
+     *     K6000's NumElements-byte bound; there is no shader-only workaround.
+     * This mode is kept for regression/re-verification only - do not treat it
+     * as a fix candidate.
+     */
     struct MatrixViewSpec
     {
         const wchar_t* name;
@@ -878,8 +942,15 @@ namespace
             { L"R32G32B32A32_UINT", 3 },
             { L"structured_8", 4 },
         };
+        // 64-byte views put NumElements equal to 64/4, 64/8, 64/16 or 64/8, so
+        // the NumElements-byte bounds (16, 8, 4, 8 bytes) are easy to see;
+        // 1024-byte views show the same rule at the full resource scale.
         const UINT coverages[] = { 64, kMatrixBytes };
         const wchar_t* const coverageNames[] = { L"small", L"large" };
+        // Unaligned addresses check alignment/granularity rules; 60 is stored
+        // but not loaded because a 4-dword load at 60 in the small view reads
+        // past byte 64 and is dropped, while stores at 60 show boundary
+        // clipping.
         const UINT storeAddrs[] = {
             0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 56, 60, 64, 128, 256, 512,
         };
@@ -1088,6 +1159,11 @@ namespace
                             memcpy(dumpActual, dumpPtr, sizeof(dumpActual));
                             dumpReadback->Unmap(0, &noWrite);
 
+                            // Output contract: stores list changed resource
+                            // dwords as [index]=value, or "none" when the op
+                            // was dropped/OOB (never a stray write); loads
+                            // print the loaded dwords, with 00000000 meaning
+                            // the access was OOB/dropped.
                             Print(L"matrix: view=%ls cov=%ls op=%ls w=%u addr=%u ->",
                                 view.name, coverageNames[covIndex], opNames[opIndex], width, addr);
                             if (isLoad)
@@ -1139,6 +1215,10 @@ namespace
         }
 
         CloseHandle(fenceEvent);
+        // The matrix is an observation sweep: the probe does not assert the
+        // observed semantics here, it only guarantees every op executed
+        // without device removal. Compare the "view=... ->" lines between
+        // adapters/debug settings and against the semantics summary above.
         Print(L"\nmatrix: complete tests=%u\n", testSeq);
         Print(L"RESULT: PASS (matrix completed)\n");
         return 0;

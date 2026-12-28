@@ -30,7 +30,16 @@ rem                            wrong-output, runtime-error, rejected-at-pso
 rem   --matrix                 run the raw-store/load address/format matrix mode
 rem                            (single-thread ops, widths 1/2/4, raw/R32/UINT/
 rem                            R32G32/R32G32B32A32/structured-8 views, small
-rem                            and large view bounds) instead of the 3-case probe
+rem                            and large view bounds) instead of the 3-case probe.
+rem                            Reuse note: this mode closed the shape-8 raw-lowering
+rem                            investigation. Raw typed-view accesses are byte-
+rem                            addressed but on K6000 bounded to NumElements bytes
+rem                            (so only the prefix survives; OOB ops silently drop
+rem                            with no debug message), and dword splitting cannot
+rem                            extend that bound. See the detailed comments in
+rem                            typed_uav_raw_probe.cpp (RunMatrix) and the
+rem                            "Deeper matrix" section of tests\pso_trace_findings.md.
+rem                            Diagnostic evidence only, not a fix path.
 rem   --results-root <dir>     output root (default
 rem                            <bin-dir>\..\..\pso_replay_results\typed_uav_raw_probe)
 rem

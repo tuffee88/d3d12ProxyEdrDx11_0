@@ -231,13 +231,25 @@ namespace
             {
                 ProxyLog(
                     L"INFO",
-                    L"[caps_trace] CheckFeatureSupport(D3D12_OPTIONS feature=%d) size=%u hr=0x%08lX typed_uav_additional=%d tiled_tier=%u min_precision=%u",
+                    L"[caps_trace] CheckFeatureSupport(D3D12_OPTIONS feature=%d) size=%u hr=0x%08lX typed_uav_additional=%d tiled_tier=%u min_precision=%u double_precision=%d output_merger_logic=%d resource_binding_tier=%u ps_stencil_ref=%d rovs=%d conservative_tier=%u max_gpu_va_bits=%u standard_swizzle_64k=%d cross_node_sharing_tier=%u cross_adapter_row_major=%d vp_rt_array_index_no_gs=%d resource_heap_tier=%u",
                     static_cast<int>(feature),
                     dataSize,
                     hrBits,
                     options != nullptr ? (options->TypedUAVLoadAdditionalFormats ? 1 : 0) : -1,
                     options != nullptr ? static_cast<unsigned>(options->TiledResourcesTier) : 0u,
-                    options != nullptr ? static_cast<unsigned>(options->MinPrecisionSupport) : 0u);
+                    options != nullptr ? static_cast<unsigned>(options->MinPrecisionSupport) : 0u,
+                    options != nullptr ? (options->DoublePrecisionFloatShaderOps ? 1 : 0) : -1,
+                    options != nullptr ? (options->OutputMergerLogicOp ? 1 : 0) : -1,
+                    options != nullptr ? static_cast<unsigned>(options->ResourceBindingTier) : 0u,
+                    options != nullptr ? (options->PSSpecifiedStencilRefSupported ? 1 : 0) : -1,
+                    options != nullptr ? (options->ROVsSupported ? 1 : 0) : -1,
+                    options != nullptr ? static_cast<unsigned>(options->ConservativeRasterizationTier) : 0u,
+                    options != nullptr ? static_cast<unsigned>(options->MaxGPUVirtualAddressBitsPerResource) : 0u,
+                    options != nullptr ? (options->StandardSwizzle64KBSupported ? 1 : 0) : -1,
+                    options != nullptr ? static_cast<unsigned>(options->CrossNodeSharingTier) : 0u,
+                    options != nullptr ? (options->CrossAdapterRowMajorTextureSupported ? 1 : 0) : -1,
+                    options != nullptr ? (options->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation ? 1 : 0) : -1,
+                    options != nullptr ? static_cast<unsigned>(options->ResourceHeapTier) : 0u);
             }
             break;
         }

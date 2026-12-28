@@ -714,6 +714,45 @@ void ProxyConfigInit(HMODULE hModule)
         }
     }
 
+    /*PsoDump*/
+    wchar_t psoDumpBuffer[64] = {};
+    GetPrivateProfileStringW(L"Proxy", L"PsoDump", L"0", psoDumpBuffer, _countof(psoDumpBuffer), iniPath);
+    std::wstring psoDumpValue(psoDumpBuffer);
+    TrimWhitespace(psoDumpValue);
+    if (!psoDumpValue.empty())
+    {
+        bool parsedBool = false;
+        if (ParseBoolText(psoDumpValue, &parsedBool))
+        {
+            caps.psoDump = parsedBool;
+        }
+        else
+        {
+            AppendWarning(initWarnings,
+                L"Invalid PsoDump '" + psoDumpValue + L"' in d3d12_proxy.ini; using 0");
+        }
+    }
+
+    /*PsoDumpDir: relative paths resolve against the proxy DLL directory (the
+     *game folder by default), matching LogFile.*/
+    wchar_t psoDumpDirBuffer[1024] = {};
+    GetPrivateProfileStringW(L"Proxy", L"PsoDumpDir", L"pso_dump", psoDumpDirBuffer,
+        _countof(psoDumpDirBuffer), iniPath);
+    std::wstring psoDumpDirName(psoDumpDirBuffer);
+    TrimWhitespace(psoDumpDirName);
+    if (psoDumpDirName.empty())
+    {
+        psoDumpDirName = L"pso_dump";
+    }
+    caps.psoDumpDir = ResolvePath(g_config.moduleDir, psoDumpDirName);
+
+    if (caps.psoDump && !caps.psoTrace)
+    {
+        AppendWarning(initWarnings,
+            L"PsoDump=1 requires PsoTrace=1; shader dumps disabled");
+        caps.psoDump = false;
+    }
+
     const wchar_t* modeText = g_config.featureLevelMode == FeatureLevelSelection::Auto
         ? L"auto"
         : ProxyFeatureLevelName(g_config.pinnedFeatureLevel);
@@ -738,7 +777,7 @@ void ProxyConfigInit(HMODULE hModule)
     const std::wstring minPrecText = MinPrecisionSummary(caps);
     ProxyLog(
         L"INFO",
-        L"Proxy caps config: OverrideFeatureLevel=%s, OverrideTypedUavLoad=%s, OverrideTypedUavLoadFormats=%s (%zu format(s)), OverrideTiledResourcesTier=%s, OverrideMinPrecision=%s, CapsTrace=%d, TiledTrace=%d, PsoTrace=%d",
+        L"Proxy caps config: OverrideFeatureLevel=%s, OverrideTypedUavLoad=%s, OverrideTypedUavLoadFormats=%s (%zu format(s)), OverrideTiledResourcesTier=%s, OverrideMinPrecision=%s, CapsTrace=%d, TiledTrace=%d, PsoTrace=%d, PsoDump=%d, PsoDumpDir=%s",
         overrideFeatureText.c_str(),
         TriStateText(caps.typedUavLoad),
         formatsText.c_str(),
@@ -747,7 +786,9 @@ void ProxyConfigInit(HMODULE hModule)
         minPrecText.c_str(),
         caps.capsTrace ? 1 : 0,
         caps.tiledTrace ? 1 : 0,
-        caps.psoTrace ? 1 : 0);
+        caps.psoTrace ? 1 : 0,
+        caps.psoDump ? 1 : 0,
+        caps.psoDumpDir.c_str());
 
     for (const std::wstring& warning : initWarnings)
     {

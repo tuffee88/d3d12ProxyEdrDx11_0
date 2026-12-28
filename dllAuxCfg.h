@@ -38,6 +38,8 @@ struct CapsOverrideConfig
     bool capsTrace = false;
     bool tiledTrace = false;
     bool psoTrace = false;
+    bool psoDump = false;
+    std::wstring psoDumpDir;
 
     bool AnyOverride() const
     {

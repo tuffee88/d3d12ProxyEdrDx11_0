@@ -63,6 +63,10 @@ TiledTrace=0
 ; PSO and device-removed tracing (trace-only, opt-in): 1 = log PSO creation
 ; results/descriptors/shaders and GetDeviceRemovedReason calls
 PsoTrace=0
+; 1 = dump unique shader/root-signature blobs and a failed-PSO manifest for failed PSOs (requires PsoTrace=1)
+PsoDump=0
+; relative paths resolve against the DLL directory (default pso_dump)
+PsoDumpDir=pso_dump
 ; E2 capability overlay keys are documented in the sample d3d12_proxy.ini
 ; (OverrideFeatureLevel, OverrideTypedUavLoad, OverrideTypedUavLoadFormats,
 ;  OverrideTiledResourcesTier, OverrideMinPrecision, CapsTrace).
@@ -72,7 +76,8 @@ PsoTrace=0
 - Pin a level (for example `FeatureLevel=11_0`) to skip capability probing entirely and always request exactly that level.
 - `PixAttach=0` prevents the proxy from loading `WinPixGpuCapturer.dll` regardless of how the game was launched; `D3D12_PROXY_DISABLE_PIX=1` still works as an environment-variable fallback.
 - `TiledTrace=1` enables opt-in, trace-only `[tiled_trace]` logging for tiled-resource creation and mapping calls (plus `CheckFeatureSupport` tracing); it does not change behavior.
-- `PsoTrace=1` enables opt-in, trace-only `[pso_trace]` logging for `CreateGraphicsPipelineState`/`CreateComputePipelineState` (HRESULT, relevant descriptor fields, shader blob hash/container/chunks/SFI0 flags) and `GetDeviceRemovedReason` calls; it does not change behavior or return values.
+- `PsoTrace=1` enables opt-in, trace-only `[pso_trace]` logging for `CreateGraphicsPipelineState`/`CreateComputePipelineState` (HRESULT, descriptor fields, device identity, shader blob hash/container/chunks/SFI0 flag names, input/output semantic hints) and `GetDeviceRemovedReason` calls; it does not change behavior or return values. `CapsTrace=1` additionally logs all `D3D12_OPTIONS` fields.
+- `PsoDump=1` (requires `PsoTrace=1`, otherwise it warns and stays disabled) writes diagnostic evidence only after a PSO creation call fails: unique shader blobs under `<PsoDumpDir>\shaders\<hash>_<bytes>.dxbc` (`.bin` for non-DXBC), captured root-signature blobs under `<PsoDumpDir>\rootsigs\<hash>_<bytes>.bin`, and a per-run `<PsoDumpDir>\failed_pso_<timestamp>.json` manifest with recreatable descriptor fields, first call/time/HRESULT, retry counts, shader hashes/files and root-signature identity/blob. Identical blobs are content-addressed and stored once; retries do not do per-retry disk I/O. Relative `PsoDumpDir` paths resolve against the DLL directory (default `pso_dump`). Dump failures only log a warning and never affect PSO return values. Dump files are local diagnostic evidence, not for commit.
 
 # Logging
 

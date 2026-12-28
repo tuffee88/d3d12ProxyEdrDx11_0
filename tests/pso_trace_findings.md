@@ -716,6 +716,12 @@ extend the bound. Shader-only raw lowering against an application-created typed
 raw/structured descriptor (application-side change) or typed-UAV-capable
 hardware is required.
 
+Reuse note: the same semantics and the "diagnostic evidence only, not a fix
+path" warning are documented inline in `tests/typed_uav_raw_probe.cpp` (file
+header, `RunMatrix` header, address list and output-format comments) and in
+`tests/run_typed_uav_raw_probe.bat`, so future work does not have to re-derive
+them from this document.
+
 ## Notes / next step
 
 - The unmodified dumped compute PSOs are rejected by the Agility 1.608.2

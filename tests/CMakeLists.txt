@@ -120,3 +120,22 @@ target_compile_definitions(dxbc_inspect PRIVATE
 )
 
 target_compile_options(dxbc_inspect PRIVATE /W3 /permissive-)
+
+# Isolated capability probe for the typed-UAV "raw lowering" patch idea:
+# dispatches a raw-declared (RWByteAddressBuffer) compute shader against a
+# descriptor created as a typed R32G32_UINT buffer UAV, with raw-on-raw and
+# typed-on-typed controls. Compiles its HLSL at run time with D3DCompile from
+# System32\D3DCompiler_47.dll and resolves d3d12/dxgi exports dynamically; never
+# links d3d12.lib, dxgi.lib or d3dcompiler.lib. Exports D3D12SDKVersion/Path so
+# the inbox d3d12.dll loader can select a fixture-local Agility D3D12Core.dll.
+add_executable(typed_uav_raw_probe
+    typed_uav_raw_probe.cpp
+)
+
+target_compile_definitions(typed_uav_raw_probe PRIVATE
+    UNICODE
+    _UNICODE
+    WIN32
+)
+
+target_compile_options(typed_uav_raw_probe PRIVATE /W3 /permissive-)

@@ -879,13 +879,75 @@ Scope / caveats (also documented in `tests\pso_trace_design.md`):
   (other formats) and the graphics DS/PS shapes are untouched and still fail on
   the K6000. This POC therefore addresses the 628-call `uint2` family, not the
   whole failing set.
-- No game folder, registry or game-side files were modified during this proxy
-  POC; full-game validation with `StructuredUavPair=1` is left as an explicit
-  follow-up after the descriptor/shaders inventory caveat above is resolved.
+- No game folder, registry or game-side files were modified during the
+  offline proxy POC work; the live-game trial below was staged separately in
+  the game folder by the tester.
 
-Decision: keep `StructuredUavPair` opt-in and default off as a validated
-experimental proxy POC for the six `uint2` compute blobs. It is not a general
-shader translator or a complete fix for the K6000 failing-PSO set.
+Decision (offline proxy POC): keep `StructuredUavPair` opt-in and default off
+as a validated experimental proxy POC for the six `uint2` compute blobs. It is
+not a general shader translator or a complete fix for the K6000 failing-PSO set.
+
+### Live-game trial of `StructuredUavPair=1` (R&C, K6000, Agility 1.608.2)
+
+The new proxy DLL plus an INI with `StructuredUavPair=1`, `PsoTrace=1`,
+`PsoDump=1`, `CapsTrace=1`, and the existing capability overrides
+(`OverrideFeatureLevel=12_0`, `OverrideTypedUavLoad=1`,
+`OverrideTypedUavLoadFormats=set`, `OverrideTiledResourcesTier=2`,
+`OverrideMinPrecision=16bit`) was run in the game folder. Evidence written
+there (not committed): `d3d12_proxy_ab_full2.log` (230,819,095 bytes,
+1,484,885 lines) and
+`pso_dump_ab_full2\failed_pso_20261228_220741_996.json` plus 27 shader blobs
+and 2 root-signature blobs.
+
+Observed result: the game boots with the new DLL and the hooks install on both
+devices. The `uint2` POC behaved as intended in the real game:
+
+- All six whitelisted blobs matched and substituted (`compute_matches=6`), and
+  every substituted PSO returned `S_OK`:
+  - `0xD91F7D09C0B33C20` (`bitonic_merge.hlsl`), `S_OK`
+  - `0x840D5690ABD30F29` (`bitonic_full.hlsl`), `S_OK`
+  - `0xB50249819920E3E7` (`bitonic_compare.hlsl`), `S_OK`
+  - `0x492902C619538575` (`indexpair_merge.hlsl`), `S_OK`
+  - `0xBFEAB385D552DB9E` (`indexpair_full.hlsl`), `S_OK`
+  - `0xC8FBAE81B6936B09` (`indexpair_compare.hlsl`), `S_OK`
+- Detach summary:
+  `Structured-UAV pairing summary: compute_calls=335 compute_matches=6
+  uav_buffer_views=2889 uav_rewrites=32 uav_null_descs=0 uav_skipped=0`.
+  The 32 rewrites all occurred during load in a 30 ms window and were
+  `R32G32_UINT->UNKNOWN stride=0->8 first=0 count=131072` (1 MiB each). No
+  skipped/null descriptors, no `[WARN]`/`[ERROR]` lines, no device-removed
+  errors; all 1,194,636 `GetDeviceRemovedReason` calls returned `S_OK`.
+- Manifest comparison: the earlier run had 30 failed shapes (27 compute + 3
+  graphics), including all six `uint2` shapes (shape 8 alone had 623 calls /
+  622 retries). The live run's manifest has 24 failed shapes (21 compute + 3
+  graphics); all six `uint2` shapes are absent, and the six substituted PSOs
+  each created once with `S_OK`. The other 308 compute PSO creations succeeded
+  normally; the 21 remaining compute failures are the unchanged pre-existing
+  non-`uint2` shapes, each failing once with `E_INVALIDARG`.
+- The tester noted some foliage appearing to render that was not visible before
+  (plausible because the VFX/index-pair sort PSOs now create and dispatch), but
+  most of the game's graphics remain missing. That is consistent with the
+  remaining failures below rather than a `uint2` regression.
+
+Remaining live failures (offline `dxbc_inspect` classification of the 21
+compute shapes): `texture-copy` 1 (`float4` 2D typed UAV), `bc-compress` 2
+(`uint4` 2D), `skin-fuzz` 2 (`float3`/`float2`/`unorm` 2D),
+`volumetric-clouds` 1 (`float4` 2D), `terrain-clipmap-splat` 1 (`float4` 2D
+array), `terrain-paint` 7 (`float4` 2D), `terrain-procedural` 4,
+`voxel-cone-trace` 2, and `spd-downsample` 1. The 3 `water-tessellation`
+graphics shapes still fail with the same DS/PS linkage mismatch (4 calls, one
+retry); both groups are untouched by the `uint2` buffer rule. Most remaining
+compute shapes are 2D `RWTexture2D` typed-UAV users, so a buffer structured-UAV
+substitution does not directly apply; fixing them would be a separate, much
+larger experiment (2D texture UAV translation or typed-UAV-capable hardware).
+
+Decision: close the structured-UAV pairing / `uint2` avenue for now. The POC
+is validated offline and live for the six `uint2` compute PSOs, but it is only
+one narrow slice of the K6000 failing set and does not restore most game
+graphics. Keep `StructuredUavPair` default off and opt-in unless a wider
+inventory/2D-UAV effort is undertaken. The remaining graphics gap is
+characterized and attributed to the 21 non-`uint2` typed-UAV compute shapes
+(mostly 2D) plus the 3 water-tessellation graphics shapes, not to this hook.
 
 ## Notes / next step
 
@@ -923,8 +985,15 @@ shader translator or a complete fix for the K6000 failing-PSO set.
   executes a shape-8-equivalent structured shader with SFI0 `0x800` absent
   against an UNKNOWN stride-8 UAV view (debug off/on, zero debug messages,
   full and offset views), and produces bit-identical output to the original
-  typed path on the UHD 630. If pursued further, the next step is a real
-  binary DXBC counterpart/proxy hook under one consistent format-scoped rule;
-  no proxy or game code was changed for this POC.
-- No game files, game registry, or game-side behavior were modified; the
-  earlier dummy-tile POC and default proxy behavior remain unchanged.
+  typed path on the UHD 630. The follow-up opt-in proxy hook was then validated
+  offline and in a live R&C trial for the six captured `uint2` compute blobs;
+  it eliminated those six failures (and the 622 shape-8 retries) in-game, but
+  most graphics remain missing because of the remaining 21 non-`uint2`
+  typed-UAV compute shapes and 3 water-tessellation graphics shapes. The
+  structured-UAV/`uint2` avenue is closed for now; the next game investigation
+  moves on to the last AAA title. See the live-game trial section above for
+  exact counts and evidence names.
+- No game files, game registry, or game-side behavior were modified by the
+  proxy test harness; the live trial was manually staged in the game folder by
+  the tester, and the earlier dummy-tile POC and default proxy behavior remain
+  unchanged.

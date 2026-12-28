@@ -33,6 +33,7 @@ namespace
     const size_t kCreateGraphicsPipelineStateSlot = 10;
     const size_t kCreateComputePipelineStateSlot = 11;
     const size_t kCheckFeatureSupportSlot = 13;
+    const size_t kCreateRootSignatureSlot = 16;
     const size_t kGetDeviceRemovedReasonSlot = 37;
 
     struct TestContext
@@ -125,6 +126,91 @@ namespace
             return false;
         }
         return log.find(needle) != std::string::npos;
+    }
+
+    bool PathExists(const std::wstring& path)
+    {
+        return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+
+    bool DirectoryExists(const std::wstring& path)
+    {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+
+    void RemoveTree(const std::wstring& path)
+    {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES)
+        {
+            return;
+        }
+        if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+        {
+            DeleteFileW(path.c_str());
+            return;
+        }
+        WIN32_FIND_DATAW data = {};
+        HANDLE find = FindFirstFileW((path + L"\\*").c_str(), &data);
+        if (find != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                if (wcscmp(data.cFileName, L".") != 0 && wcscmp(data.cFileName, L"..") != 0)
+                {
+                    RemoveTree(path + L"\\" + data.cFileName);
+                }
+            } while (FindNextFileW(find, &data));
+            FindClose(find);
+        }
+        RemoveDirectoryW(path.c_str());
+    }
+
+    std::vector<std::wstring> ListFiles(const std::wstring& directory, const wchar_t* pattern)
+    {
+        std::vector<std::wstring> files;
+        WIN32_FIND_DATAW data = {};
+        const std::wstring search = directory + L"\\" + pattern;
+        HANDLE find = FindFirstFileW(search.c_str(), &data);
+        if (find == INVALID_HANDLE_VALUE)
+        {
+            return files;
+        }
+        do
+        {
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+            {
+                files.push_back(data.cFileName);
+            }
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+        return files;
+    }
+
+    unsigned long long Fnv1a64(const std::vector<BYTE>& data)
+    {
+        unsigned long long hash = 1469598103934665603ULL;
+        for (const BYTE byte : data)
+        {
+            hash ^= static_cast<unsigned long long>(byte);
+            hash *= 1099511628211ULL;
+        }
+        return hash;
+    }
+
+    std::string FormatHashAscii(unsigned long long hash)
+    {
+        char buffer[32] = {};
+        _snprintf_s(buffer, _countof(buffer), _TRUNCATE, "%016llX", hash);
+        return buffer;
+    }
+
+    std::wstring FormatHashWide(unsigned long long hash)
+    {
+        wchar_t buffer[32] = {};
+        _snwprintf_s(buffer, _countof(buffer), _TRUNCATE, L"%016llX", hash);
+        return buffer;
     }
 
     struct Api
@@ -461,6 +547,19 @@ namespace
 
         Check(ctx, LogContains(ctx, "[caps_trace] CheckFeatureSupport(FEATURE_LEVELS"), L"caps_trace logs FEATURE_LEVELS");
         Check(ctx, LogContains(ctx, "[caps_trace] CheckFeatureSupport(D3D12_OPTIONS"), L"caps_trace logs D3D12_OPTIONS");
+        Check(ctx, LogContains(ctx, "double_precision=") &&
+                LogContains(ctx, "output_merger_logic=") &&
+                LogContains(ctx, "resource_binding_tier=") &&
+                LogContains(ctx, "ps_stencil_ref=") &&
+                LogContains(ctx, "rovs=") &&
+                LogContains(ctx, "conservative_tier=") &&
+                LogContains(ctx, "max_gpu_va_bits=") &&
+                LogContains(ctx, "standard_swizzle_64k=") &&
+                LogContains(ctx, "cross_node_sharing_tier=") &&
+                LogContains(ctx, "cross_adapter_row_major=") &&
+                LogContains(ctx, "vp_rt_array_index_no_gs=") &&
+                LogContains(ctx, "resource_heap_tier="),
+            L"caps_trace logs all remaining D3D12_OPTIONS fields");
         Check(ctx, LogContains(ctx, "[caps_trace] CheckFeatureSupport(FORMAT_SUPPORT"), L"caps_trace logs FORMAT_SUPPORT");
         Check(ctx, LogContains(ctx, "[caps_trace] CheckFeatureSupport(feature=9999(UNKNOWN))"),
             L"caps_trace logs unknown feature");
@@ -542,6 +641,8 @@ namespace
         Check(ctx, LogContains(ctx, "Invalid CapsTrace"), L"warn invalid CapsTrace");
         Check(ctx, LogContains(ctx, "Invalid PsoTrace"), L"warn invalid PsoTrace");
         Check(ctx, LogContains(ctx, "PsoTrace=0"), L"invalid PsoTrace falls back to off");
+        Check(ctx, LogContains(ctx, "Invalid PsoDump"), L"warn invalid PsoDump");
+        Check(ctx, LogContains(ctx, "PsoDump=0"), L"invalid PsoDump falls back to off");
         Check(ctx, LogContains(ctx, "OverrideTypedUavLoadFormats is set but OverrideTypedUavLoad is not 1"),
             L"warn inconsistent formats-without-master");
 
@@ -559,6 +660,8 @@ namespace
             L"valid format list entry still applied despite warning");
         Check(ctx, !LogContains(ctx, "[caps_trace]"), L"invalid CapsTrace value leaves tracing disabled");
         Check(ctx, !LogContains(ctx, "[pso_trace]"), L"invalid PsoTrace value leaves tracing disabled");
+        Check(ctx, !DirectoryExists(ctx.proxyDir + L"\\pso_dump"),
+            L"invalid PsoDump value leaves dumping disabled");
         return 0;
     }
 
@@ -587,6 +690,73 @@ namespace
         return blob;
     }
 
+    std::vector<BYTE> BuildSignaturePayload(size_t elementSize, const char* semantic,
+                                            UINT32 semanticIndex)
+    {
+        const UINT32 count = 1;
+        const UINT32 offset = 8;
+        const UINT32 nameOffset = static_cast<UINT32>(8 + elementSize);
+        std::vector<BYTE> payload(8 + elementSize + strlen(semantic) + 1, 0);
+        memcpy(&payload[0], &count, 4);
+        memcpy(&payload[4], &offset, 4);
+        BYTE* record = &payload[8];
+        const size_t fieldBase = elementSize == 24 ? 0 : 4;
+        memcpy(record + fieldBase, &nameOffset, 4);
+        memcpy(record + fieldBase + 4, &semanticIndex, 4);
+        memcpy(&payload[nameOffset], semantic, strlen(semantic) + 1);
+        return payload;
+    }
+
+    std::vector<BYTE> BuildFakeDxbcWithSignatures()
+    {
+        struct Chunk
+        {
+            char fourcc[4];
+            std::vector<BYTE> payload;
+        };
+        std::vector<Chunk> chunks;
+        Chunk dxil = { {'D', 'X', 'I', 'L'}, std::vector<BYTE>(8, 0) };
+        chunks.push_back(dxil);
+        std::vector<BYTE> sfi0(8, 0);
+        const UINT32 sfi0Flags = 0x2000u;
+        memcpy(&sfi0[0], &sfi0Flags, 4);
+        Chunk sfi0Chunk = { {'S', 'F', 'I', '0'}, sfi0 };
+        chunks.push_back(sfi0Chunk);
+        Chunk isgn = { {'I', 'S', 'G', 'N'}, BuildSignaturePayload(24, "POSITION", 0) };
+        chunks.push_back(isgn);
+        Chunk osgn = { {'O', 'S', 'G', 'N'}, BuildSignaturePayload(24, "SV_Position", 0) };
+        chunks.push_back(osgn);
+        Chunk osg5 = { {'O', 'S', 'G', '5'}, BuildSignaturePayload(28, "TEXCOORD", 2) };
+        chunks.push_back(osg5);
+        Chunk psg1 = { {'P', 'S', 'G', '1'}, BuildSignaturePayload(32, "DEPTH", 0) };
+        chunks.push_back(psg1);
+
+        const UINT32 chunkCount = static_cast<UINT32>(chunks.size());
+        UINT32 total = 32 + 4 * chunkCount;
+        for (const Chunk& chunk : chunks)
+        {
+            total += 8 + static_cast<UINT32>(chunk.payload.size());
+        }
+        std::vector<BYTE> blob(total, 0);
+        memcpy(&blob[0], "DXBC", 4);
+        memcpy(&blob[24], &total, 4);
+        memcpy(&blob[28], &chunkCount, 4);
+        UINT32 cursor = 32 + 4 * chunkCount;
+        for (size_t i = 0; i < chunks.size(); ++i)
+        {
+            memcpy(&blob[32 + 4 * i], &cursor, 4);
+            memcpy(&blob[cursor], chunks[i].fourcc, 4);
+            const UINT32 payloadSize = static_cast<UINT32>(chunks[i].payload.size());
+            memcpy(&blob[cursor + 4], &payloadSize, 4);
+            if (payloadSize != 0)
+            {
+                memcpy(&blob[cursor + 8], chunks[i].payload.data(), payloadSize);
+            }
+            cursor += 8 + payloadSize;
+        }
+        return blob;
+    }
+
     int TestPsoTrace(TestContext& ctx, const Api& api)
     {
         ComPtr<ID3D12Device> device;
@@ -603,6 +773,11 @@ namespace
             L"GetDeviceRemovedReason vtable slot hooked");
         Check(ctx, !IsSlotInProxyModule(ctx, device.Get()),
             L"CheckFeatureSupport vtable slot not hooked by PsoTrace only");
+        Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kCreateRootSignatureSlot),
+            L"CreateRootSignature vtable slot not hooked by PsoTrace without PsoDump");
+        Check(ctx, !DirectoryExists(ctx.proxyDir + L"\\pso_dump"),
+            L"PsoTrace without PsoDump creates no pso_dump directory");
+        Check(ctx, LogContains(ctx, "PsoDump=0"), L"config summary logs PsoDump=0");
         Check(ctx, LogContains(ctx, "PsoTrace=1"), L"config summary logs PsoTrace=1");
         Check(ctx, LogContains(ctx, "Pso trace: hooks installed (CreateGraphicsPipelineState, CreateComputePipelineState, GetDeviceRemovedReason)"),
             L"pso trace logs hook installation");
@@ -649,6 +824,12 @@ namespace
         Check(ctx, LogContains(ctx, "stage=VS bytes=72 hash=0x"), L"graphics VS blob info logged");
         Check(ctx, LogContains(ctx, "container=DXBC+DXIL dxil=1 sfi0=1 sfi0_flags=0x00000800 typed_uav_additional_sfi0=1 chunks=DXIL,SFI0"),
             L"graphics shader chunks/SFI0 logged");
+        Check(ctx, LogContains(ctx, "fault=0 sfi0_bits=TypedUavLoadAdditionalFormats signatures=none"),
+            L"graphics shader SFI0 bit labels and signature hints logged");
+        Check(ctx, LogContains(ctx, "shader call=1 device="), L"shader line includes device identity");
+        Check(ctx, LogContains(ctx, "[pso_trace] device="), L"hook install line includes device identity");
+        Check(ctx, LogContains(ctx, "adapter_luid=0x"), L"hook install line includes adapter LUID");
+        Check(ctx, LogContains(ctx, "root_sig_hook=0"), L"hook install line logs root signature hook off");
 
         D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
         computeDesc.CS.pShaderBytecode = blob.data();
@@ -664,6 +845,22 @@ namespace
         Check(ctx, LogContains(ctx, "stages=CS"), L"compute shader stage summary logged");
         Check(ctx, LogContains(ctx, "api=CreateComputePipelineState"), L"compute shader stage api logged");
 
+        const std::vector<BYTE> sigBlob = BuildFakeDxbcWithSignatures();
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC sigDesc = desc;
+        sigDesc.VS.pShaderBytecode = sigBlob.data();
+        sigDesc.VS.BytecodeLength = sigBlob.size();
+        sigDesc.PS = sigDesc.VS;
+        ComPtr<ID3D12PipelineState> sigPso;
+        hr = device->CreateGraphicsPipelineState(&sigDesc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(sigPso.GetAddressOf()));
+        CheckHr(ctx, hr, E_NOTIMPL, L"signature PSO call forwarded to fake original");
+        Check(ctx, LogContains(ctx, "chunks=DXIL,SFI0,ISGN,OSGN,OSG5,PSG1"),
+            L"signature DXBC chunks listed");
+        Check(ctx, LogContains(ctx, "sfi0_bits=ViewportAndRtArrayIndexFromAnyShaderFeedingRasterizer"),
+            L"SFI0 0x2000 bit label logged");
+        Check(ctx, LogContains(ctx, "signatures=ISGN=POSITION;OSGN=SV_Position;OSG5=TEXCOORD2;PSG1=DEPTH"),
+            L"input/output signature semantic hints logged");
+
         hr = device->CreateGraphicsPipelineState(nullptr, __uuidof(ID3D12PipelineState), nullptr);
         Check(ctx, FAILED(hr), L"null graphics desc forwarded and fails");
         Check(ctx, LogContains(ctx, "desc=null"), L"null graphics desc logged safely");
@@ -676,6 +873,247 @@ namespace
 
         const LONG refCountAfter = RefCount(device.Get());
         Check(ctx, refCountAfter > 0, L"device refcount remains valid with PSO hooks installed");
+        return 0;
+    }
+
+    std::vector<BYTE> BuildFakeRootSignatureBlob()
+    {
+        std::vector<BYTE> blob(48, 0);
+        const char payload[] = "FAKE-ROOT-SIGNATURE-BLOB";
+        memcpy(blob.data(), payload, sizeof(payload) - 1);
+        for (size_t i = 0; i < blob.size(); ++i)
+        {
+            blob[i] = static_cast<BYTE>(blob[i] ^ (i * 7));
+        }
+        return blob;
+    }
+
+    int TestPsoDump(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"fake device created");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateGraphicsPipelineStateSlot),
+            L"CreateGraphicsPipelineState vtable slot hooked");
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateComputePipelineStateSlot),
+            L"CreateComputePipelineState vtable slot hooked");
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateRootSignatureSlot),
+            L"CreateRootSignature vtable slot hooked when PsoDump=1");
+        Check(ctx, LogContains(ctx, "PsoDump=1"), L"config summary logs PsoDump=1");
+        Check(ctx, LogContains(ctx, "root_sig_hook=1"), L"hook install line logs root signature hook on");
+        Check(ctx, LogContains(ctx, "Pso dump: enabled dir="), L"dump directory initialization logged");
+
+        const std::wstring dumpDir = ctx.proxyDir + L"\\pso_dump";
+        const std::wstring shadersDir = dumpDir + L"\\shaders";
+        const std::wstring rootsigsDir = dumpDir + L"\\rootsigs";
+        Check(ctx, DirectoryExists(dumpDir), L"default PsoDumpDir pso_dump created on demand");
+        Check(ctx, DirectoryExists(shadersDir), L"shaders subdirectory created");
+        Check(ctx, DirectoryExists(rootsigsDir), L"rootsigs subdirectory created");
+        Check(ctx, ListFiles(shadersDir, L"*").empty(), L"no shader dumped before a failed PSO");
+        Check(ctx, ListFiles(rootsigsDir, L"*").empty(), L"no root signature dumped before a failed PSO");
+
+        const std::vector<BYTE> rootBlob = BuildFakeRootSignatureBlob();
+        ComPtr<ID3D12RootSignature> rootSig;
+        HRESULT hr = device->CreateRootSignature(7, rootBlob.data(), rootBlob.size(),
+            __uuidof(ID3D12RootSignature),
+            reinterpret_cast<void**>(rootSig.GetAddressOf()));
+        CheckHr(ctx, hr, S_OK, L"CreateRootSignature forwarded to fake original");
+        Check(ctx, rootSig != nullptr, L"root signature object returned unchanged");
+        if (rootSig == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, LogContains(ctx, "rootsig captured ptr="), L"root signature capture logged");
+        Check(ctx, LogContains(ctx, "node_mask=7 bytes=48"), L"root signature node mask/size logged");
+        Check(ctx, ListFiles(rootsigsDir, L"*").empty(), L"captured root signature not dumped until a failed PSO references it");
+
+        const std::vector<BYTE> blob = BuildFakeDxbcBlob();
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+        desc.pRootSignature = rootSig.Get();
+        desc.VS.pShaderBytecode = blob.data();
+        desc.VS.BytecodeLength = blob.size();
+        desc.PS = desc.VS;
+        desc.NodeMask = 0x3;
+        desc.SampleDesc.Count = 1;
+        desc.SampleMask = 0xFFFFFFFF;
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+        desc.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        desc.NumRenderTargets = 1;
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+
+        ComPtr<ID3D12PipelineState> pso;
+        hr = device->CreateGraphicsPipelineState(&desc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(pso.GetAddressOf()));
+        CheckHr(ctx, hr, E_NOTIMPL, L"failed graphics PSO return unchanged with dumping on");
+        Check(ctx, pso == nullptr, L"failed graphics PSO output still null");
+        Check(ctx, LogContains(ctx, "dump_failed_pso api=CreateGraphicsPipelineState call=1 shape_id=1"),
+            L"first failed graphics shape dumped");
+        hr = device->CreateGraphicsPipelineState(&desc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(pso.GetAddressOf()));
+        CheckHr(ctx, hr, E_NOTIMPL, L"graphics PSO retry return unchanged");
+        Check(ctx, LogContains(ctx, "dump shader call=1"), L"shader dump logged for first failed PSO");
+        Check(ctx, !LogContains(ctx, "dump_failed_pso api=CreateGraphicsPipelineState call=2 shape_id=2"),
+            L"retry does not create a new shape or dump shader");
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+        computeDesc.pRootSignature = rootSig.Get();
+        computeDesc.CS.pShaderBytecode = blob.data();
+        computeDesc.CS.BytecodeLength = blob.size();
+        computeDesc.NodeMask = 0x2;
+        ComPtr<ID3D12PipelineState> computePso;
+        hr = device->CreateComputePipelineState(&computeDesc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(computePso.GetAddressOf()));
+        CheckHr(ctx, hr, E_NOTIMPL, L"failed compute PSO return unchanged with dumping on");
+        Check(ctx, LogContains(ctx, "dump_failed_pso api=CreateComputePipelineState call=3 shape_id=2"),
+            L"first failed compute shape dumped");
+        hr = device->CreateComputePipelineState(&computeDesc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(computePso.GetAddressOf()));
+        CheckHr(ctx, hr, E_NOTIMPL, L"compute PSO retry return unchanged");
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC thirdDesc = computeDesc;
+        thirdDesc.Flags = D3D12_PIPELINE_STATE_FLAG_TOOL_DEBUG;
+        hr = device->CreateComputePipelineState(&thirdDesc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(computePso.GetAddressOf()));
+        CheckHr(ctx, hr, E_NOTIMPL, L"third failed compute shape return unchanged");
+        Check(ctx, LogContains(ctx, "dump_failed_pso api=CreateComputePipelineState call=5 shape_id=3"),
+            L"distinct failed shape dumped");
+
+        const std::vector<std::wstring> shaderFiles = ListFiles(shadersDir, L"*");
+        Check(ctx, shaderFiles.size() == 1, L"identical shader blob stored once across stages and retries");
+        std::string shaderBytes;
+        if (!shaderFiles.empty())
+        {
+            shaderBytes.clear();
+            Check(ctx, ReadAllBytes(shadersDir + L"\\" + shaderFiles[0], shaderBytes),
+                L"dumped shader file readable");
+            Check(ctx, shaderBytes.size() == blob.size() &&
+                    memcmp(shaderBytes.data(), blob.data(), blob.size()) == 0,
+                L"dumped shader bytes match original blob");
+            Check(ctx, shaderFiles[0] == FormatHashWide(Fnv1a64(blob)) + L"_72.dxbc",
+                L"dumped shader file name is content addressed");
+        }
+        const std::vector<std::wstring> rootFiles = ListFiles(rootsigsDir, L"*");
+        Check(ctx, rootFiles.size() == 1, L"root signature stored once despite multiple failures");
+        if (!rootFiles.empty())
+        {
+            std::string rootBytes;
+            Check(ctx, ReadAllBytes(rootsigsDir + L"\\" + rootFiles[0], rootBytes),
+                L"dumped root signature file readable");
+            Check(ctx, rootBytes.size() == rootBlob.size() &&
+                    memcmp(rootBytes.data(), rootBlob.data(), rootBlob.size()) == 0,
+                L"dumped root signature bytes match original blob");
+            Check(ctx, rootFiles[0] == FormatHashWide(Fnv1a64(rootBlob)) + L"_48.bin",
+                L"dumped root signature file name is content addressed");
+        }
+
+        const std::vector<std::wstring> manifests = ListFiles(dumpDir, L"failed_pso_*.json");
+        Check(ctx, manifests.size() == 1, L"one per-run failed PSO manifest created");
+        if (!manifests.empty())
+        {
+            std::string manifest;
+            Check(ctx, ReadAllBytes(dumpDir + L"\\" + manifests[0], manifest), L"manifest readable");
+            Check(ctx, manifest.find("\"version\": 1") != std::string::npos, L"manifest version logged");
+            Check(ctx, manifest.find("\"shape_id\": 1") != std::string::npos &&
+                    manifest.find("\"shape_id\": 2") != std::string::npos &&
+                    manifest.find("\"shape_id\": 3") != std::string::npos,
+                L"manifest lists unique failed PSO shapes");
+            Check(ctx, manifest.find("\"api\":\"CreateGraphicsPipelineState\"") != std::string::npos &&
+                    manifest.find("\"api\":\"CreateComputePipelineState\"") != std::string::npos,
+                L"manifest includes graphics and compute APIs");
+            Check(ctx, manifest.find("\"first_hr\": \"0x80004001\"") != std::string::npos &&
+                    manifest.find("\"first_hr_name\": \"E_NOTIMPL\"") != std::string::npos,
+                L"manifest includes first HRESULT");
+            Check(ctx, manifest.find("\"first_time\": \"") != std::string::npos &&
+                    manifest.find("\"last_time\": \"") != std::string::npos,
+                L"manifest includes first/last timestamps");
+            Check(ctx, manifest.find("\"calls\": 2") != std::string::npos &&
+                    manifest.find("\"retries\": 1") != std::string::npos,
+                L"manifest tracks retry counts");
+            Check(ctx, manifest.find("\"device\":\"0x") != std::string::npos,
+                L"manifest includes device identity");
+            Check(ctx, manifest.find("\"root_sig_node_mask\":7") != std::string::npos &&
+                    manifest.find("\"root_sig_hash\":\"0x" + FormatHashAscii(Fnv1a64(rootBlob))) != std::string::npos &&
+                    manifest.find("\"root_sig_file\":\"rootsigs/" + FormatHashAscii(Fnv1a64(rootBlob)) + "_48.bin\"") != std::string::npos,
+                L"manifest includes root signature identity and blob file");
+            Check(ctx, manifest.find("\"stage\":\"VS\"") != std::string::npos &&
+                    manifest.find("\"stage\":\"PS\"") != std::string::npos &&
+                    manifest.find("\"stage\":\"CS\"") != std::string::npos,
+                L"manifest includes all shader stages");
+            Check(ctx, manifest.find("\"hash\":\"0x" + FormatHashAscii(Fnv1a64(blob))) != std::string::npos &&
+                    manifest.find("\"file\":\"shaders/" + FormatHashAscii(Fnv1a64(blob)) + "_72.dxbc\"") != std::string::npos,
+                L"manifest includes shader hash and blob file");
+            Check(ctx, manifest.find("\"sfi0_bits\":\"TypedUavLoadAdditionalFormats\"") != std::string::npos,
+                L"manifest includes SFI0 bit labels");
+            Check(ctx, manifest.find("\"signatures\":\"none\"") != std::string::npos,
+                L"manifest includes signature hints");
+            Check(ctx, manifest.find("\"blend_state\":{") != std::string::npos &&
+                    manifest.find("\"rasterizer_state\":{") != std::string::npos &&
+                    manifest.find("\"depth_stencil_state\":{") != std::string::npos &&
+                    manifest.find("\"stream_output\":{") != std::string::npos &&
+                    manifest.find("\"rtv_formats\":[") != std::string::npos &&
+                    manifest.find("\"sample_desc\":{") != std::string::npos,
+                L"manifest includes recreatable graphics descriptor fields");
+            Check(ctx, manifest.find("\"flags\":\"0x1\"") != std::string::npos,
+                L"manifest includes compute descriptor flags");
+        }
+
+        const LONG refCountAfter = RefCount(device.Get());
+        Check(ctx, refCountAfter > 0, L"device refcount remains valid with PsoDump hooks installed");
+        return 0;
+    }
+
+    int TestPsoDumpDirFail(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"fake device created");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, LogContains(ctx, "Pso dump: could not create dump directory"),
+            L"dump directory creation failure warns");
+        Check(ctx, LogContains(ctx, "dumping disabled"), L"dump directory failure disables dumping");
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateRootSignatureSlot),
+            L"root signature hook still installed when dump directory fails");
+
+        const std::vector<BYTE> blob = BuildFakeDxbcBlob();
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+        desc.VS.pShaderBytecode = blob.data();
+        desc.VS.BytecodeLength = blob.size();
+        desc.SampleDesc.Count = 1;
+        ComPtr<ID3D12PipelineState> pso;
+        const HRESULT hr = device->CreateGraphicsPipelineState(&desc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(pso.GetAddressOf()));
+        CheckHr(ctx, hr, E_NOTIMPL, L"PSO return unchanged when dump directory creation failed");
+        Check(ctx, pso == nullptr, L"failed PSO output still null when dumping disabled");
+        Check(ctx, LogContains(ctx, "[pso_trace] api=CreateGraphicsPipelineState"),
+            L"PSO trace still logged when dumping disabled");
+        Check(ctx, !LogContains(ctx, "dump_failed_pso"), L"no failed PSO dump attempted when dumping disabled");
+        Check(ctx, !LogContains(ctx, "dump shader"), L"no shader dump attempted when dumping disabled");
+        return 0;
+    }
+
+    int TestPsoDumpDisabled(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"fake device created");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, LogContains(ctx, "PsoDump=1 requires PsoTrace=1"), L"PsoDump without PsoTrace warns");
+        Check(ctx, LogContains(ctx, "PsoDump=0"), L"PsoDump disabled when PsoTrace is off");
+        Check(ctx, !LogContains(ctx, "Pso trace: hooks installed"), L"PsoTrace remains off");
+        Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kCreateRootSignatureSlot),
+            L"CreateRootSignature not hooked when PsoDump disabled");
+        Check(ctx, !DirectoryExists(ctx.proxyDir + L"\\pso_dump"),
+            L"no dump directory created when PsoDump disabled");
+        Check(ctx, !LogContains(ctx, "[pso_trace]"), L"no PSO trace lines when PsoDump disabled");
         return 0;
     }
 
@@ -1006,6 +1444,81 @@ namespace
         return 0;
     }
 
+    int TestRealPsoDump(TestContext& ctx, const Api& api)
+    {
+        const std::wstring dumpDir = ctx.proxyDir + L"\\abs_dump";
+        RemoveTree(dumpDir);
+        Check(ctx, !PathExists(dumpDir), L"real absolute dump directory absent before device creation");
+
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"real device created via proxy");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateGraphicsPipelineStateSlot),
+            L"CreateGraphicsPipelineState vtable slot hooked");
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateComputePipelineStateSlot),
+            L"CreateComputePipelineState vtable slot hooked");
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateRootSignatureSlot),
+            L"CreateRootSignature vtable slot hooked when PsoDump=1");
+        Check(ctx, LogContains(ctx, "PsoDump=1"), L"config summary logs PsoDump=1");
+        Check(ctx, LogContains(ctx, "root_sig_hook=1"), L"hook install line logs root signature hook on");
+
+        Check(ctx, DirectoryExists(dumpDir), L"absolute PsoDumpDir resolved and created");
+        Check(ctx, DirectoryExists(dumpDir + L"\\shaders") &&
+                DirectoryExists(dumpDir + L"\\rootsigs"),
+            L"absolute dump subdirectories created");
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+        ComPtr<ID3D12PipelineState> pso;
+        HRESULT hr = device->CreateGraphicsPipelineState(&desc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(pso.GetAddressOf()));
+        Check(ctx, FAILED(hr), L"invalid graphics PSO desc fails via proxy with dumping on");
+        Check(ctx, pso == nullptr, L"failed graphics PSO output remains null");
+        Check(ctx, LogContains(ctx, "dump_failed_pso api=CreateGraphicsPipelineState call=1 shape_id=1"),
+            L"real failed graphics shape dumped");
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+        ComPtr<ID3D12PipelineState> computePso;
+        hr = device->CreateComputePipelineState(&computeDesc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(computePso.GetAddressOf()));
+        Check(ctx, FAILED(hr), L"invalid compute PSO desc fails via proxy with dumping on");
+        Check(ctx, LogContains(ctx, "dump_failed_pso api=CreateComputePipelineState call=2 shape_id=2"),
+            L"real failed compute shape dumped");
+
+        const std::vector<std::wstring> manifests = ListFiles(dumpDir, L"failed_pso_*.json");
+        Check(ctx, manifests.size() == 1, L"real run writes one failed PSO manifest");
+        if (!manifests.empty())
+        {
+            std::string manifest;
+            Check(ctx, ReadAllBytes(dumpDir + L"\\" + manifests[0], manifest), L"real manifest readable");
+            Check(ctx, manifest.find("\"api\":\"CreateGraphicsPipelineState\"") != std::string::npos &&
+                    manifest.find("\"api\":\"CreateComputePipelineState\"") != std::string::npos,
+                L"real manifest includes graphics and compute failures");
+            Check(ctx, manifest.find("\"stages\":\"none\"") != std::string::npos &&
+                    manifest.find("\"shader_stages\":[]") != std::string::npos,
+                L"real manifest records descriptors without shader blobs");
+            Check(ctx, manifest.find("\"root_sig_file\":null") != std::string::npos,
+                L"real manifest records uncaptured root signature as null");
+            Check(ctx, manifest.find("\"first_hr\": \"0x80070057\"") != std::string::npos &&
+                    manifest.find("\"first_hr_name\": \"E_INVALIDARG\"") != std::string::npos,
+                L"real manifest records E_INVALIDARG");
+        }
+        Check(ctx, ListFiles(dumpDir + L"\\shaders", L"*").empty(),
+            L"no unreferenced shader blobs dumped on real device");
+        Check(ctx, ListFiles(dumpDir + L"\\rootsigs", L"*").empty(),
+            L"no unreferenced root signatures dumped on real device");
+
+        const LONG initialCount = RefCount(device.Get());
+        ComPtr<ID3D12Device> qi;
+        hr = device->QueryInterface(__uuidof(ID3D12Device), reinterpret_cast<void**>(qi.GetAddressOf()));
+        Check(ctx, SUCCEEDED(hr) && qi.Get() == device.Get(), L"QI identity preserved with PsoDump hooks");
+        qi.Reset();
+        Check(ctx, RefCount(device.Get()) == initialCount, L"QI/release refcount balanced with PsoDump hooks");
+        return 0;
+    }
+
     int TestRealOverrides(TestContext& ctx, const Api& api)
     {
         ComPtr<ID3D12Device> device;
@@ -1102,10 +1615,14 @@ int wmain(int argc, wchar_t** argv)
     else if (ctx.testName == L"feature_level") result = TestFeatureLevel(ctx, api);
     else if (ctx.testName == L"config_warnings") result = TestConfigWarnings(ctx, api);
     else if (ctx.testName == L"pso_trace") result = TestPsoTrace(ctx, api);
+    else if (ctx.testName == L"pso_dump") result = TestPsoDump(ctx, api);
+    else if (ctx.testName == L"pso_dump_dir_fail") result = TestPsoDumpDirFail(ctx, api);
+    else if (ctx.testName == L"pso_dump_disabled") result = TestPsoDumpDisabled(ctx, api);
     else if (ctx.testName == L"real_transparent") result = TestRealTransparent(ctx, api);
     else if (ctx.testName == L"real_com" || ctx.testName == L"real_getdevice") result = TestRealCom(ctx, api);
     else if (ctx.testName == L"real_command_list") result = TestRealCommandList(ctx, api);
     else if (ctx.testName == L"real_pso_trace") result = TestRealPsoTrace(ctx, api);
+    else if (ctx.testName == L"real_pso_dump") result = TestRealPsoDump(ctx, api);
     else if (ctx.testName == L"real_overrides") result = TestRealOverrides(ctx, api);
     else
     {

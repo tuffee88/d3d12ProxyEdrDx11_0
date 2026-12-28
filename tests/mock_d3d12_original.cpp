@@ -107,10 +107,92 @@ namespace
 
     const size_t kFakeVtableSlots = 64;
     const size_t kCheckFeatureSupportSlot = 13;
+    const size_t kCreateRootSignatureSlot = 16;
+    const size_t kGetAdapterLuidSlot = 43;
 
     INT_PTR __stdcall FakeStub(void*)
     {
         return static_cast<INT_PTR>(E_NOTIMPL);
+    }
+
+    struct FakeRootSignature
+    {
+        void** vtable;
+        LONG refCount;
+    };
+
+    HRESULT STDMETHODCALLTYPE FakeRootSignature_QueryInterface(FakeRootSignature* self, REFIID riid, void** ppv)
+    {
+        if (ppv == nullptr)
+        {
+            return E_POINTER;
+        }
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12RootSignature))
+        {
+            *ppv = self;
+            InterlockedIncrement(&self->refCount);
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE FakeRootSignature_AddRef(FakeRootSignature* self)
+    {
+        return static_cast<ULONG>(InterlockedIncrement(&self->refCount));
+    }
+
+    ULONG STDMETHODCALLTYPE FakeRootSignature_Release(FakeRootSignature* self)
+    {
+        const LONG count = InterlockedDecrement(&self->refCount);
+        if (count == 0)
+        {
+            delete[] self->vtable;
+            delete self;
+        }
+        return static_cast<ULONG>(count);
+    }
+
+    FakeRootSignature* CreateFakeRootSignature()
+    {
+        FakeRootSignature* rootSignature = new FakeRootSignature();
+        rootSignature->refCount = 1;
+        rootSignature->vtable = new void*[3];
+        rootSignature->vtable[0] = reinterpret_cast<void*>(&FakeRootSignature_QueryInterface);
+        rootSignature->vtable[1] = reinterpret_cast<void*>(&FakeRootSignature_AddRef);
+        rootSignature->vtable[2] = reinterpret_cast<void*>(&FakeRootSignature_Release);
+        return rootSignature;
+    }
+
+    HRESULT STDMETHODCALLTYPE Fake_CreateRootSignature(
+        FakeDevice*,
+        UINT,
+        const void* pBlobWithRootSignature,
+        SIZE_T blobLengthInBytes,
+        REFIID riid,
+        void** ppvRootSignature)
+    {
+        (void)pBlobWithRootSignature;
+        (void)blobLengthInBytes;
+        if (ppvRootSignature == nullptr)
+        {
+            return E_POINTER;
+        }
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12RootSignature))
+        {
+            *ppvRootSignature = CreateFakeRootSignature();
+            return S_OK;
+        }
+        *ppvRootSignature = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    LUID STDMETHODCALLTYPE Fake_GetAdapterLuid(FakeDevice*)
+    {
+        LUID luid = {};
+        luid.LowPart = 0x103A;
+        luid.HighPart = 0;
+        return luid;
     }
 
     HRESULT STDMETHODCALLTYPE Fake_QueryInterface(FakeDevice* self, REFIID riid, void** ppv)
@@ -272,6 +354,8 @@ namespace
         device->vtable[2] = reinterpret_cast<void*>(&Fake_Release);
         device->vtable[7] = reinterpret_cast<void*>(&Fake_GetNodeCount);
         device->vtable[kCheckFeatureSupportSlot] = reinterpret_cast<void*>(&Fake_CheckFeatureSupport);
+        device->vtable[kCreateRootSignatureSlot] = reinterpret_cast<void*>(&Fake_CreateRootSignature);
+        device->vtable[kGetAdapterLuidSlot] = reinterpret_cast<void*>(&Fake_GetAdapterLuid);
         return device;
     }
 

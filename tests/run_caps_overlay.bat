@@ -16,7 +16,7 @@ rem   --vendor <0x....>     adapter vendor id filter (passed through)
 rem   --device <0x....>     adapter device id filter (passed through)
 rem   --phase <phase>       mock | real | matrix | all (default all)
 rem   --profile <name>      restrict matrix/real fixtures to one profile:
-rem                         unconfigured | fl12_label | fl12_typed_set | fl12_typed_32
+rem                         unconfigured | fl12_label | fl12_typed_set | fl12_typed_32 | pso_trace
 rem   --results-root <dir>  results root (default <bin-dir>\..\..\caps_overlay_results)
 rem   --fixtures-root <dir> fixtures root (default <bin-dir>\..\..\caps_overlay_fixtures)
 rem
@@ -134,7 +134,7 @@ if /I not "%PHASE%"=="mock" if /I not "%PHASE%"=="real" if /I not "%PHASE%"=="ma
 )
 if defined FILTER_PROFILE (
     set "PROFILE_KNOWN=0"
-    for %%P in (unconfigured fl12_label fl12_typed_set fl12_typed_32) do (
+    for %%P in (unconfigured fl12_label fl12_typed_set fl12_typed_32 pso_trace) do (
         if /I "%FILTER_PROFILE%"=="%%P" set "PROFILE_KNOWN=1"
     )
     if "!PROFILE_KNOWN!"=="0" (
@@ -261,8 +261,19 @@ echo OverrideTypedUavLoadFormats=R16_FLOAT,R32G32_FLOAT
 echo OverrideTiledResourcesTier=9
 echo OverrideMinPrecision=weird
 echo CapsTrace=maybe
+echo PsoTrace=maybe
 ) > "%FIXTURE_ROOT%\mock\invalid\d3d12_proxy.ini"
 call :run_overlay_test "config_warnings" "%FIXTURE_ROOT%\mock\invalid" "config_warnings" "off"
+
+rem mock_pso: opt-in trace-only PSO/device-removed hooks, no capability overrides.
+call :stage_mock "pso"
+(
+echo [Proxy]
+echo FeatureLevel=auto
+echo LogEnabled=1
+echo PsoTrace=1
+) > "%FIXTURE_ROOT%\mock\pso\d3d12_proxy.ini"
+call :run_overlay_test "pso_trace" "%FIXTURE_ROOT%\mock\pso" "pso_trace" "off"
 
 set "MOCK_RETURN_DEVICE="
 set "MOCK_MAX_FEATURE_LEVEL="
@@ -291,6 +302,13 @@ if defined FILTER_PROFILE if /I "%FILTER_PROFILE%"=="unconfigured" call :stage_r
 if exist "%FIXTURE_ROOT%\real\unconfigured\d3d12_proxy.ini" (
     call :run_overlay_test "real_transparent_debug_off" "%FIXTURE_ROOT%\real\unconfigured" "real_transparent" "off"
     call :run_overlay_test "real_transparent_debug_on" "%FIXTURE_ROOT%\real\unconfigured" "real_transparent" "on"
+)
+
+if not defined FILTER_PROFILE call :stage_real "pso_trace"
+if defined FILTER_PROFILE if /I "%FILTER_PROFILE%"=="pso_trace" call :stage_real "pso_trace"
+if exist "%FIXTURE_ROOT%\real\pso_trace\d3d12_proxy.ini" (
+    call :run_overlay_test "real_pso_trace_debug_off" "%FIXTURE_ROOT%\real\pso_trace" "real_pso_trace" "off"
+    call :run_overlay_test "real_pso_trace_debug_on" "%FIXTURE_ROOT%\real\pso_trace" "real_pso_trace" "on"
 )
 
 if not defined FILTER_PROFILE call :stage_real "fl12_typed_set"
@@ -341,6 +359,7 @@ if /I "%P_NAME%"=="fl12_typed_set" echo OverrideTypedUavLoad=1
 if /I "%P_NAME%"=="fl12_typed_set" echo OverrideTypedUavLoadFormats=set
 if /I "%P_NAME%"=="fl12_typed_set" echo OverrideTiledResourcesTier=2
 if /I "%P_NAME%"=="fl12_typed_set" echo OverrideMinPrecision=16bit
+if /I "%P_NAME%"=="pso_trace" echo PsoTrace=1
 if /I "%P_NAME%"=="fl12_typed_32" echo OverrideFeatureLevel=12_0
 if /I "%P_NAME%"=="fl12_typed_32" echo OverrideTypedUavLoad=1
 if /I "%P_NAME%"=="fl12_typed_32" echo OverrideTypedUavLoadFormats=R32_FLOAT,R32_UINT,R32_SINT,R32G32_FLOAT,R32G32_UINT,R32G32_SINT,R32G32B32A32_FLOAT,R32G32B32A32_UINT,R32G32B32A32_SINT

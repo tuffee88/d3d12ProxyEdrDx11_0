@@ -30,7 +30,10 @@ namespace
 {
     const UINT kFormatSupport2TypedLoad = 0x40;
     const UINT kFormatSupport2TypedStore = 0x80;
+    const size_t kCreateGraphicsPipelineStateSlot = 10;
+    const size_t kCreateComputePipelineStateSlot = 11;
     const size_t kCheckFeatureSupportSlot = 13;
+    const size_t kGetDeviceRemovedReasonSlot = 37;
 
     struct TestContext
     {
@@ -185,7 +188,7 @@ namespace
             reinterpret_cast<void**>(device.GetAddressOf()));
     }
 
-    bool IsSlotInProxyModule(const TestContext& ctx, ID3D12Device* device)
+    bool IsSlotInProxySlot(const TestContext& ctx, ID3D12Device* device, size_t slot)
     {
         void** vtable = *reinterpret_cast<void***>(device);
         if (vtable == nullptr)
@@ -195,12 +198,17 @@ namespace
         HMODULE module = nullptr;
         if (!GetModuleHandleExW(
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                reinterpret_cast<LPCWSTR>(vtable[kCheckFeatureSupportSlot]),
+                reinterpret_cast<LPCWSTR>(vtable[slot]),
                 &module))
         {
             return false;
         }
         return module == ctx.proxyModule;
+    }
+
+    bool IsSlotInProxyModule(const TestContext& ctx, ID3D12Device* device)
+    {
+        return IsSlotInProxySlot(ctx, device, kCheckFeatureSupportSlot);
     }
 
     LONG RefCount(IUnknown* object)
@@ -306,8 +314,15 @@ namespace
             return 2;
         }
         Check(ctx, !IsSlotInProxyModule(ctx, device.Get()), L"CheckFeatureSupport vtable slot is not hooked");
+        Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kCreateGraphicsPipelineStateSlot),
+            L"CreateGraphicsPipelineState vtable slot is not hooked");
+        Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kCreateComputePipelineStateSlot),
+            L"CreateComputePipelineState vtable slot is not hooked");
+        Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kGetDeviceRemovedReasonSlot),
+            L"GetDeviceRemovedReason vtable slot is not hooked");
         Check(ctx, !LogContains(ctx, "Caps overlay: CheckFeatureSupport hook installed"),
             L"proxy log has no hook-installed line");
+        Check(ctx, !LogContains(ctx, "Pso trace:"), L"proxy log has no PSO trace hook-installed line");
 
         HRESULT hr = S_OK;
         const D3D12_FEATURE_DATA_D3D12_OPTIONS options = QueryOptions(device.Get(), &hr);
@@ -525,6 +540,8 @@ namespace
         Check(ctx, LogContains(ctx, "Invalid OverrideTiledResourcesTier"), L"warn invalid tiled tier");
         Check(ctx, LogContains(ctx, "Invalid OverrideMinPrecision"), L"warn invalid min precision");
         Check(ctx, LogContains(ctx, "Invalid CapsTrace"), L"warn invalid CapsTrace");
+        Check(ctx, LogContains(ctx, "Invalid PsoTrace"), L"warn invalid PsoTrace");
+        Check(ctx, LogContains(ctx, "PsoTrace=0"), L"invalid PsoTrace falls back to off");
         Check(ctx, LogContains(ctx, "OverrideTypedUavLoadFormats is set but OverrideTypedUavLoad is not 1"),
             L"warn inconsistent formats-without-master");
 
@@ -541,6 +558,124 @@ namespace
         Check(ctx, hr == S_OK && (fs.Support2 & kFormatSupport2TypedLoad) != 0,
             L"valid format list entry still applied despite warning");
         Check(ctx, !LogContains(ctx, "[caps_trace]"), L"invalid CapsTrace value leaves tracing disabled");
+        Check(ctx, !LogContains(ctx, "[pso_trace]"), L"invalid PsoTrace value leaves tracing disabled");
+        return 0;
+    }
+
+    std::vector<BYTE> BuildFakeDxbcBlob()
+    {
+        /*Minimal valid DXBC container: two chunks (DXIL, SFI0). The SFI0
+         *payload carries 0x800 (typed UAV additional formats) at payload+0,
+         *matching tests/dxbc_strip.h ReadSfi0Info.*/
+        std::vector<BYTE> blob(72, 0);
+        memcpy(&blob[0], "DXBC", 4);
+        const UINT32 total = static_cast<UINT32>(blob.size());
+        const UINT32 count = 2;
+        const UINT32 offDxil = 40;
+        const UINT32 offSfi0 = 56;
+        const UINT32 chunkSize = 8;
+        const UINT32 sfi0Flags = 0x800u;
+        memcpy(&blob[24], &total, 4);
+        memcpy(&blob[28], &count, 4);
+        memcpy(&blob[32], &offDxil, 4);
+        memcpy(&blob[36], &offSfi0, 4);
+        memcpy(&blob[offDxil], "DXIL", 4);
+        memcpy(&blob[offDxil + 4], &chunkSize, 4);
+        memcpy(&blob[offSfi0], "SFI0", 4);
+        memcpy(&blob[offSfi0 + 4], &chunkSize, 4);
+        memcpy(&blob[offSfi0 + 8], &sfi0Flags, 4);
+        return blob;
+    }
+
+    int TestPsoTrace(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"fake device created");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateGraphicsPipelineStateSlot),
+            L"CreateGraphicsPipelineState vtable slot hooked");
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateComputePipelineStateSlot),
+            L"CreateComputePipelineState vtable slot hooked");
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kGetDeviceRemovedReasonSlot),
+            L"GetDeviceRemovedReason vtable slot hooked");
+        Check(ctx, !IsSlotInProxyModule(ctx, device.Get()),
+            L"CheckFeatureSupport vtable slot not hooked by PsoTrace only");
+        Check(ctx, LogContains(ctx, "PsoTrace=1"), L"config summary logs PsoTrace=1");
+        Check(ctx, LogContains(ctx, "Pso trace: hooks installed (CreateGraphicsPipelineState, CreateComputePipelineState, GetDeviceRemovedReason)"),
+            L"pso trace logs hook installation");
+
+        const std::vector<BYTE> blob = BuildFakeDxbcBlob();
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+        desc.VS.pShaderBytecode = blob.data();
+        desc.VS.BytecodeLength = blob.size();
+        desc.PS = desc.VS;
+        desc.NodeMask = 0x3;
+        desc.SampleDesc.Count = 1;
+        desc.SampleDesc.Quality = 0;
+        desc.SampleMask = 0xFFFFFFFF;
+        desc.BlendState.AlphaToCoverageEnable = TRUE;
+        desc.BlendState.IndependentBlendEnable = TRUE;
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+        desc.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        desc.RasterizerState.ForcedSampleCount = 8;
+        desc.DepthStencilState.DepthEnable = TRUE;
+        desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        desc.DepthStencilState.StencilEnable = TRUE;
+        desc.NumRenderTargets = 1;
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+
+        ComPtr<ID3D12PipelineState> pso;
+        HRESULT hr = device->CreateGraphicsPipelineState(&desc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(pso.GetAddressOf()));
+        CheckHr(ctx, hr, E_NOTIMPL, L"graphics PSO call forwarded to fake original");
+        Check(ctx, pso == nullptr, L"failed graphics PSO leaves output null");
+        Check(ctx, LogContains(ctx, "[pso_trace] api=CreateGraphicsPipelineState"), L"graphics PSO line logged");
+        Check(ctx, LogContains(ctx, "hr_name=E_NOTIMPL"), L"graphics PSO HRESULT logged");
+        Check(ctx, LogContains(ctx, "node_mask=3"), L"graphics PSO node mask logged");
+        Check(ctx, LogContains(ctx, "alpha_to_coverage=1 independent_blend=1"), L"graphics blend state logged");
+        Check(ctx, LogContains(ctx, "conservative=0"), L"graphics conservative raster mode logged");
+        Check(ctx, LogContains(ctx, "forced_sample_count=8"), L"graphics forced sample count logged");
+        Check(ctx, LogContains(ctx, "depth_enable=1"), L"graphics depth state logged");
+        Check(ctx, LogContains(ctx, "num_rtv=1 rtv0=28(R8G8B8A8_UNORM) dsv=45(unknown)"),
+            L"graphics RTV/DSV formats logged");
+        Check(ctx, LogContains(ctx, "stages=VS|PS"), L"graphics shader stage summary logged");
+        Check(ctx, LogContains(ctx, "stage=VS bytes=72 hash=0x"), L"graphics VS blob info logged");
+        Check(ctx, LogContains(ctx, "container=DXBC+DXIL dxil=1 sfi0=1 sfi0_flags=0x00000800 typed_uav_additional_sfi0=1 chunks=DXIL,SFI0"),
+            L"graphics shader chunks/SFI0 logged");
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+        computeDesc.CS.pShaderBytecode = blob.data();
+        computeDesc.CS.BytecodeLength = blob.size();
+        computeDesc.NodeMask = 0x2;
+        ComPtr<ID3D12PipelineState> computePso;
+        hr = device->CreateComputePipelineState(&computeDesc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(computePso.GetAddressOf()));
+        CheckHr(ctx, hr, E_NOTIMPL, L"compute PSO call forwarded to fake original");
+        Check(ctx, LogContains(ctx, "[pso_trace] api=CreateComputePipelineState"), L"compute PSO line logged");
+        Check(ctx, LogContains(ctx, "api=CreateComputePipelineState call=2"), L"compute PSO call sequence logged");
+        Check(ctx, LogContains(ctx, "node_mask=2"), L"compute PSO node mask logged");
+        Check(ctx, LogContains(ctx, "stages=CS"), L"compute shader stage summary logged");
+        Check(ctx, LogContains(ctx, "api=CreateComputePipelineState"), L"compute shader stage api logged");
+
+        hr = device->CreateGraphicsPipelineState(nullptr, __uuidof(ID3D12PipelineState), nullptr);
+        Check(ctx, FAILED(hr), L"null graphics desc forwarded and fails");
+        Check(ctx, LogContains(ctx, "desc=null"), L"null graphics desc logged safely");
+
+        hr = device->GetDeviceRemovedReason();
+        CheckHr(ctx, hr, E_NOTIMPL, L"GetDeviceRemovedReason forwarded to fake original");
+        Check(ctx, LogContains(ctx, "[pso_trace] api=GetDeviceRemovedReason"), L"device removed reason line logged");
+        Check(ctx, LogContains(ctx, "api=GetDeviceRemovedReason call=1 hr=0x80004001 hr_name=E_NOTIMPL"),
+            L"device removed reason HRESULT logged");
+
+        const LONG refCountAfter = RefCount(device.Get());
+        Check(ctx, refCountAfter > 0, L"device refcount remains valid with PSO hooks installed");
         return 0;
     }
 
@@ -555,8 +690,15 @@ namespace
             return 2;
         }
         Check(ctx, !IsSlotInProxyModule(ctx, device.Get()), L"unconfigured proxy leaves vtable slot unhooked");
+        Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kCreateGraphicsPipelineStateSlot),
+            L"unconfigured proxy leaves CreateGraphicsPipelineState unhooked");
+        Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kCreateComputePipelineStateSlot),
+            L"unconfigured proxy leaves CreateComputePipelineState unhooked");
+        Check(ctx, !IsSlotInProxySlot(ctx, device.Get(), kGetDeviceRemovedReasonSlot),
+            L"unconfigured proxy leaves GetDeviceRemovedReason unhooked");
         Check(ctx, !LogContains(ctx, "Caps overlay: CheckFeatureSupport hook installed"),
             L"unconfigured proxy logs no hook installation");
+        Check(ctx, !LogContains(ctx, "Pso trace:"), L"unconfigured proxy logs no PSO trace hooks");
         HRESULT hr = S_OK;
         const D3D12_FEATURE_DATA_D3D12_OPTIONS o = QueryOptions(device.Get(), &hr);
         CheckHr(ctx, hr, S_OK, L"OPTIONS query succeeds through proxy");
@@ -812,6 +954,58 @@ namespace
         return 0;
     }
 
+    int TestRealPsoTrace(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"real device created via proxy");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateGraphicsPipelineStateSlot),
+            L"CreateGraphicsPipelineState vtable slot hooked");
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kCreateComputePipelineStateSlot),
+            L"CreateComputePipelineState vtable slot hooked");
+        Check(ctx, IsSlotInProxySlot(ctx, device.Get(), kGetDeviceRemovedReasonSlot),
+            L"GetDeviceRemovedReason vtable slot hooked");
+        Check(ctx, !IsSlotInProxyModule(ctx, device.Get()),
+            L"CheckFeatureSupport vtable slot not hooked by PsoTrace only");
+        Check(ctx, LogContains(ctx, "PsoTrace=1"), L"config summary logs PsoTrace=1");
+        Check(ctx, LogContains(ctx, "Pso trace: hooks installed (CreateGraphicsPipelineState, CreateComputePipelineState, GetDeviceRemovedReason)"),
+            L"pso trace logs hook installation");
+
+        HRESULT hr = device->GetDeviceRemovedReason();
+        CheckHr(ctx, hr, S_OK, L"GetDeviceRemovedReason returns S_OK on healthy real device");
+        Check(ctx, LogContains(ctx, "[pso_trace] api=GetDeviceRemovedReason"), L"real device removed reason line logged");
+        Check(ctx, LogContains(ctx, "api=GetDeviceRemovedReason call=1 hr=0x00000000 hr_name=S_OK"),
+            L"real device removed reason HRESULT logged");
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+        ComPtr<ID3D12PipelineState> pso;
+        hr = device->CreateGraphicsPipelineState(&desc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(pso.GetAddressOf()));
+        Check(ctx, FAILED(hr), L"invalid graphics PSO desc fails via proxy");
+        Check(ctx, LogContains(ctx, "[pso_trace] api=CreateGraphicsPipelineState"),
+            L"real graphics PSO failure logged");
+        Check(ctx, LogContains(ctx, "stages=none"), L"real graphics PSO empty stages logged");
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+        ComPtr<ID3D12PipelineState> computePso;
+        hr = device->CreateComputePipelineState(&computeDesc, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(computePso.GetAddressOf()));
+        Check(ctx, FAILED(hr), L"invalid compute PSO desc fails via proxy");
+        Check(ctx, LogContains(ctx, "[pso_trace] api=CreateComputePipelineState"),
+            L"real compute PSO failure logged");
+
+        const LONG initialCount = RefCount(device.Get());
+        ComPtr<ID3D12Device> qi;
+        hr = device->QueryInterface(__uuidof(ID3D12Device), reinterpret_cast<void**>(qi.GetAddressOf()));
+        Check(ctx, SUCCEEDED(hr) && qi.Get() == device.Get(), L"QI identity preserved with PSO hooks");
+        qi.Reset();
+        Check(ctx, RefCount(device.Get()) == initialCount, L"QI/release refcount balanced with PSO hooks");
+        return 0;
+    }
+
     int TestRealOverrides(TestContext& ctx, const Api& api)
     {
         ComPtr<ID3D12Device> device;
@@ -907,9 +1101,11 @@ int wmain(int argc, wchar_t** argv)
     else if (ctx.testName == L"formats_list") result = TestFormatsList(ctx, api);
     else if (ctx.testName == L"feature_level") result = TestFeatureLevel(ctx, api);
     else if (ctx.testName == L"config_warnings") result = TestConfigWarnings(ctx, api);
+    else if (ctx.testName == L"pso_trace") result = TestPsoTrace(ctx, api);
     else if (ctx.testName == L"real_transparent") result = TestRealTransparent(ctx, api);
     else if (ctx.testName == L"real_com" || ctx.testName == L"real_getdevice") result = TestRealCom(ctx, api);
     else if (ctx.testName == L"real_command_list") result = TestRealCommandList(ctx, api);
+    else if (ctx.testName == L"real_pso_trace") result = TestRealPsoTrace(ctx, api);
     else if (ctx.testName == L"real_overrides") result = TestRealOverrides(ctx, api);
     else
     {

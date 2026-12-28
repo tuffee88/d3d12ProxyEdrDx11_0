@@ -6571,6 +6571,328 @@ namespace
         return FinishCase(log);
     }
 
+    // Mitigation-equivalent control for the never-mapped/NULL BC TDR: keep
+    // the packed tail mapped to real content, but map all high-res standard
+    // mip tiles to shared zero-filled dummy heap tile(s) instead of leaving
+    // them never-mapped or NULL. No hardware NULL range is used, mirroring
+    // what a proxy mapping substitution would do.
+    int CaseTiledT2BcDummyMappedMip(const D3D12Api& api, const Options& opts, ResultLog& log, size_t adapterIndex)
+    {
+        (void)adapterIndex;
+        std::vector<AdapterEntry> entries;
+        size_t selected = 0;
+        std::string err;
+        if (!SelectAdapter(api, opts, entries, selected, err))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        DeviceContext ctx;
+        Caps caps;
+        if (!OpenDeviceAndCaps(api, opts, entries[selected], selected, ctx, log, caps, err))
+        {
+            return FinishCase(log);
+        }
+        const unsigned tier = static_cast<unsigned>(caps.options.TiledResourcesTier);
+        const bool tier2 = tier >= static_cast<unsigned>(D3D12_TILED_RESOURCES_TIER_2);
+        log.kv("tiled_resources_tier", static_cast<unsigned long long>(tier));
+        log.kvBool("expect_tier2_semantics", tier2);
+        log.kv("null_substitution_policy", "shared_zero_filled_dummy_tile");
+        if (tier < static_cast<unsigned>(D3D12_TILED_RESOURCES_TIER_1))
+        {
+            log.set("SKIPPED_TILED_NOT_SUPPORTED", "SKIP",
+                FormatString("TiledResourcesTier=%u", tier));
+            return FinishCase(log);
+        }
+        ID3D12Device* dev = ctx.device.Get();
+        Gpu gpu;
+        HRESULT hr = CreateGpu(dev, gpu, err);
+        if (FAILED(hr))
+        {
+            log.harness(err);
+            return FinishCase(log);
+        }
+        auto failPass = [&](const TiledPassResult& r, const char* label) -> int
+        {
+            DestroyGpu(gpu);
+            return FinishTiledPassFailure(log, r, label);
+        };
+
+        ComPtr<ID3D12RootSignature> rs;
+        std::string serErr;
+        MarkStep(log, "root_signature");
+        hr = CreateTiledComputeSampleRootSignature(api, dev, D3D12_FILTER_MIN_MAG_MIP_POINT,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0.0f, 0.0f, 4, rs, serErr);
+        log.kvHr("hr_root_signature", hr);
+        if (!serErr.empty()) log.kv("root_signature_error", serErr);
+        DrainDebugMessages(log, ctx, "root_signature");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_SIG";
+            log.set(cls, tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls),
+                "tiled sample root signature failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        ComPtr<ID3D12PipelineState> samplePso;
+        MarkStep(log, "sample_pso");
+        hr = CreateComputePso(dev, rs.Get(), g_sh_tiled_sample_plain,
+            sizeof(g_sh_tiled_sample_plain), samplePso);
+        log.kvHr("hr_sample_pso", hr);
+        DrainDebugMessages(log, ctx, "sample_pso");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO";
+            log.set(cls, tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls),
+                "tiled sample compute PSO failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        ComPtr<ID3D12PipelineState> loadPso;
+        MarkStep(log, "load_pso");
+        hr = CreateComputePso(dev, rs.Get(), g_sh_tiled_load_mip,
+            sizeof(g_sh_tiled_load_mip), loadPso);
+        log.kvHr("hr_load_pso", hr);
+        DrainDebugMessages(log, ctx, "load_pso");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = IsDeviceRemovedHr(hr) ? "DEVICE_REMOVED" : "REJECT_PSO";
+            log.set(cls, tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls),
+                "tiled mip-load compute PSO failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+
+        // Scratch reserved resource used to zero the shared dummy tiles.
+        const UINT dummyTiles = 4;
+        TiledTextureDesc zd;
+        zd.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        zd.width = 256;
+        zd.height = 256;
+        zd.arraySize = 1;
+        zd.mipLevels = 1;
+        MarkStep(log, "zero_scratch_create_reserved");
+        ComPtr<ID3D12Resource> zeroTex;
+        hr = CreateTiledReservedTexture(dev, zd, zeroTex);
+        log.kvHr("hr_zero_scratch_create_reserved", hr);
+        DrainDebugMessages(log, ctx, "zero_scratch_create_reserved");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            log.set(cls, tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls),
+                "CreateReservedResource(zero scratch) failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        TiledTilingInfo zeroTiling;
+        QueryTiledTiling(dev, zeroTex.Get(), log, "zero_scratch_tiling", zeroTiling);
+        if (zeroTiling.numTiles != dummyTiles)
+        {
+            DestroyGpu(gpu);
+            log.harness(FormatString("zero scratch expected %u tiles, got %u",
+                dummyTiles, zeroTiling.numTiles));
+            return FinishCase(log);
+        }
+        std::vector<std::vector<BYTE>> zeroData(1);
+        zeroData[0] = BuildTiledSolidBytes(zd.format, 256, 256, 0.0f, 0.0f, 0.0f, 0.0f);
+        const UINT zeroTileW = (!zeroTiling.subresource.empty() &&
+            zeroTiling.subresource[0].WidthInTiles != 0) ?
+            zeroTiling.subresource[0].WidthInTiles : 2u;
+        auto makeZeroScratchMap = [&](UINT dummyBase) -> std::vector<TiledRangeMap>
+        {
+            std::vector<TiledRangeMap> maps;
+            for (UINT i = 0; i < dummyTiles; ++i)
+            {
+                TiledRangeMap m;
+                m.x = i % zeroTileW;
+                m.y = i / zeroTileW;
+                m.regionTiles = 1;
+                m.flag = D3D12_TILE_RANGE_FLAG_NONE;
+                m.heapOffset = dummyBase + i;
+                maps.push_back(m);
+            }
+            return maps;
+        };
+
+        TiledTextureDesc td;
+        td.format = DXGI_FORMAT_BC4_UNORM;
+        td.width = 1024;
+        td.height = 1024;
+        td.arraySize = 1;
+        td.mipLevels = 9;
+        log.kv("probe_format", "BC4_UNORM");
+        log.kv("probe_width", "1024");
+        log.kv("probe_height", "1024");
+        log.kv("probe_mips", "9");
+        MarkStep(log, "create_reserved");
+        ComPtr<ID3D12Resource> tex;
+        hr = CreateTiledReservedTexture(dev, td, tex);
+        log.kvHr("hr_create_reserved", hr);
+        DrainDebugMessages(log, ctx, "create_reserved");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            log.set(cls, tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls),
+                "tiled_t2_bc_dummy_mapped_mip CreateReservedResource failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        TiledTilingInfo tiling;
+        QueryTiledTiling(dev, tex.Get(), log, "tiling", tiling);
+        TiledBcTailInfo tail;
+        std::string tailWhy;
+        if (tiling.numTiles == 0 || !ComputeTiledBcTailInfo(tiling, tail, tailWhy))
+        {
+            DestroyGpu(gpu);
+            log.harness("tiled_t2_bc_dummy_mapped_mip tiling unusable: " +
+                (tiling.numTiles == 0 ? std::string("0 tiles") : tailWhy));
+            return FinishCase(log);
+        }
+        log.kv("tail_mode", tail.packed ? "packed" : "coarsest_mip");
+        log.kv("tail_subresource", static_cast<unsigned long long>(tail.subresource));
+        log.kv("tail_start_tile", static_cast<unsigned long long>(tail.startTile));
+        log.kv("tail_tile_count", static_cast<unsigned long long>(tail.tileCount));
+        log.kv("tail_upload_first_subresource", static_cast<unsigned long long>(tail.uploadFirst));
+        log.kv("tail_upload_last_subresource", static_cast<unsigned long long>(tail.uploadLast));
+
+        const UINT poolTiles = dummyTiles + tail.tileCount;
+        MarkStep(log, "create_pool");
+        ComPtr<ID3D12Heap> pool;
+        hr = CreateTiledTilePool(dev, poolTiles, pool);
+        log.kvHr("hr_create_heap", hr);
+        DrainDebugMessages(log, ctx, "create_pool");
+        if (FAILED(hr))
+        {
+            DestroyGpu(gpu);
+            const std::string cls = ClassifyApiFailure(hr);
+            log.set(cls, tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls),
+                "tiled_t2_bc_dummy_mapped_mip CreateHeap failed: " + HexHr(hr));
+            return FinishCase(log);
+        }
+        log.kv("pool_tiles", static_cast<unsigned long long>(poolTiles));
+        log.kv("dummy_tiles", static_cast<unsigned long long>(dummyTiles));
+        log.kv("tail_data_heap_offset", static_cast<unsigned long long>(dummyTiles));
+        log.kv("hardware_null_ranges", static_cast<unsigned long long>(0));
+
+        // Zero the dummy tile region through the scratch resource.
+        MarkStep(log, "zero_dummy");
+        UpdateTiledRanges(gpu.queue.Get(), zeroTex.Get(), pool.Get(), makeZeroScratchMap(0));
+        TiledPassResult pass = InitTiledReservedTexture(opts, ctx, gpu, log, zeroTex.Get(),
+            zeroData, "dummy_zero_init");
+        if (TiledPassFailed(pass)) return failPass(pass, "dummy_zero_init");
+
+        // Map all non-tail (standard/high-res) tiles to shared dummy tile 0,
+        // and the real packed tail to dedicated data tiles after the dummy.
+        std::vector<TiledRangeMap> maps;
+        const UINT standardExpected = tiling.numTiles > tail.tileCount ?
+            tiling.numTiles - tail.tileCount : 0;
+        UINT standardMapped = 0;
+        const size_t subCount = tiling.subresource.size();
+        for (size_t i = 0; i < subCount; ++i)
+        {
+            if (tail.packed)
+            {
+                if (i >= tail.subresource)
+                {
+                    continue;
+                }
+            }
+            else if (i == tail.subresource)
+            {
+                continue;
+            }
+            const D3D12_SUBRESOURCE_TILING& st = tiling.subresource[i];
+            const UINT width = st.WidthInTiles;
+            const UINT height = st.HeightInTiles;
+            const UINT depth = st.DepthInTiles == 0 ? 1u : st.DepthInTiles;
+            if (width == 0 || height == 0 || depth == 0)
+            {
+                continue;
+            }
+            const UINT64 count64 = static_cast<UINT64>(width) * height * depth;
+            if (count64 == 0 || count64 > tiling.numTiles ||
+                st.StartTileIndexInOverallResource == UINT32_MAX ||
+                static_cast<UINT64>(st.StartTileIndexInOverallResource) + count64 > tiling.numTiles)
+            {
+                DestroyGpu(gpu);
+                log.harness(FormatString("subresource %u tiling unusable", static_cast<unsigned>(i)));
+                return FinishCase(log);
+            }
+            const UINT count = static_cast<UINT>(count64);
+            for (UINT idx = 0; idx < count; ++idx)
+            {
+                TiledRangeMap m;
+                m.x = idx % width;
+                m.y = (idx / width) % height;
+                m.z = idx / (width * height);
+                m.subresource = static_cast<UINT>(i);
+                m.regionTiles = 1;
+                m.flag = D3D12_TILE_RANGE_FLAG_NONE;
+                m.heapOffset = 0; // shared zero-filled dummy tile
+                maps.push_back(m);
+                ++standardMapped;
+            }
+        }
+        if (standardMapped != standardExpected)
+        {
+            DestroyGpu(gpu);
+            log.harness(FormatString("standard dummy mapping covers %u of %u non-tail tiles",
+                standardMapped, standardExpected));
+            return FinishCase(log);
+        }
+        {
+            TiledRangeMap tm;
+            tm.subresource = tail.subresource;
+            tm.regionTiles = tail.tileCount;
+            tm.flag = D3D12_TILE_RANGE_FLAG_NONE;
+            tm.heapOffset = dummyTiles;
+            maps.push_back(tm);
+        }
+        MarkStep(log, "map_dummy_and_tail");
+        UpdateTiledRanges(gpu.queue.Get(), tex.Get(), pool.Get(), maps);
+        log.kv("standard_tiles_mapped_to_dummy", static_cast<unsigned long long>(standardMapped));
+        log.kv("mapped_tiles", static_cast<unsigned long long>(standardMapped + tail.tileCount));
+        log.kv("total_tiles", static_cast<unsigned long long>(tiling.numTiles));
+
+        std::vector<std::vector<BYTE>> data = BuildBc4MipData(tail, 9, 1.0f, 0.5f, 0.25f);
+        pass = InitTiledReservedTexture(opts, ctx, gpu, log, tex.Get(), data, "tail_init");
+        if (TiledPassFailed(pass)) return failPass(pass, "tail_init");
+        pass = RunTiledLoadPass(opts, ctx, gpu, log, rs.Get(), loadPso.Get(),
+            tex.Get(), td.format, 1, 1, tail.subresource, "tail_mapped_load");
+        if (TiledPassFailed(pass)) return failPass(pass, "tail_mapped_load");
+        const bool tailMappedOk = TiledBlockColorNear(DXGI_FORMAT_BC4_UNORM, pass.color,
+            0.25f, 0.0f, 0.0f, 1.0f, 0.02f);
+        log.kv("tail_mapped_load_color", TiledColorString(pass.color));
+        log.kvBool("tail_mapped_load_ok", tailMappedOk);
+
+        // High-res mip 0 tiles are mapped to the zero dummy tile; both the
+        // sample and load paths must return zero RGB / alpha 1 without TDR.
+        pass = RunTiledSamplePass(opts, ctx, gpu, log, rs.Get(), samplePso.Get(), false, 1,
+            tex.Get(), td.format, 0.5f, 0.5f, 0.0f, 0.0f, false, "highres_mip0_sample");
+        if (TiledPassFailed(pass)) return failPass(pass, "highres_mip0_sample");
+        const bool sampleZero = TiledColorZeroAlphaOne(pass.color, 0.001f);
+        log.kv("highres_mip0_sample_color", TiledColorString(pass.color));
+        log.kvBool("highres_mip0_sample_zero_ok", sampleZero);
+
+        pass = RunTiledLoadPass(opts, ctx, gpu, log, rs.Get(), loadPso.Get(),
+            tex.Get(), td.format, 10, 10, 0, "highres_mip0_load");
+        if (TiledPassFailed(pass)) return failPass(pass, "highres_mip0_load");
+        const bool loadZero = TiledColorZeroAlphaOne(pass.color, 0.001f);
+        log.kv("highres_mip0_load_color", TiledColorString(pass.color));
+        log.kvBool("highres_mip0_load_zero_ok", loadZero);
+
+        DestroyGpu(gpu);
+        const bool ok = tailMappedOk && sampleZero && loadZero;
+        const std::string cls = ok ? "OK_CORRECT" : "OK_INCORRECT";
+        const std::string verdict = tier2 ? VerdictFromExpectation(true, cls) : VerdictFromExperiment(cls);
+        log.set(cls, verdict, FormatString(
+            "dummy_mapped=1 tail_mapped_ok=%d sample_zero_ok=%d load_zero_ok=%d "
+            "tail_mode=%s standard_dummy_tiles=%u",
+            tailMappedOk ? 1 : 0, sampleZero ? 1 : 0, loadZero ? 1 : 0,
+            tail.packed ? "packed" : "coarsest_mip", standardMapped));
+        return FinishCase(log);
+    }
+
     int CaseTiledT2BcNeverMappedMip(const D3D12Api& api, const Options& opts, ResultLog& log, size_t adapterIndex)
     {
         (void)adapterIndex;
@@ -9889,6 +10211,7 @@ namespace
             "  --case tiled_t2_bc_packed_tail     BC4 packed-tail-only mapping control\n"
             "  --case tiled_t2_bc_nevermapped_mip BC4 mapped tail + never-mapped high-res mip read\n"
             "  --case tiled_t2_bc_null_mip        BC4 mapped tail + explicit-NULL high-res mip read\n"
+            "  --case tiled_t2_bc_dummy_mapped_mip BC4 mapped tail + dummy-mapped high-res mip read\n"
             "  --case tiled_t2_dummy_poc  probe-only NULL-range dummy-tile POC\n"
             "  --observe | --verify\n"
             "  --retry-crashed\n"
@@ -10102,6 +10425,7 @@ namespace
         if (EqualsNoCase(c, L"tiled_t2_bc_packed_tail")) return CaseTiledT2BcPackedTail(api, opts, log, 0);
         if (EqualsNoCase(c, L"tiled_t2_bc_nevermapped_mip")) return CaseTiledT2BcNeverMappedMip(api, opts, log, 0);
         if (EqualsNoCase(c, L"tiled_t2_bc_null_mip")) return CaseTiledT2BcNullMip(api, opts, log, 0);
+        if (EqualsNoCase(c, L"tiled_t2_bc_dummy_mapped_mip")) return CaseTiledT2BcDummyMappedMip(api, opts, log, 0);
         if (EqualsNoCase(c, L"tiled_t2_dummy_poc")) return CaseTiledT2DummyPoc(api, opts, log, 0);
         if (EqualsNoCase(c, L"fl12_uav_forced_samples")) return CaseFl12UavForcedSamples(api, opts, log, 0);
         if (EqualsNoCase(c, L"fl12_tir")) return CaseFl12TargetIndependentRaster(api, opts, log, 0);

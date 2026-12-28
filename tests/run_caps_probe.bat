@@ -281,6 +281,7 @@ if /I "%FILTER_CASE%"=="tiled_t2_bc_mapall" set "TILED_FUNCTIONAL=1"
 if /I "%FILTER_CASE%"=="tiled_t2_bc_packed_tail" set "TILED_FUNCTIONAL=1"
 if /I "%FILTER_CASE%"=="tiled_t2_bc_nevermapped_mip" set "TILED_FUNCTIONAL=1"
 if /I "%FILTER_CASE%"=="tiled_t2_bc_null_mip" set "TILED_FUNCTIONAL=1"
+if /I "%FILTER_CASE%"=="tiled_t2_bc_dummy_mapped_mip" set "TILED_FUNCTIONAL=1"
 if /I "%FILTER_CASE%"=="tiled_t2_dummy_poc" set "TILED_DUMMY_POC=1"
 if /I "%FILTER_CASE%"=="fl12_uav_forced_samples" set "FL12_RASTER=1"
 if /I "%FILTER_CASE%"=="fl12_tir" set "FL12_RASTER=1"
@@ -450,6 +451,7 @@ call :both "tiled_t2_bc_mapall" ""
 call :both "tiled_t2_bc_packed_tail" ""
 call :both "tiled_t2_bc_nevermapped_mip" ""
 call :both "tiled_t2_bc_null_mip" ""
+call :both "tiled_t2_bc_dummy_mapped_mip" ""
 goto :summary
 
 rem -- Probe-only NULL-range dummy-tile substitution POC (--tiled-dummy-poc) --

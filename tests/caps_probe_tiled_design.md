@@ -2,8 +2,9 @@
 
 Opt-in, self-contained functional probes for the remaining FL 12_0 mandatory gap:
 Tiled Resources Tier 2 semantics on hardware that reports only Tier 1. They add
-ten new cases: the six original Tier 1/2 cases plus four Step 2 BC/unmapped-mip
-cases. They change nothing in the proxy, the report-only `tiled_tier_check`
+eleven new cases: the six original Tier 1/2 cases, four Step 2 BC/unmapped-mip
+cases, and one dummy-mapped mitigation-equivalent BC case. They change nothing
+in the proxy, the report-only `tiled_tier_check`
 case, or any existing E1/E2/SFI0/hoist case. The default `run_caps_probe.bat`
 schedule is unchanged.
 
@@ -93,6 +94,13 @@ actually run:
     resource and tail setup, but first maps every tile with NULL ranges and then
     maps the packed tail with NONE. Samples/loads high-resolution mip 0 to
     compare explicit-NULL behavior with the never-mapped case.
+11. **Dummy-mapped high-resolution BC mip** (`tiled_t2_bc_dummy_mapped_mip`):
+    same BC4 resource and packed-tail setup, but maps every non-tail tile to a
+    shared zero-filled dummy heap tile (zeroed through a scratch reserved
+    resource) and maps the packed tail to dedicated data tile(s); no hardware
+    NULL range is used. Mirrors a proxy mapping-substitution mitigation: samples
+    and loads high-resolution mip 0 expecting zero RGB with alpha 1 without TDR,
+    and verifies the packed-tail load still returns its real content.
 
 ## Out of scope / not individually probed
 
@@ -108,8 +116,8 @@ conformance suite. In particular:
 - Array NULL slices are not tested in `tiled_t2_formats_arrays` (mapped slices
   only); NULL semantics are covered on 2D textures by `tiled_t2_null`.
 - Only 3 representative uncompressed formats, 7 BC formats in map-all, one BC4
-  mip chain for packed-tail/unmapped/NULL, 1 array layout, and 2D textures are
-  exercised. Sparse volume textures, Tier 3 features, buffer tiled resources,
+  mip chain for packed-tail/unmapped/NULL/dummy-mapped, 1 array layout, and 2D
+  textures are exercised. Sparse volume textures, Tier 3 features, buffer tiled resources,
   large tile pools, packed-mip streaming, and performance are not covered.
 - No probe-specific proxy changes: the probes only observe behavior through the
   loaded D3D12 module (system `d3d12.dll` or a fixture-local proxy with E2
@@ -117,11 +125,11 @@ conformance suite. In particular:
 
 ## Tier gating and verdicts
 
-- All ten cases skip with `SKIPPED_TILED_NOT_SUPPORTED` when reported
+- All eleven cases skip with `SKIPPED_TILED_NOT_SUPPORTED` when reported
   `TiledResourcesTier < 1`.
 - Tier 1 hardware (`TiledResourcesTier < 2`): `tiled_t1_baseline` uses
   `VerdictFromExpectation(true, cls)` because the Tier 1 baseline is mandatory
-  at Tier 1. The nine Tier 2/BC cases use `VerdictFromExperiment(cls)`:
+  at Tier 1. The ten Tier 2/BC cases use `VerdictFromExperiment(cls)`:
   clean rejection/incorrect/TDR results are recorded as observations (`PASS`
   verdict) rather than contradictions of the card's Tier 1 report. Device
   removal still maps to the `TDR` verdict.
@@ -141,12 +149,12 @@ conformance suite. In particular:
 ## Implementation files
 
 - `tests/caps_probe.cpp`: tiled helpers (including BC constant-block
-  encode/decode and zero-alpha-one checks), 10 cases, `RunMain` dispatch entries.
+  encode/decode and zero-alpha-one checks), 11 cases, `RunMain` dispatch entries.
 - `tests/shaders/tiled_*.hlsl` and generated `g_sh_tiled_*` blobs in
   `tests/generated/shaders_generated.h`.
 - `tests/shaders/build_shaders.bat`: fxc rules for the tiled blobs.
 - `tests/run_caps_probe.bat`: `--tiled-functional` opt-in matrix; naming any of
-  the ten cases with `--case` auto-enables the matrix.
+  the eleven cases with `--case` auto-enables the matrix.
 
 | Shader source | Blob | Stage | Purpose |
 |---|---|---|---|
@@ -184,7 +192,7 @@ Helpers in `tests/caps_probe.cpp`:
 
 ## Matrix and usage
 
-Matrix: 10 cases x debug off/on = 20 runs per adapter (plus the standard controls
+Matrix: 11 cases x debug off/on = 22 runs per adapter (plus the standard controls
 and baseline cases scheduled by the driver).
 
 ```bat

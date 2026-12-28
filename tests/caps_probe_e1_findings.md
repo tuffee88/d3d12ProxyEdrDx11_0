@@ -114,7 +114,12 @@ packed/alpha formats are skipped for lacking buffer support.
   LOD-clamp/status PSO rejection, min/max silently wrong, array status PSO
   rejection). E2 should not assume anything beyond the reported Tier 1, and an
   `OverrideTiledResourcesTier=2` overlay contradicts the functional behavior.
-  The probe matrix is targeted, not a full tiled-resources conformance suite;
-  the implicit FL 12_0 rows max forced sample count for UAV-only rendering and
-  target-independent rasterization were not individually probed in E1 and
-  remain unprobed here.
+  The probe matrix is targeted, not a full tiled-resources conformance suite.
+  The two implicit FL 12_0 rows that E1 did not individually probe -- max
+  forced sample count for UAV-only rendering and target-independent
+  rasterization -- are now covered by the opt-in `--fl12-raster` cases
+  (`tests/caps_probe_fl12_raster_design.md` /
+  `tests/caps_probe_fl12_raster_findings.md`). On K6000 the stock FL 11_0
+  report matches the FL 11_0 row (UAV-only max 8; TIR not active at 11_0),
+  while the E2 `fl12_typed_set` overlay claiming FL 12_0 is contradicted on
+  both rows (16 rejected; TIR stays single-sample, 16 rejected).

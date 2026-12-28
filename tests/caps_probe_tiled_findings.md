@@ -233,8 +233,10 @@ Tier 2 status/clamp shader ops, and still treats min/max as linear.
   like the 11_1 label test.
 - **Scope caveat:** this does not constitute a complete FL 12_0 audit. The
   implicit FL 12_0 rows not individually probed in E1 -- max forced sample
-  count for UAV-only rendering and target-independent rasterization -- remain
-  unprobed. Min/Max filtering, previously part of the Tier 2 gap, is now
+  count for UAV-only rendering and target-independent rasterization -- are
+  covered separately by the opt-in `--fl12-raster` cases
+  (`tests/caps_probe_fl12_raster_design.md` / `_findings.md`). Min/Max
+  filtering, previously part of the Tier 2 gap, is now
   covered by `tiled_t2_minmax`. These probes are a targeted functional matrix
   (2D tiling, 3 formats, one array case), not a full tiled-resources
   conformance suite.

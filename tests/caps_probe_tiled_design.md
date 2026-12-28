@@ -76,8 +76,9 @@ This is a targeted functional gap probe, not a complete tiled-resources
 conformance suite. In particular:
 
 - FL 12_0 mandatory rows that were implicit and not individually probed in E1
-  remain unprobed here: **max forced sample count for UAV-only rendering** and
-  **target-independent rasterization**.
+  are not covered here: **max forced sample count for UAV-only rendering** and
+  **target-independent rasterization** are covered separately by the opt-in
+  `--fl12-raster` cases (`tests/caps_probe_fl12_raster_design.md`).
 - Min/Max filtering was previously an implicit FL 12_0 row tied to the Tiled
   Resources Tier 2 gap; it is now covered by `tiled_t2_minmax`.
 - Array NULL slices are not tested in `tiled_t2_formats_arrays` (mapped slices

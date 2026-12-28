@@ -57,6 +57,9 @@ results under `build/caps_results/` (see "Crash resilience").
 | `tiled_t2_minmax` | opt-in Tier 2 / FL 12_0: plain PS with linear control + Min/Max static samplers; linear = (96,96,128)/255, min = (0,0,128)/255, max = (192,192,128)/255; accepted-but-wrong -> `OK_INCORRECT` |
 | `tiled_t2_formats_arrays` | opt-in Tier 2: 3 representative formats (R8G8B8A8_UNORM, R16G16B16A16_FLOAT, R32G32B32A32_FLOAT) corner/center samples, 2-slice mapped array content, and array status shader; setup vs status rejections separated |
 | `tiled_*` functional matrix | opt-in (default schedule unchanged) via `--tiled-functional`; see `tests/caps_probe_tiled_design.md` and `tests/caps_probe_tiled_findings.md` |
+| `fl12_uav_forced_samples` | opt-in FL 11_0/12_0: graphics PSO with no RTV/DSV, SampleDesc.Count=1, UAV-only PS writing `SV_Coverage`; ForcedSampleCount 0/1/4/8/16 must report masks `0x1/0x1/0xF/0xFF/0xFFFF` on all 16 pixels; mandatory max is 8 at FL 11_0 and 16 at FL 12_0 (`REJECT_PSO` at 16 on FL 12_0 -> `CONTRADICTS_REPORT`) |
+| `fl12_tir` | opt-in FL 11_1/12_0: single-sampled R32_UINT RTV, no DSV, depth disabled; ForcedSampleCount 0/1/4/8/16 must produce full mask and (for FSC >= 4) a nonzero strict-subset mask for a 45% sub-pixel strip; mandatory at FL 11_1+ (`OK_INCORRECT`/`REJECT_PSO` -> `CONTRADICTS_REPORT`), observational at FL 11_0 |
+| `fl12_*` probe matrix | opt-in (default schedule unchanged) via `--fl12-raster`; naming either case with `--case` auto-enables it; see `tests/caps_probe_fl12_raster_design.md` and `tests/caps_probe_fl12_raster_findings.md` |
 | `sfi0_strip` | opt-in SFI0 container-patch experiment (probe-only); see `tests/caps_probe_sfi0_design.md` and `tests/caps_probe_sfi0_findings.md` |
 | `hoist_patch` | opt-in R32 hoist-patch POC: original vector PSO/view vs scalar-R32 lowered shader + R32 view remap; `after=OK_CORRECT` expected; scalar R32 identity controls; see `tests/caps_probe_hoist_design.md` and `tests/caps_probe_hoist_findings.md` |
 | `hoist_patch_fl12` | opt-in FL 12_0 mandatory sub-32-bit hoist POC (12 `R16*`/`R8*` formats): raw `R32_UINT` view remap + in-shader unpack/decode; `after=OK_CORRECT` expected; see `tests/caps_probe_hoist_fl12_design.md` and `tests/caps_probe_hoist_fl12_findings.md` |
@@ -78,6 +81,8 @@ results under `build/caps_results/` (see "Crash resilience").
 - `tests/caps_probe_hoist_fl12_findings.md` - FL 12_0 mandatory sub-32-bit hoist POC findings.
 - `tests/caps_probe_tiled_design.md` - functional Tiled Resources Tier 1 / Tier 2 probe design (`--tiled-functional`).
 - `tests/caps_probe_tiled_findings.md` - functional Tiled Resources Tier 1 / Tier 2 findings (K6000, Intel control, E2 overlay).
+- `tests/caps_probe_fl12_raster_design.md` - FL 12_0 UAV-only forced sample count and target-independent rasterization probe design (`--fl12-raster`).
+- `tests/caps_probe_fl12_raster_findings.md` - FL 12_0 UAV-only forced sample count and TIR findings (K6000, Intel control, E2 overlay).
 - `tests/triangle_demo_design.md`, `tests/triangle_demo_findings.md` - standalone canonical VS/PS triangle demo (modes original / SFI0 strip+rehash / hoisted scalar R32) that visualizes the three findings; not part of the probe matrix.
 - `tests/triangle_demo.cpp`, `tests/dxbc_strip.h`, `tests/shaders/triangle.hlsl`, `tests/run_triangle_demo.bat` - triangle demo sources and headless evidence driver.
 
@@ -106,6 +111,14 @@ results under `build/caps_results/` (see "Crash resilience").
   shaders are isolated to Tier 2 status sub-tests so PSO rejection is observable
   without masking plain content behavior. The NULL-tile read on K6000 triggers a
   real TDR (recorded as `TDR`); see `tests/caps_probe_tiled_findings.md`.
+- FL 12_0 raster cases exercise the two implicit mandatory rows: a 4x4
+  UAV-only PS writes `SV_Coverage` to a structured buffer (PSO with zero RTVs
+  and no DSV, expected masks `1 << fsc`), and TIR renders a 1x1 R32_UINT RTV
+  with an oversized full-coverage triangle plus a 45% left strip quad to verify
+  single-sample vs forced-sample coverage. Both run ForcedSampleCount
+  0/1/4/8/16 with debug off/on; device removal is recorded as `TDR`, and
+  baseline FSC 0/1 harness failures are `HARNESS_ERROR`. See
+  `tests/caps_probe_fl12_raster_findings.md`.
 
 ## Crash resilience
 
@@ -136,5 +149,6 @@ tests\run_caps_probe.bat build\bin\Release --adapter auto
 tests\run_caps_probe.bat build\bin\Release --adapter Intel --verify
 tests\run_caps_probe.bat build\bin\Release --all-formats
 tests\run_caps_probe.bat build\bin\Release --tiled-functional
+tests\run_caps_probe.bat build\bin\Release --fl12-raster
 tests\run_caps_probe.bat build\bin\Release --retry-crashed --verify
 ```

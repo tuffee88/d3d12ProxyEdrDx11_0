@@ -19,17 +19,25 @@ capabilities, or COM identity.
   - `PsoDumpDir` (default `pso_dump`) - dump root; relative paths resolve
     against the proxy DLL directory (same resolution as `LogFile`), absolute
     paths are accepted for evidence collection.
+  - `StructuredUavPair` (default `0`) - experimental proxy POC: pairs a buffer
+    UAV descriptor rewrite with substitute structured compute shaders (see the
+    dedicated section below). Unlike the trace switches, this changes what is
+    passed to the D3D12 runtime and is only safe under the scope caveats listed
+    there.
   All values are included in the `Proxy caps config:` summary line.
 - Hooked `ID3D12Device` vtable slots in place, per-vtable original lookup and
   uninstall, matching the existing `dllAuxTiled.cpp` pattern:
-  - slot 10 `CreateGraphicsPipelineState`
-  - slot 11 `CreateComputePipelineState`
+  - slot 10 `CreateGraphicsPipelineState` (only when `PsoTrace=1`)
+  - slot 11 `CreateComputePipelineState` (when `PsoTrace=1` or
+    `StructuredUavPair=1`)
   - slot 16 `CreateRootSignature` (only when `PsoDump=1` and `PsoTrace=1`)
-  - slot 37 `GetDeviceRemovedReason`
+  - slot 19 `CreateUnorderedAccessView` (only when `StructuredUavPair=1`)
+  - slot 37 `GetDeviceRemovedReason` (only when `PsoTrace=1`)
 - Installed in `Proxy_D3D12CreateDevice` only when `SUCCEEDED(hD)`,
-  `ppDevice != nullptr`, `*ppDevice != nullptr`, and `config.caps.psoTrace` is
-  set. Installed independently of capability overrides (`CapsTrace` /
-  `TiledTrace` are not required and are not enabled by `PsoTrace`).
+  `ppDevice != nullptr`, `*ppDevice != nullptr`, and `config.caps.psoTrace` or
+  `config.caps.structuredUavPair` is set. Installed independently of capability
+  overrides (`CapsTrace` / `TiledTrace` are not required and are not enabled by
+  `PsoTrace` or `StructuredUavPair`).
 - Uninstalled in `DLL_PROCESS_DETACH` via `ProxyPsoUninstallAll()` before the
   existing tiled/caps uninstall calls.
 - No COM wrapper: QueryInterface identity/refcounts and child `GetDevice`
@@ -47,7 +55,7 @@ Hook install line includes device identity and adapter LUID (queried via
 `ID3D12Device::GetAdapterLuid()` under SEH):
 
 ```text
-[pso_trace] device=<ptr> adapter_luid=0x<high><low> nodes=<n> root_sig_hook=<0/1>
+[pso_trace] device=<ptr> adapter_luid=0x<high><low> nodes=<n> root_sig_hook=<0/1> compute_hook=<0/1> uav_hook=<0/1> structured_uav_pair=<0/1>
 ```
 
 Graphics PSO line (`[pso_trace]`):
@@ -207,6 +215,8 @@ Call sequence counters are per-process, per-hook (`psoCallSequence`,
     `d3d12_original.dll`, and the proxy `d3d12.dll`, with a fresh fixture INI
     (`PsoTrace=0`, `PsoDump=0`, `LogEnabled=1`) under
     `<results-root>\fixture` (default `build\pso_replay_results\fixture`).
+    `--structured-uav-pair on|off` appends `StructuredUavPair=<value>` to the
+    fixture INI; when omitted the key is left unset (proxy default off).
   - Debug layer: `--debug on` needs a `d3d12SDKLayers.dll` matching the
     staged `D3D12Core.dll` version. Stage it with `--sdklayers <path>` (or
     place it beside the selected `D3D12Core.dll` / set
@@ -509,10 +519,96 @@ requirement.
   `<bin-dir>` positional argument. Writes only under the results root; default
   root is `build\pso_replay_results\structured_uav_pair_probe`.
 
+## Proxy structured-UAV pairing POC (`StructuredUavPair=1`)
+
+Experimental opt-in proxy hook that applies the paired descriptor/shader rule
+from the standalone POC to the six failing `uint2` compute shapes in the R&C
+manifest. Default `StructuredUavPair=0` leaves all slots, behavior and log
+lines unchanged (existing trace-only modes are unaffected).
+
+- Offline shader sources: `tests/structured_uav_shaders\*.hlsl` reconstruct
+  the six shapes with only the typed buffer declaration replaced by structured
+  (`RWStructuredBuffer<uint2>`, same register and element indices, same
+  cbuffer/group size/algorithm):
+  - `vfx-bitonic-sort` (`u0` structured): `bitonic_full.hlsl`
+    (`0x840D5690ABD30F29`, 2264 B), `bitonic_merge.hlsl`
+    (`0xD91F7D09C0B33C20`, 1960 B), `bitonic_compare.hlsl`
+    (`0xB50249819920E3E7`, 1268 B).
+  - `vfx-index-pair-sort` (`u2` structured, `u0` stays baseline
+    `RWBuffer<uint>`): `indexpair_full.hlsl` (`0xBFEAB385D552DB9E`, 2116 B),
+    `indexpair_merge.hlsl` (`0x492902C619538575`, 1812 B),
+    `indexpair_compare.hlsl` (`0xC8FBAE81B6936B09`, 1424 B).
+- `tests/structured_uav_shaders\build_counterparts.bat` (CRLF, dev-time only)
+  finds `fxc.exe` under the Windows Kits bin directory (override with
+  `FXC_OVERRIDE`), compiles each source as `cs_5_0 /E CSMain` to a byte array
+  and writes `tests/generated/structured_uav_counterparts_generated.h` with the
+  hash/size/name/source/bytecode table. The checked-in header is included
+  directly by `dllAuxPso.cpp`; the proxy has no runtime `D3DCompiler_47`
+  dependency. All six counterparts are checksum-valid, have **no SFI0 chunk**,
+  and contain no non-baseline typed UAV instructions (the index-pair `u0`
+  baseline typed load remains typed).
+- Matching is exact: FNV-1a64 over the original CS blob bytes plus exact
+  `BytecodeLength` equality against the six whitelisted entries. Any other
+  compute shader (including null/empty CS or unknown blob) is forwarded
+  unchanged.
+- Slot 11 substitute (installed when `StructuredUavPair=1`; shared with
+  `PsoTrace=1`): copies the caller's
+  `D3D12_COMPUTE_PIPELINE_STATE_DESC` to the stack, replaces only
+  `CS.pShaderBytecode`/`CS.BytecodeLength` with the matched counterpart, and
+  calls the original. Root signature, flags, node mask, cached PSO and every
+  other field are left untouched. Logs
+  `[structured_uav_pair] compute PSO substitute n=... hash=... orig_bytes=...
+  repl_bytes=... family=... source=...` and the resulting HRESULT/PSO pointer.
+  With `PsoTrace=1` the existing `[pso_trace]` compute line still logs the
+  call/result; with only `StructuredUavPair=1` no `[pso_trace]` call lines are
+  emitted.
+- Slot 19 descriptor rewrite (installed only when `StructuredUavPair=1`):
+  for `D3D12_UAV_DIMENSION_BUFFER` descriptors with
+  `Format == DXGI_FORMAT_R32G32_UINT`, `Buffer.Flags ==
+  D3D12_BUFFER_UAV_FLAG_NONE`, and `Buffer.StructureByteStride == 0`, copies
+  the caller's descriptor to the stack, sets `Format = DXGI_FORMAT_UNKNOWN`
+  and `Buffer.StructureByteStride = 8`, preserves `FirstElement`,
+  `NumElements`, `CounterOffsetInBytes` and `Flags`, and forwards the rewritten
+  descriptor to the original. All other descriptors are forwarded bit-identical.
+  A null descriptor is counted/logged (`pDesc=null`, capped) and forwarded
+  unchanged. A `R32G32_UINT` buffer descriptor that fails the flags/stride
+  predicate is counted and logged `WARN ... skipped` (capped) and forwarded
+  unchanged rather than partially rewritten. Rewrites are logged
+  `[structured_uav_pair] CreateUnorderedAccessView rewrite n=...` and
+  `ProxyPsoUninstallAll` logs a summary of compute calls/matches and UAV
+  buffer views/rewrites/skips/null descs at process detach.
+- Tests: `tests/overlay_test.cpp` adds `structured_uav_pair` (slots 11/19
+  hooked, 10/16/37 not; config/hook lines; rewrite/preserve rules; negative
+  non-matching formats/structured/raw/null; non-whitelisted compute PSO
+  passthrough; no `[pso_trace]` lines) and `structured_uav_pair_trace`
+  (coexistence with `PsoTrace=1`, trace device fields, trace compute line and
+  UAV rewrite both active). `tests/run_caps_overlay.bat` adds the
+  `structured_uav_pair` and `structured_uav_pair_trace` mock profiles, the
+  slot-19 assertions in transparent/pso_trace profiles, and invalid
+  `StructuredUavPair=maybe` warnings in `config_warnings`.
+- Scope/caveats are deliberately narrow:
+  - The rewrite is process-wide for matching `R32G32_UINT` buffer UAV
+    descriptors, not keyed to a PSO or dispatch. A typed shader that consumes
+    such a descriptor without being one of the six substituted shaders (for
+    example a hidden store-only `R32G32_UINT` shader that did not appear in the
+    failed manifest) would see a structured view and produce wrong results.
+    Any live-game use requires an inventory showing every `R32G32_UINT` buffer
+    UAV in the process belongs to one of these six shaders (or a structured
+    counterpart).
+  - Only CPU descriptors created via `CreateUnorderedAccessView` are visible to
+    the hook. Root UAV descriptors (`RootDescriptor` root parameters /
+    `RootDescriptors` in a command signature) bypass slot 19; if the game binds
+    a `uint2` buffer that way the descriptor is not rewritten and the
+    structured shader's stride-8 access pattern is wrong. Descriptor copies are
+    fine once the source descriptor was rewritten.
+  - Only these six exact original blobs are substituted; other typed-UAV
+    compute failures (other formats, additional `uint2` shader variants) are
+    untouched and still fail on the K6000. This POC does not fix graphics PSOs.
+
 ## Tests
 
 - `tests/overlay_test.cpp`:
-  - `transparent` / `data_size_unknown`: default config leaves slots 10/11/37,
+  - `transparent` / `data_size_unknown`: default config leaves slots 10/11/19/37,
     16, and `CheckFeatureSupport` unhooked.
   - `config_warnings`: invalid `PsoTrace=maybe`/`PsoDump=maybe` warn, fall back
     to `0`, and leave `[pso_trace]` and dumping disabled.
@@ -534,6 +630,8 @@ requirement.
   - `pso_dump_dir_fail`: dump dir blocked by a file logs `WARN`, disables
     dumping, keeps `[pso_trace]` and PSO return values unchanged, writes
     nothing.
+  - `structured_uav_pair` / `structured_uav_pair_trace`: see the proxy
+    structured-UAV pairing POC section above.
   - `real_pso_dump` (real proxy device, debug off/on): absolute `PsoDumpDir`
     created on demand, slots 10/11/16 hooked, invalid real graphics/compute
     PSO failures recorded in one manifest with `E_INVALIDARG`/null root
@@ -544,9 +642,10 @@ requirement.
     signature recreate, replayed compute/graphics PSO HRESULT check, optional
     debug layer message dump, device-removed check; `--all` sweep mode.
 - `tests/run_caps_overlay.bat`: mock `pso_trace`/`pso_dump`/
-  `pso_dump_disabled`/`pso_dump_dir_fail` fixtures, real `pso_trace` and
-  `pso_dump` profiles, invalid `PsoTrace`/`PsoDump` lines in the invalid
-  fixture.
+  `pso_dump_disabled`/`pso_dump_dir_fail`/`structured_uav_pair`/
+  `structured_uav_pair_trace` fixtures, real `pso_trace` and `pso_dump`
+  profiles, invalid `PsoTrace`/`PsoDump`/`StructuredUavPair` lines in the
+  invalid fixture.
 - `tests/mini_json.h`: minimal C++14 JSON reader shared by `overlay_test.cpp`
   and `dxbc_inspect.cpp` (no WinRT; string/number/integer/hex field helpers).
 - `tests/dxbc_inspect.cpp`: offline DXBC audit tool described above.
@@ -554,7 +653,11 @@ requirement.
   `overlay_test.cpp` with `PSO_REPLAY_HOST=1`), `dxbc_inspect`,
   `typed_uav_raw_probe` and `structured_uav_pair_probe`; none of the targets
   links `d3d12.lib`.
-- `tests/run_pso_replay.bat`: standalone replay fixture driver (CRLF).
+- `tests/run_pso_replay.bat`: standalone replay fixture driver (CRLF),
+  including `--structured-uav-pair on|off` fixture INI selection.
+- `tests/structured_uav_shaders\`: six reconstructed counterpart HLSL sources
+  plus `build_counterparts.bat` (CRLF) generator; checked-in output is
+  `tests\generated\structured_uav_counterparts_generated.h`.
 - `tests/typed_uav_raw_probe.cpp`: raw-shader-on-typed-UAV-view capability
   probe described above.
 - `tests/run_typed_uav_raw_probe.bat`: standalone fixture driver for
@@ -566,7 +669,11 @@ requirement.
 
 ## Non-goals
 
-- Changing PSO creation behavior, emulating hoists, or rewriting shader blobs.
+- Changing PSO creation behavior in the trace modes, emulating hoists, or
+  rewriting shader blobs generally. The only substitution/rewrite is the
+  explicit opt-in `StructuredUavPair=1` POC for the six whitelisted blobs and
+  matching buffer UAV descriptors described above; it is not a general DXBC
+  rewriter.
 - Tracking PSOs/resources, wrapping COM objects, or intercepting draw/dispatch.
 - Calling `GetDeviceRemovedReason` internally on PSO failure (would add a
   driver query the application did not make).
@@ -575,14 +682,15 @@ requirement.
   contain adapter LUID/vendor/device; replay takes explicit adapter filters)
   or downloading Agility SDK runtime/layer binaries.
 - Shader rewriting/SFI0 stripping in the replay testcase (separate diagnostic
-  experiment; replay first proves the unmodified dumped shape result). Any
+  experiment; replay proves the unmodified dumped shape result). Any
   stripped-SFI0 gate probe uses a separately staged manifest copy under the
   results root, never modifies source inputs, and only measures acceptance,
   not execution correctness. The raw-lowering capability probe
-  (`typed_uav_raw_probe`) and the structured paired-rewrite POC
-  (`structured_uav_pair_probe`) are likewise standalone diagnostic fixtures
-  under the results root, not proxy/game/runtime shader rewrite paths. The
-  paired POC validates structured-view/shader semantics on synthetic
-  shape-8-equivalent HLSL; it does not implement an automatic binary DXBC
-  rewriter or descriptor/PSO hooks.
+  (`typed_uav_raw_probe`) and the standalone structured paired-rewrite POC
+  (`structured_uav_pair_probe`) are standalone diagnostic fixtures under the
+  results root. The standalone paired POC validates structured-view/shader
+  semantics on synthetic shape-8-equivalent HLSL; the proxy
+  `StructuredUavPair=1` POC extends that to the six captured `uint2` blobs
+  with process-wide descriptor rewriting, with the explicit scope caveats
+  above.
 - Game files, game registry, INI edits, anti-debug/DRM/anti-cheat work.

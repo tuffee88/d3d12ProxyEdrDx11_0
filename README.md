@@ -67,6 +67,11 @@ PsoTrace=0
 PsoDump=0
 ; relative paths resolve against the DLL directory (default pso_dump)
 PsoDumpDir=pso_dump
+; Experimental opt-in POC (default 0): substitute six whitelisted uint2 compute
+; shaders with precompiled structured counterparts and rewrite matching
+; R32G32_UINT buffer UAV descriptors to UNKNOWN stride 8. Changes shader/descriptor
+; behavior; see tests/pso_trace_design.md for scope caveats.
+;StructuredUavPair=0
 ; E2 capability overlay keys are documented in the sample d3d12_proxy.ini
 ; (OverrideFeatureLevel, OverrideTypedUavLoad, OverrideTypedUavLoadFormats,
 ;  OverrideTiledResourcesTier, OverrideMinPrecision, CapsTrace).
@@ -78,6 +83,7 @@ PsoDumpDir=pso_dump
 - `TiledTrace=1` enables opt-in, trace-only `[tiled_trace]` logging for tiled-resource creation and mapping calls (plus `CheckFeatureSupport` tracing); it does not change behavior.
 - `PsoTrace=1` enables opt-in, trace-only `[pso_trace]` logging for `CreateGraphicsPipelineState`/`CreateComputePipelineState` (HRESULT, descriptor fields, device identity, shader blob hash/container/chunks/SFI0 flag names, input/output semantic hints) and `GetDeviceRemovedReason` calls; it does not change behavior or return values. `CapsTrace=1` additionally logs all `D3D12_OPTIONS` fields.
 - `PsoDump=1` (requires `PsoTrace=1`, otherwise it warns and stays disabled) writes diagnostic evidence only after a PSO creation call fails: unique shader blobs under `<PsoDumpDir>\shaders\<hash>_<bytes>.dxbc` (`.bin` for non-DXBC), captured root-signature blobs under `<PsoDumpDir>\rootsigs\<hash>_<bytes>.bin`, and a per-run `<PsoDumpDir>\failed_pso_<timestamp>.json` manifest with recreatable descriptor fields, first call/time/HRESULT, retry counts, shader hashes/files and root-signature identity/blob. Identical blobs are content-addressed and stored once; retries do not do per-retry disk I/O. Relative `PsoDumpDir` paths resolve against the DLL directory (default `pso_dump`). Dump failures only log a warning and never affect PSO return values. Dump files are local diagnostic evidence, not for commit.
+- `StructuredUavPair=1` is an experimental, opt-in proxy POC for the six captured `uint2` compute shaders: it substitutes those exact CS blobs with embedded precompiled structured counterparts (no runtime `D3DCompiler_47` dependency) and rewrites matching `R32G32_UINT` buffer UAV descriptors created via `CreateUnorderedAccessView` to `DXGI_FORMAT_UNKNOWN` stride 8. It changes shader/descriptor behavior, is process-wide for matching descriptors, and does not cover root UAV descriptors or other formats; keep it off outside POC validation and see `tests/pso_trace_design.md` for scope/caveats.
 
 # Logging
 

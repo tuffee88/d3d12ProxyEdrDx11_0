@@ -800,6 +800,93 @@ Interpretation / decision:
   plus descriptor-copy/table/aliasing validation before scaling. The `u0`
   binding and root signature need no changes for shape 8.
 
+### Proxy structured-UAV pairing POC (`StructuredUavPair=1`, K6000 + iGPU, Agility 1.608.2)
+
+The paired rule was then integrated into the proxy as an opt-in experiment
+(`StructuredUavPair=1`, default `0`). With the flag off, slots 10/11/16/37,
+logs and behavior are unchanged; with the flag on, the proxy patches
+`CreateUnorderedAccessView` (slot 19) and `CreateComputePipelineState` (slot
+11), rewriting `R32G32_UINT`/stride-0/NONE buffer UAV descriptors to
+`DXGI_FORMAT_UNKNOWN` stride 8 and substituting exact-FNV-1a64 matches of the
+six captured `uint2` blobs with precompiled structured counterparts embedded in
+`tests\generated\structured_uav_counterparts_generated.h`. The counterpart
+sources are the six reconstructed HLSL files under `tests\structured_uav_shaders\`;
+they are compiled offline with Windows SDK `fxc` (`cs_5_0`) and the proxy has no
+runtime `D3DCompiler_47` dependency.
+
+Counterpart table (original FNV-1a64 hash, original bytes -> structured bytes):
+
+| Shape | Family | Original hash | Orig B | Structured B | HLSL source |
+| --- | --- | --- | ---: | ---: | --- |
+| 8 | `vfx-bitonic-sort` | `0x840D5690ABD30F29` | 2264 | 2272 | `bitonic_full.hlsl` |
+| 7 | `vfx-bitonic-sort` | `0xD91F7D09C0B33C20` | 1960 | 1968 | `bitonic_merge.hlsl` |
+| 9 | `vfx-bitonic-sort` | `0xB50249819920E3E7` | 1268 | 1284 | `bitonic_compare.hlsl` |
+| 26 | `vfx-index-pair-sort` | `0xBFEAB385D552DB9E` | 2116 | 2236 | `indexpair_full.hlsl` |
+| 25 | `vfx-index-pair-sort` | `0x492902C619538575` | 1812 | 1932 | `indexpair_merge.hlsl` |
+| 27 | `vfx-index-pair-sort` | `0xC8FBAE81B6936B09` | 1424 | 1440 | `indexpair_compare.hlsl` |
+
+All six counterparts are checksum-valid, have no SFI0 chunk, and contain no
+non-baseline typed UAV instructions. The index-pair shapes keep the baseline
+`R32_UINT` typed load from `u0` (count source) and change only the `uint2` UAV
+(`u2`) to structured.
+
+Verification (all artifacts under gitignored `build\pso_replay_results\`):
+
+- `run_caps_overlay.bat --phase mock`: 13/13 pass, including new
+  `structured_uav_pair`, `structured_uav_pair_trace` and invalid
+  `StructuredUavPair=maybe` warning checks. The new mock profiles verify slot
+  11/19 installation and slot 10/16/37 non-installation in structured-only
+  mode, the exact rewrite fields (format/stride/FirstElement/NumElements and
+  unchanged negatives), null-descriptor handling, non-whitelisted compute PSO
+  passthrough, no `[pso_trace]` call lines in structured-only mode, and full
+  coexistence with `PsoTrace=1`.
+- `run_pso_replay.bat ... --shape-id <7|8|9|25|26|27> --expect-hr 0x00000000
+  --structured-uav-pair on --d3d12core build\pso_replay_results\fixture_agility\D3D12\D3D12Core.dll`
+  on the K6000 (Agility 1.608.2, debug off and debug on with matching
+  `sdk_layers_1.608.2\d3d12SDKLayers.dll`): all 12 runs PASS with `pso_hr=S_OK`,
+  `device not removed`, and **0 stored debug-layer messages** in every debug-on
+  run. Proxy logs show one `[structured_uav_pair] compute PSO substitute` and
+  one `compute PSO result hash=... hr=0x00000000 hr_name=S_OK` per replay, plus
+  the detach summary (`compute_calls=1 compute_matches=1 ... uav_rewrites=0`,
+  because the replay host creates no UAV descriptors). Evidence:
+  `build\pso_replay_results\structured_uav_pair_probe\k6000_replay_shape{7,8,9,25,26,27}_debug_{off,on}\`.
+- Control without the flag:
+  `--shape-id 8 --structured-uav-pair off` on the K6000 still returns
+  `0x80070057` (`E_INVALIDARG`), confirming the substitution is what unblocks
+  PSO creation
+  (`...\k6000_replay_shape8_flag_off_debug_off\`).
+- UHD 630 control: shape 8 with `--structured-uav-pair on` also creates with
+  `S_OK` and no device removal
+  (`...\igpu_replay_shape8_debug_off\`), showing the paired rewrite is accepted
+  by a typed-UAV-capable adapter too. This replay only checks PSO creation, not
+  dispatch output; output equivalence is covered by the standalone paired probe
+  above.
+
+Scope / caveats (also documented in `tests\pso_trace_design.md`):
+
+- The slot-19 rewrite is process-wide for matching `R32G32_UINT` buffer UAV
+  descriptors, not tied to a particular PSO or dispatch. Any typed shader
+  consuming such a descriptor that is not one of the six substituted shaders
+  (for example a hidden store-only `R32G32_UINT` shader absent from the failed
+  manifest) would receive a structured view with a typed shader and produce
+  wrong output. Live-game use requires an inventory showing every
+  `R32G32_UINT` buffer UAV in the process belongs to one of these six shaders.
+- Only descriptors created via `CreateUnorderedAccessView` are visible. Root
+  UAV descriptors bypass slot 19; if the game binds a `uint2` buffer that way,
+  the shader is structured but the view is not. Descriptor-table descriptors
+  and copies of already-rewritten descriptors are covered.
+- Only the six exact blobs are substituted; the other 21 compute failure shapes
+  (other formats) and the graphics DS/PS shapes are untouched and still fail on
+  the K6000. This POC therefore addresses the 628-call `uint2` family, not the
+  whole failing set.
+- No game folder, registry or game-side files were modified during this proxy
+  POC; full-game validation with `StructuredUavPair=1` is left as an explicit
+  follow-up after the descriptor/shaders inventory caveat above is resolved.
+
+Decision: keep `StructuredUavPair` opt-in and default off as a validated
+experimental proxy POC for the six `uint2` compute blobs. It is not a general
+shader translator or a complete fix for the K6000 failing-PSO set.
+
 ## Notes / next step
 
 - The unmodified dumped compute PSOs are rejected by the Agility 1.608.2

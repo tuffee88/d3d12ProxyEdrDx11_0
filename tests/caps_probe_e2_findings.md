@@ -149,7 +149,31 @@ accepted-but-wrong 32-bit formats.
 Intel positive control: all 9 formats pass both debug modes (23/23 PASS),
 confirming the explicit list and the probe's 64/128-bit 32-bit format paths.
 
-### 5. Hook/COM/debug robustness
+### 5. Tiled Resources Tier 2 override is label-only
+
+The `fl12_typed_set` fixture advertises `OverrideTiledResourcesTier=2` and
+`OverrideFeatureLevel=12_0`. Running the opt-in functional matrix against that
+fixture (`build/caps_tiled_overlay_results_k6000_fl12_typed_set`, console
+`build/caps_tiled_overlay_results_k6000_fl12_typed_set_console.txt`) gives
+17 scheduled runs: 7 PASS, 8 `CONTRADICTS_REPORT`, 2 `TDR`, 0 skipped/harness/
+crashed. Only `tiled_t1_baseline` passes; debug off/on pairs are identical.
+
+| Case | Overlay result | Observed behavior |
+|---|---|---|
+| `tiled_t1_baseline` | `PASS` / `OK_CORRECT` | Tier 1 mapped-tile content still works. |
+| `tiled_t2_nonpacked_mip` | `CONTRADICTS_REPORT` / `OK_INCORRECT` | Mips 1 and 2 still packed (`nonpacked=0`), content reads okay. |
+| `tiled_t2_null` | `TDR` / `DEVICE_REMOVED` (`0x887A0006`) | NULL-tile read still hangs the device. |
+| `tiled_t2_clamp_status` | `CONTRADICTS_REPORT` / `REJECT_PSO` | Clamp/status PSOs still rejected (debug ids 93/322). |
+| `tiled_t2_minmax` | `CONTRADICTS_REPORT` / `OK_INCORRECT` | Min/Max still silently return the linear value. |
+| `tiled_t2_formats_arrays` | `CONTRADICTS_REPORT` / `REJECT_PSO` | Mapped array content works; array status PSO still rejected. |
+
+The debug-on messages are identical to the stock K6000 run (ids 93, 322, 232),
+and the harness preserves device removal as the distinct `TDR` verdict rather
+than folding it into `CONTRADICTS_REPORT` (case file has
+`classification=DEVICE_REMOVED`). Details are in
+`tests/caps_probe_tiled_findings.md`.
+
+### 6. Hook/COM/debug robustness
 
 - `real_transparent`: unconfigured proxy leaves `CheckFeatureSupport` slot
   outside the proxy module and COM identity/refcounts balanced.
@@ -177,4 +201,9 @@ confirming the explicit list and the probe's 64/128-bit 32-bit format paths.
 - `OverrideFeatureLevel=12_0` is the only override that cleanly makes the
   K6000's probe-derived max and `CheckFeatureSupport` agree; always pair overlay
   runs with an explicit adapter filter.
+- `OverrideTiledResourcesTier=2` is **label-only** on K6000, like the 11_1 label
+  test. A Tier 2 hoist is unsafe without an emulation/lowering story (at minimum
+  tile-mapping interception so NULL reads do not TDR, plus clamp/status shader
+  lowering and Min/Max handling), or instrumentation proving a game never uses
+  those paths.
 - `CapsTrace=1` is ready for future game-side tracing (`d3d12_proxy.log`).

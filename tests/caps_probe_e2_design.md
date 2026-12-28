@@ -12,6 +12,13 @@ tests what the proxy reports when configured to hoist caps.
 - Non-baseline typed UAV loads on K6000 are broken in two ways: multi-component set
   formats reject PSO creation, scalar sub-32-bit formats are accepted and return
   reinterpreted raw words. Intel UHD 630 is the positive control.
+- The follow-up functional Tiled Resources probe
+  (`tests/caps_probe_tiled_design.md`, `tests/caps_probe_tiled_findings.md`)
+  confirms Tier 1 mapped-tile content works on K6000, but every tested Tier 2
+  delta fails: mips are still packed, NULL-tile reads TDR, LOD-clamp/status PSOs
+  are rejected, Min/Max filters silently fall back to linear, and the array
+  status PSO is rejected. An `OverrideTiledResourcesTier=2` overlay changes only
+  the report, not driver behavior.
 - Therefore the overlay must be explicit, observable, and must not silently make a
   game rely on a capability the driver cannot execute.
 
@@ -23,7 +30,7 @@ tests what the proxy reports when configured to hoist caps.
 | `OverrideFeatureLevel` | `off`/empty (default), `11_0`..`12_2` | Advertised max feature level. `CheckFeatureSupport(FEATURE_LEVELS)` reports the highest requested level `<=` override. Also caps `D3D12CreateDevice`: requests above the override fail with `DXGI_ERROR_UNSUPPORTED`, so the cap probe and the reported max agree. |
 | `OverrideTypedUavLoad` | `auto`/empty (default), `0`/`off`, `1`/`on` | Overrides `D3D12_FEATURE_D3D12_OPTIONS.TypedUAVLoadAdditionalFormats`. `on` also defaults `OverrideTypedUavLoadFormats` to the 15-format set. |
 | `OverrideTypedUavLoadFormats` | `set`, `baseline`, `optional`, `all`, `none`, or comma/space list of DXGI format names/numbers | Overrides `D3D12_FEATURE_FORMAT_SUPPORT.Support2` bit `UAV_TYPED_LOAD` (0x40) for the listed formats, but only when the original result has `FORMAT_SUPPORT1_BUFFER`. `set` = the 15 typed-UAV additional formats (R32G32B32A32/R16G16B16A16/R8G8B8A8 + scalar R16/R8). Explicit list replaces the default set. |
-| `OverrideTiledResourcesTier` | `off`/empty, `0`..`3` | Overrides `D3D12_FEATURE_D3D12_OPTIONS.TiledResourcesTier`. |
+| `OverrideTiledResourcesTier` | `off`/empty, `0`..`3` | Overrides `D3D12_FEATURE_D3D12_OPTIONS.TiledResourcesTier`. Label-only on K6000: the functional probe shows Tier 2 behavior is absent, so a Tier 2 value must only be used to validate reporting (see `tests/caps_probe_tiled_findings.md`). |
 | `OverrideMinPrecision` | `off`/empty, `none`/`0`, `10bit`/`1`, `16bit`/`2`, `both`/`3` | Overrides `D3D12_FEATURE_D3D12_OPTIONS.MinPrecisionSupport`. |
 | `CapsTrace` | `0` (default), `1` | Enables `[caps_trace]` log lines for every `CheckFeatureSupport` call (feature, DataSize, HRESULT, before/after values, applied override). Does not change return values. |
 
@@ -113,6 +120,15 @@ caps match reality -> PASS. On K6000, spoofed additional-format bits make the pr
 expect success, so PSO rejects and wrong data become `CONTRADICTS_REPORT`; the 32-bit
 matrix records exactly which 32-bit formats reject, which (if any) are correct, and
 which are accepted-but-wrong.
+
+The `fl12_typed_set` fixture also sets `OverrideTiledResourcesTier=2` and can be
+driven with the opt-in `--tiled-functional` matrix
+(`tests/run_caps_probe.bat --vendor 0x10DE --device 0x103A --d3d12 proxy
+--proxy-dir build\caps_overlay_fixtures\real\fl12_typed_set --tiled-functional`).
+That experiment is **label-only**: the K6000 still exhibits Tier 1 packing, NULL
+read TDR, status/clamp PSO rejection and linear Min/Max behavior; the six tiled
+cases report 7 PASS (controls + baseline), 8 `CONTRADICTS_REPORT` and 2 `TDR`
+(debug off/on). Findings are recorded in `tests/caps_probe_tiled_findings.md`.
 
 ## Crash resilience / reproducibility
 

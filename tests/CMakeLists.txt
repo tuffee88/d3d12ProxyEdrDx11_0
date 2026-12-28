@@ -104,3 +104,19 @@ target_compile_definitions(pso_replay_host PRIVATE
 )
 
 target_compile_options(pso_replay_host PRIVATE /W3 /permissive-)
+
+# Offline DXBC audit tool (step 2): walks a PsoDump manifest or explicit blobs,
+# parses the DXBC container/SFI0 chunk, dynamically loads D3DDisassemble from
+# System32\D3DCompiler_47.dll, and reports typed-UAV load / graphics linkage
+# findings. Never links d3d12.lib and never modifies the files it reads.
+add_executable(dxbc_inspect
+    dxbc_inspect.cpp
+)
+
+target_compile_definitions(dxbc_inspect PRIVATE
+    UNICODE
+    _UNICODE
+    WIN32
+)
+
+target_compile_options(dxbc_inspect PRIVATE /W3 /permissive-)

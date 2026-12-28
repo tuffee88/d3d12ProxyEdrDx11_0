@@ -18,25 +18,26 @@ namespace
     const size_t kDeviceCreateReservedResourceSlot = 30;
     const size_t kDeviceGetResourceTilingSlot = 42;
 
-    /*ID3D12Device4 slots (present only on devices supporting that interface).*/
-    const size_t kDevice4CreateCommandList1Slot = 50;
-    const size_t kDevice4CreateReservedResource1Slot = 54;
+    /*Versioned device slots include all inherited device methods before the
+     *new interface methods. ID3D12Device3 ends at slot 59, ID3D12Device4
+     *ends at slot 75, ID3D12Device8 ends at slot 120.*/
+    const size_t kDevice4CreateCommandList1Slot = 60;
+    const size_t kDevice4CreateReservedResource1Slot = 64;
 
-    /*ID3D12Device8 slots (present only on devices supporting that interface).*/
-    const size_t kDevice8CreateCommittedResource2Slot = 68;
-    const size_t kDevice8CreatePlacedResource1Slot = 69;
+    const size_t kDevice8CreateCommittedResource2Slot = 99;
+    const size_t kDevice8CreatePlacedResource1Slot = 100;
 
-    /*ID3D12Device9 slot (present only on devices supporting that interface).*/
-    const size_t kDevice9CreateCommandQueue1Slot = 74;
+    const size_t kDevice9CreateCommandQueue1Slot = 123;
 
     /*ID3D12CommandQueue : IUnknown(3)+ID3D12Object(4)+ID3D12DeviceChild(1)+
      *ID3D12Pageable(0), so UpdateTileMappings/CopyTileMappings are slots 8/9.*/
     const size_t kQueueUpdateTileMappingsSlot = 8;
     const size_t kQueueCopyTileMappingsSlot = 9;
 
-    /*ID3D12GraphicsCommandList shares the IUnknown/Object/DeviceChild prefix,
-     *then Close(8), Reset(9), ..., CopyTiles(17).*/
-    const size_t kCommandListCopyTilesSlot = 17;
+    /*ID3D12GraphicsCommandList prefix: IUnknown(3) + ID3D12Object(4) +
+     *ID3D12DeviceChild::GetDevice(1) + ID3D12CommandList::GetType(1) = 9
+     *slots, then Close(9), Reset(10), ..., CopyResource(17), CopyTiles(18).*/
+    const size_t kCommandListCopyTilesSlot = 18;
 
     struct PatchedSlot
     {
@@ -1097,7 +1098,7 @@ namespace
         return ok;
     }
 
-    bool PatchVersionedDeviceSlots(void* device, void** vtable)
+    bool PatchVersionedDeviceSlots(void* device)
     {
         bool ok = true;
         void* queried = nullptr;
@@ -1105,26 +1106,29 @@ namespace
         if (SUCCEEDED(static_cast<IUnknown*>(device)->QueryInterface(
                 __uuidof(ID3D12Device4), &queried)) && queried != nullptr)
         {
+            void** versionedVtable = *reinterpret_cast<void***>(queried);
+            ok = PatchSlot(versionedVtable, kDevice4CreateCommandList1Slot, reinterpret_cast<void*>(&Hook_CreateCommandList1)) && ok;
+            ok = PatchSlot(versionedVtable, kDevice4CreateReservedResource1Slot, reinterpret_cast<void*>(&Hook_CreateReservedResource1)) && ok;
             static_cast<IUnknown*>(queried)->Release();
-            ok = PatchSlot(vtable, kDevice4CreateCommandList1Slot, reinterpret_cast<void*>(&Hook_CreateCommandList1)) && ok;
-            ok = PatchSlot(vtable, kDevice4CreateReservedResource1Slot, reinterpret_cast<void*>(&Hook_CreateReservedResource1)) && ok;
         }
 
         queried = nullptr;
         if (SUCCEEDED(static_cast<IUnknown*>(device)->QueryInterface(
                 __uuidof(ID3D12Device8), &queried)) && queried != nullptr)
         {
+            void** versionedVtable = *reinterpret_cast<void***>(queried);
+            ok = PatchSlot(versionedVtable, kDevice8CreateCommittedResource2Slot, reinterpret_cast<void*>(&Hook_CreateCommittedResource2)) && ok;
+            ok = PatchSlot(versionedVtable, kDevice8CreatePlacedResource1Slot, reinterpret_cast<void*>(&Hook_CreatePlacedResource1)) && ok;
             static_cast<IUnknown*>(queried)->Release();
-            ok = PatchSlot(vtable, kDevice8CreateCommittedResource2Slot, reinterpret_cast<void*>(&Hook_CreateCommittedResource2)) && ok;
-            ok = PatchSlot(vtable, kDevice8CreatePlacedResource1Slot, reinterpret_cast<void*>(&Hook_CreatePlacedResource1)) && ok;
         }
 
         queried = nullptr;
         if (SUCCEEDED(static_cast<IUnknown*>(device)->QueryInterface(
                 __uuidof(ID3D12Device9), &queried)) && queried != nullptr)
         {
+            void** versionedVtable = *reinterpret_cast<void***>(queried);
+            ok = PatchSlot(versionedVtable, kDevice9CreateCommandQueue1Slot, reinterpret_cast<void*>(&Hook_CreateCommandQueue1)) && ok;
             static_cast<IUnknown*>(queried)->Release();
-            ok = PatchSlot(vtable, kDevice9CreateCommandQueue1Slot, reinterpret_cast<void*>(&Hook_CreateCommandQueue1)) && ok;
         }
         return ok;
     }
@@ -1165,7 +1169,7 @@ bool ProxyTiledInstallDeviceHook(void* device)
     }
 
     bool ok = PatchDeviceVtable(vtable);
-    const bool versionedOk = PatchVersionedDeviceSlots(device, vtable);
+    const bool versionedOk = PatchVersionedDeviceSlots(device);
     return ok && versionedOk;
 }
 

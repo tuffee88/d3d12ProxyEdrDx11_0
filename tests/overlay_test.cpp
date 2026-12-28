@@ -707,6 +707,111 @@ namespace
         return 0;
     }
 
+    int TestRealCommandList(TestContext& ctx, const Api& api)
+    {
+        ComPtr<ID3D12Device> device;
+        CheckHr(ctx, CreateDevice(ctx, api, D3D_FEATURE_LEVEL_11_0, device), S_OK, L"real device created via proxy");
+        if (device == nullptr)
+        {
+            return 2;
+        }
+
+        D3D12_COMMAND_QUEUE_DESC queueDesc = {};
+        queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        queueDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        queueDesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+        ComPtr<ID3D12CommandQueue> queue;
+        HRESULT hr = device->CreateCommandQueue(&queueDesc, __uuidof(ID3D12CommandQueue),
+            reinterpret_cast<void**>(queue.GetAddressOf()));
+        CheckHr(ctx, hr, S_OK, L"CreateCommandQueue through proxy");
+        if (queue == nullptr)
+        {
+            return 0;
+        }
+
+        ComPtr<ID3D12CommandAllocator> allocator;
+        hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+            reinterpret_cast<void**>(allocator.GetAddressOf()));
+        CheckHr(ctx, hr, S_OK, L"CreateCommandAllocator through proxy");
+        if (allocator == nullptr)
+        {
+            return 0;
+        }
+
+        ComPtr<ID3D12GraphicsCommandList> commandList;
+        hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+            __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(commandList.GetAddressOf()));
+        CheckHr(ctx, hr, S_OK, L"CreateCommandList through proxy");
+        if (commandList == nullptr)
+        {
+            return 0;
+        }
+
+        D3D12_HEAP_PROPERTIES heapProps = {};
+        heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC bufferDesc = {};
+        bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bufferDesc.Width = 256;
+        bufferDesc.Height = 1;
+        bufferDesc.DepthOrArraySize = 1;
+        bufferDesc.MipLevels = 1;
+        bufferDesc.Format = DXGI_FORMAT_UNKNOWN;
+        bufferDesc.SampleDesc.Count = 1;
+        bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+        ComPtr<ID3D12Resource> src;
+        ComPtr<ID3D12Resource> dst;
+        hr = device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &bufferDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource),
+            reinterpret_cast<void**>(src.GetAddressOf()));
+        CheckHr(ctx, hr, S_OK, L"CreateCommittedResource source through proxy");
+        hr = device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &bufferDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource),
+            reinterpret_cast<void**>(dst.GetAddressOf()));
+        CheckHr(ctx, hr, S_OK, L"CreateCommittedResource destination through proxy");
+        if (src == nullptr || dst == nullptr)
+        {
+            return 0;
+        }
+
+        /*CopyResource is graphics-command-list slot 17. This used to be
+         *patched as CopyTiles (which is slot 18), crashing on first call.*/
+        commandList->CopyResource(dst.Get(), src.Get());
+        hr = commandList->Close();
+        CheckHr(ctx, hr, S_OK, L"CopyResource + Close through proxy");
+
+        ID3D12CommandList* lists[] = { commandList.Get() };
+        queue->ExecuteCommandLists(1, lists);
+
+        ComPtr<ID3D12Fence> fence;
+        hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+            reinterpret_cast<void**>(fence.GetAddressOf()));
+        CheckHr(ctx, hr, S_OK, L"CreateFence through proxy");
+        if (fence != nullptr)
+        {
+            HANDLE eventHandle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            const HRESULT signalHr = queue->Signal(fence.Get(), 1);
+            CheckHr(ctx, signalHr, S_OK, L"queue Signal through proxy");
+            if (SUCCEEDED(signalHr) && eventHandle != nullptr)
+            {
+                fence->SetEventOnCompletion(1, eventHandle);
+                Check(ctx, WaitForSingleObject(eventHandle, 5000) == WAIT_OBJECT_0,
+                    L"CopyResource executed and fence completed");
+            }
+            if (eventHandle != nullptr)
+            {
+                CloseHandle(eventHandle);
+            }
+        }
+
+        if (LogContains(ctx, "Tiled trace:"))
+        {
+            Check(ctx, LogContains(ctx, "[tiled_trace]"), L"tiled trace log has entries");
+            Check(ctx, !LogContains(ctx, "CopyTiles list="), L"CopyResource did not hit CopyTiles hook");
+        }
+        return 0;
+    }
+
     int TestRealOverrides(TestContext& ctx, const Api& api)
     {
         ComPtr<ID3D12Device> device;
@@ -804,6 +909,7 @@ int wmain(int argc, wchar_t** argv)
     else if (ctx.testName == L"config_warnings") result = TestConfigWarnings(ctx, api);
     else if (ctx.testName == L"real_transparent") result = TestRealTransparent(ctx, api);
     else if (ctx.testName == L"real_com" || ctx.testName == L"real_getdevice") result = TestRealCom(ctx, api);
+    else if (ctx.testName == L"real_command_list") result = TestRealCommandList(ctx, api);
     else if (ctx.testName == L"real_overrides") result = TestRealOverrides(ctx, api);
     else
     {

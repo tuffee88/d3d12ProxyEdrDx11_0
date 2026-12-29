@@ -101,9 +101,10 @@ Details:
 
 ## b) Tiled Resources - Tier 2 not exercised, native Tier 1 used for real
 
-Valhalla requests FL `12_1` (which presupposes Tier 2 tiling), but after the
-proxy hands it a real `11_0` device that reports `tiled_tier=1` it never does
-anything Tier-2-only. Instead it uses tiled resources heavily and correctly
+Valhalla requests FL `12_1` (which presupposes the FL 12_0/12_1 mandatory
+Tier 2 tiling and 18-format typed-UAV set), but after the proxy hands it a
+real `11_0` device that reports `tiled_tier=1` it never does anything
+Tier-2-only. Instead it uses tiled resources heavily and correctly
 within Tier 1:
 
 - **Probe before the caps query:** two `CreateReservedResource` calls for a
@@ -174,9 +175,9 @@ label hoist or on Intel's native Tier 3 - see
   12_0); the proxy's auto mode resolves it to a real 11_0 device.
 - **Real Tiled Resources Tier 1 usage on the K6000 under native caps.**
   Valhalla is the first observed title that actually creates and maps reserved
-  resources while running on the unmodified Tier-1 K6000: 366 BC virtual
-  texture creates plus 13 sparse-buffer creates (8 mapped), 3,204 mapped tiles,
-  and every mapping Tier-1-safe. R&C does not tile at all; DeathLoop only tiled
+  resources while running on the unmodified Tier-1 K6000: 364 non-probe texture
+  creates (BC1/3/4/5/7, A8, BGRA) plus 2 probes and 13 sparse-buffer creates
+  (8 mapped), 3,204 mapped tiles, and every mapping Tier-1-safe. R&C does not tile at all; DeathLoop only tiled
   under the label-only Tier-2 hoist (TDR at second loading) or on Intel Tier 3,
   and hung on native Tier 1 without creating reserved resources.
 - **Sparse buffers** (UAV-flagged and plain) alongside virtual textures;

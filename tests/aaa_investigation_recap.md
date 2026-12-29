@@ -113,10 +113,15 @@ device removal.
   need**: only typed *buffer* UAV compute (plus one graphics triangle) was
   exercised, whereas R&C is blocked mainly by typed *2D texture* UAVs and an
   unrelated DS/PS linkage bug, and DeathLoop by broad tier-2 tiled usage.
-- AC Valhalla is the next third data point: the README flags it for crashes on
-  Kepler/Maxwell and `pso_trace_design.md` already names it as an FL 12_0
-  target, so it will show whether the same typed-UAV / tiled pattern
-  generalizes or brings a new failure family.
+- AC Valhalla is the third data point, now analyzed in
+  `tests\valhalla_feature_usage_findings.md`: it requests FL 12_1 but, given an
+  honest 11_0 device, uses Tier-1-safe tiled resources for real (379
+  `CreateReservedResource` calls, zero Tier-2-only mappings) while all 133 typed-UAV-additional
+  compute PSOs are rejected with `E_INVALIDARG` - the R&C gate again, but here
+  the engine carries on. So the typed-UAV gate generalizes, and a third
+  adaptivity class appears: caps-branching degradation rather than abort/hang.
+  (Scope: startup -> intro only; Valhalla still crashes on this K6000 even on
+  the full baseline.)
 
 ## References
 
@@ -128,3 +133,4 @@ device removal.
 - `tests\stage0_tiled_trace_findings.md`
 - `tests\triangle_demo_findings.md`
 - `tests\pso_trace_findings.md`
+- `tests\valhalla_feature_usage_findings.md`
